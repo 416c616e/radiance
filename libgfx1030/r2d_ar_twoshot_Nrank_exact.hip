@@ -743,7 +743,9 @@ void r2d_ar_twoshot_4rank_exact_coded_coarse(long peer_scratch0, long peer_scrat
   chk_launch("barrier2");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
-  r2d_coded4::coded4_coarse_assemble_kernel<<<nb, 512, 0, st>>>(
+  int nb_local = (sh.sc_max < 72) ? sh.sc_max : 72;
+  if (nb_local < 1) nb_local = 1;
+  r2d_coded4::coded4_coarse_assemble_kernel<<<nb_local, 512, 0, st>>>(
       (const char*)my_scratch, (int4*)out, (const unsigned int*)seq_ctrs, sh,
       slot_stride_bytes, base_off, shad_off, b_off, (int)rank);
   chk_launch("assemble");
@@ -832,7 +834,9 @@ void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
   chk_launch("barrier1");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
-  r2d_coded4::coded4_coarse_reduce_local_kernel<<<nb, 512, 0, st>>>(
+  int nb_local = (sh.sc_max < 72) ? sh.sc_max : 72;
+  if (nb_local < 1) nb_local = 1;
+  r2d_coded4::coded4_coarse_reduce_local_kernel<<<nb_local, 512, 0, st>>>(
       (const int4*)inp, (const char*)my_scratch, (int4*)out,
       (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, (int)rank);
   chk_launch("reduce_local");

@@ -666,7 +666,9 @@ extern "C" void r2d_ar_gather_pack_4rank_coarse(
   chk_launch();
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
-  r2d_ar_gather4_pack_place_kernel<<<nb, 512, 0, st>>>(
+  int nb_local = (tot16 < 72) ? tot16 : 72;
+  if (nb_local < 1) nb_local = 1;
+  r2d_ar_gather4_pack_place_kernel<<<nb_local, 512, 0, st>>>(
       pk, (const int4*)my_scratch, (const unsigned int*)seq_ctrs, (int)slot_stride16, (int)rank);
   chk_launch();
 }
