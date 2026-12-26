@@ -579,6 +579,12 @@ void gdn_chunk_h_kernel(
           ? *(const uint4*)(ag + (size_t)(a_row0 + 32) * ars) : make_uint4(0u, 0u, 0u, 0u);
       const uint4 ar3 = (a_row0 + 48 < nval && j0a <= a_row0 + 48)
           ? *(const uint4*)(ag + (size_t)(a_row0 + 48) * ars) : make_uint4(0u, 0u, 0u, 0u);
+      const uint2 vv0 = (t0 < nval)
+          ? *(const uint2*)(v + (size_t)(c0 + t0) * vrs + (size_t)hv * VD + v0 + vg * 4)
+          : make_uint2(0u, 0u);
+      const uint2 vv1 = (t1_s3 < nval)
+          ? *(const uint2*)(v + (size_t)(c0 + t1_s3) * vrs + (size_t)hv * VD + v0 + vg * 4)
+          : make_uint2(0u, 0u);
 
       float u0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
       float u1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -605,9 +611,8 @@ void gdn_chunk_h_kernel(
         }
       }
 
-      auto write_w = [&](int tok, const float (&u)[4]) {
+      auto write_w = [&](int tok, const float (&u)[4], uint2 vv) {
         if (tok < nval) {
-          const uint2 vv = *(const uint2*)(v + (size_t)(c0 + tok) * vrs + (size_t)hv * VD + v0 + vg * 4);
           const float bt = s_bt[tok], ge = s_ge[tok];
           const float w0 = bt * (gdn_bf2f_lo(vv.x) - ge * u[0]);
           const float w1 = bt * (gdn_bf2f_hi(vv.x) - ge * u[1]);
@@ -624,8 +629,8 @@ void gdn_chunk_h_kernel(
           sW[vg * 4 + 3][tok] = 0;
         }
       };
-      write_w(t0, u0);
-      write_w(t1_s3, u1);
+      write_w(t0, u0, vv0);
+      write_w(t1_s3, u1, vv1);
 
       const uint4 arr[4] = { ar0, ar1, ar2, ar3 };
 #pragma unroll
