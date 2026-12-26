@@ -567,6 +567,7 @@ int r2d_rad_gdn_recurrent_update(const RadArgs*, RadStream);
 int r2d_rad_gdn_conv_recurrent_update(const RadArgs*, RadStream);
 int r2d_rad_gdn_conv_recurrent_update_had(const RadArgs*, RadStream);
 int r2d_rad_gdn_gated_rmsnorm   (const RadArgs*, RadStream);
+int r2d_rad_gdn_gated_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int r2d_rad_dflash_conv_had_quant_i8g(const RadArgs*, RadStream);
 int r2d_rad_dflash_conv_add_rmsnorm  (const RadArgs*, RadStream);
 
@@ -1006,6 +1007,7 @@ int r2d_shape_qk_norm_rope_gate_kv_store_streamed(const RadParam*, int, int oper
                                                   RadOpdDesc*);
 int r2d_shape_rope_table        (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gdn_gated_rmsnorm (const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_gdn_gated_rmsnorm_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 
 int r2d_shape_all_reduce           (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_all_gather           (const RadParam*, int, int operand, RadOpdDesc*);

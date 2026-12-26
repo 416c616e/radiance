@@ -985,6 +985,20 @@ extern "C" int r2d_shape_gdn_gated_rmsnorm(const RadParam* p, int n_p, int opera
     R2D_PICK(l);
 }
 
+extern "C" int r2d_shape_gdn_gated_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                         RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t ch = pi(p, n_p, "channels");
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M, ch),
+        opd((uint32_t)RAD_BF16, M, ch),
+        opd((uint32_t)RAD_F32,  ch),
+        opd((uint32_t)RAD_I8,   M, ch),
+        opd((uint32_t)RAD_F32,  M, 1),
+    };
+    R2D_PICK(l);
+}
+
 /* ==========================================================================================
  * Collectives (shims in r2d_ar_entry.hip).
  *

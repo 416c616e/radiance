@@ -1038,6 +1038,9 @@ static const RadConstraint cGdnConvRecurrentUpdate[] = {
 static const RadConstraint cGdnGatedRmsNorm[] = {
     C_EQ("channels", 128),
 };
+static const RadConstraint cGdnGatedRmsNormHadI8g[] = {
+    C_EQ("channels", 128), C_EQ("group", 128),
+};
 
 /* ---- all-gather -------------------------------------------------------------------------------
  * Issued only by the vocab-parallel sampler's candidate merge. No `exact` key: a gather moves its
@@ -5079,6 +5082,15 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cGdnGatedRmsNorm), NOTUNE,
   nullptr, nullptr, r2d_rad_gdn_gated_rmsnorm, nullptr, nullptr, nullptr,
   r2d_shape_gdn_gated_rmsnorm },
+
+{ "gdn_gated_rmsnorm_had_quant_i8g_h128", "gdn_gated_rmsnorm_had_quant_i8g", "gdn",
+  "fused gated rms norm + fwht128 + per-group int8 quantisation (prefill GDN out)",
+  "128 channels per row, group 128, one wave per row; silu or sigmoid gate; bit-exact vs pair",
+  "bf16 x / z, fp32 weight -> i8 q, fp32 scale",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGdnGatedRmsNormHadI8g), NOTUNE,
+  nullptr, nullptr, r2d_rad_gdn_gated_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
+  r2d_shape_gdn_gated_rmsnorm_had_quant_i8g },
 
 /* ---------------------------------------------------------------------------- all-reduce ----
  * The two-shot rows outrank the one-shots (see the all-reduce constraints above). */
