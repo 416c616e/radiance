@@ -52,6 +52,19 @@ __global__ __launch_bounds__(256) void r2d_r4dchain_prefetch(const int4* __restr
     asm volatile("" ::"v"(acc));
 }
 
+__global__ __launch_bounds__(256) void r2d_r4dchain_prefetch64(const int4* __restrict__ p, size_t n16) {
+    r2d_chain_wait();
+    r2d_chain_done();
+    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t nt  = (size_t)gridDim.x * blockDim.x;
+    unsigned acc = 0u;
+    for (size_t i = tid; i < n16; i += nt) {
+        const int4 v = p[i];
+        acc ^= (unsigned)(v.x ^ v.y ^ v.z ^ v.w);
+    }
+    asm volatile("" ::"v"(acc));
+}
+
 }  // namespace
 
 extern "C" int r2d_rad_layout_any(const RadParam*, int, int, const RadEncoding*, const int*,
@@ -85,9 +98,14 @@ extern "C" int r2d_rad_prefetch(const RadArgs* a, RadStream stream) {
      * Explicit per-site `blocks` budgets from the architecture are honored directly. */
     if (ch && blocks <= 0 && nb > 13) nb = 13;
     const size_t n16 = (size_t)(bytes / 16);
-    if (ch && n16 <= (size_t)UINT32_MAX)
-        return R2D_EMIT(stream, r2d_r4dchain_prefetch, dim3((unsigned)nb), dim3(256), 0,
-                        (const int4*)w->data, (uint32_t)n16);
+    const size_t nt  = (size_t)nb * 256u;
+    if (ch) {
+        if (n16 <= (size_t)UINT32_MAX - nt)
+            return R2D_EMIT(stream, r2d_r4dchain_prefetch, dim3((unsigned)nb), dim3(256), 0,
+                            (const int4*)w->data, (uint32_t)n16);
+        return R2D_EMIT(stream, r2d_r4dchain_prefetch64, dim3((unsigned)nb), dim3(256), 0,
+                        (const int4*)w->data, n16);
+    }
     return R2D_EMIT(stream, prefetch_kernel, dim3((unsigned)nb), dim3(256), 0,
                     (const int4*)w->data, n16);
 }

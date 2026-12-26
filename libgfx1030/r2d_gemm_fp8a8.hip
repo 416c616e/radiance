@@ -2998,8 +2998,10 @@ constexpr int kI8gCtrStride = 256;   /* supports nout <= 32768 */
 struct I8gCtrBlock {
     unsigned int* base = nullptr;
     int           next = 0;
+    int           live = 0;
 };
 struct I8gInst {
+    int           dev = 0;
     unsigned int* ctr = nullptr;
 };
 
@@ -3212,20 +3214,36 @@ extern "C" int r2d_rad_gemm_i8a8h_gated_init(const RadParam*, int, int, int, voi
     }
     if (blk.next >= kI8gCtrSlots) return R2D_NO(RAD_E_FULL);
     I8gInst* in = new I8gInst;
+    in->dev = dev;
     in->ctr = blk.base + (size_t)blk.next * kI8gCtrStride;
     ++blk.next;
+    ++blk.live;
     *out = in;
     return RAD_OK;
 }
 
 extern "C" void r2d_rad_gemm_i8a8h_gated_fini(void* inst) {
-    delete (I8gInst*)inst;
+    I8gInst* in = (I8gInst*)inst;
+    if (!in) return;
+    std::lock_guard<std::mutex> lk(g_i8g_mu);
+    auto it = g_i8g_blocks.find(in->dev);
+    if (it != g_i8g_blocks.end() && it->second.live > 0 && --it->second.live == 0) {
+        int prev = 0;
+        const bool moved = hipGetDevice(&prev) == hipSuccess && prev != in->dev &&
+                           hipSetDevice(in->dev) == hipSuccess;
+        (void)hipFree(it->second.base);
+        if (moved) (void)hipSetDevice(prev);
+        g_i8g_blocks.erase(it);
+    }
+    delete in;
 }
 
 extern "C" int64_t r2d_rad_gemm_i8a8h_gated_m16_scratch(const RadArgs* a) {
     const long long M = r2d_geti_or(a, "M", 0), N = r2d_geti_or(a, "N", 0);
     if (M < 1 || M > R2D_GEMM_FP8_MAX_M || N < 1) return 0;
-    return M <= 16 ? (M * (N / 2) * 2) : (M * N * 2);
+    /* Size for the unfused fallback (M * N * 2) as well as the fused path (M * (N/2) * 2),
+     * because M <= 16 may fall back when !rot_eq, nout/128 > kI8gCtrStride, or A is unaligned. */
+    return M * N * 2;
 }
 
 extern "C" int r2d_rad_gemm_i8a8h_gated_m16(const RadArgs* a, RadStream s) {
@@ -3264,7 +3282,10 @@ extern "C" int r2d_rad_gemm_i8a8h_gated_m16(const RadArgs* a, RadStream s) {
     const bool rot_eq = (SK <= 1) || (ng <= 1) || (((nout / 16) * 5) % ng == 0);
     const bool use_fused = (M <= 16) && i8v_takes((int)M, (int)K, a_ld, r2d_p(ta)) &&
                            (nout / 128 <= kI8gCtrStride) && rot_eq && inst && inst->ctr &&
-                           (ty || (a->scratch && a->scratch_bytes >= M * nout * 2)) &&
+                           r2d_aligned(r2d_p(tq), 4) && (q_ld % 4 == 0) &&
+                           (ty ? (r2d_aligned(r2d_p(ty), 8) && (y_ld % 4 == 0))
+                               : (a->scratch && r2d_aligned(a->scratch, 8) &&
+                                  a->scratch_bytes >= M * nout * 2)) &&
                            SK >= 1 && SK <= 16 && ((K / 128) % SK == 0);
     if (use_fused) {
         uint16_t* y_buf = ty ? (uint16_t*)r2d_p(ty) : (uint16_t*)a->scratch;

@@ -439,6 +439,7 @@ struct ScatterM1Lds {
     uint8_t cnt[kMaxExpert + 1];
     int8_t  slot[kMaxExpert + 1];
 };
+static_assert(kMaxExpert <= 2u * 8u * kWave, "ScatterM1Lds::wt[2][8] assumes kMaxExpert <= 512");
 
 /* `lg` is neither const nor __restrict__: every block writes it and the last one reads it back. */
 template <uint32_t MAXOWN, uint32_t NW, bool M16, int MT_FIXED = 0>
