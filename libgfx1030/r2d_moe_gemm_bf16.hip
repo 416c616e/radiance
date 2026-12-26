@@ -619,8 +619,8 @@ extern "C" int r2d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
     if (w_ld % 8 || w_s0 % 16) return R2D_NO(RAD_E_STRIDE);
 
     const uint32_t ny = (uint32_t)(N / 64);
-    const bool chain = r2d_geti_or(a, "chain", 0) != 0 && (T <= 128 || mg_decode_band(T, n_expert));
-    if (n_expert <= 8 && T <= 128) {
+    const bool chain = r2d_geti_or(a, "chain", 0) != 0 && (T <= 256 || mg_decode_band(T, n_expert));
+    if (n_expert <= 8 && T <= 256) {
         const dim3 g((unsigned)(N / 4), (unsigned)(n_expert + 1));
         emit_rc = chain
             ? R2D_EMIT(stream, (mg_dec_small_exp_kernel<4, 4, r4dchain>), g, dim3(4 * kMgWave), 0,

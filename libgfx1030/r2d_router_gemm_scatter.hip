@@ -348,8 +348,12 @@ __device__ __forceinline__ void rg_m16_phase(const uint16_t* __restrict__ A,
                                             int ld, int m0, bool gate, uint32_t tid,
                                             uint32_t wave, uint32_t lane, uint32_t NW) {
     if ((NW % (uint32_t)SK) == 0u && MT <= 16) {
-        constexpr int MB = (MT <= 4) ? MT : 4;
-        rg_m16_group<MT, 2, true, MB>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
+        if constexpr (MT >= 13) {
+            rg_m16_group<MT, 2, true, 2>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
+        } else {
+            constexpr int MB = (MT <= 4) ? MT : 4;
+            rg_m16_group<MT, 2, true, MB>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
+        }
     } else {
     const int Ks = K / SK;
     for (uint32_t it = wave; it < (uint32_t)ncol * (uint32_t)SK; it += NW) {
@@ -374,6 +378,7 @@ __device__ __forceinline__ void rg_m16_phase(const uint16_t* __restrict__ A,
 #pragma unroll
                     for (int p = 0; p < 4; ++p)
                         acc[i] = r2d_fdot2_f32_bf16(ap[p], wp[p], acc[i]);
+                    if constexpr (MT >= 13) __builtin_amdgcn_sched_barrier(0);
                 }
             }
             if (has_tail) {
@@ -387,6 +392,7 @@ __device__ __forceinline__ void rg_m16_phase(const uint16_t* __restrict__ A,
 #pragma unroll
                     for (int p = 0; p < 4; ++p)
                         acc[i] = r2d_fdot2_f32_bf16(ap[p], wp[p], acc[i]);
+                    if constexpr (MT >= 13) __builtin_amdgcn_sched_barrier(0);
                 }
             }
         }
