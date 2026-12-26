@@ -283,6 +283,12 @@ struct RowCache {
     }
 
     void wait_published(uint32_t e) {
+        for (int i = 0; i < 4096; ++i) {
+            if (published.load(std::memory_order_acquire) != e) return;
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#endif
+        }
         waiters.fetch_add(1, std::memory_order_seq_cst);
         if (published.load(std::memory_order_seq_cst) == e)
             published.wait(e, std::memory_order_acquire);
