@@ -446,7 +446,7 @@ void r2d_ar_twoshot_3rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long peer_flags1, long my_scratch, long my_flags, long seq_ctrs,
                                 long slot_stride16, long inp, long out, long n_elem, long dtype,
                                 long rank, long stream, long nblocks, long nthreads, long drain,
-                                long acq, long pub);
+                                long acq, long pub, long pieces);
 void r2d_ar_twoshot_4rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                 long peer_flags0, long peer_flags1, long peer_flags2,
                                 long my_scratch, long my_flags, long seq_ctrs,
