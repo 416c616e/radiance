@@ -115,6 +115,12 @@ int chain_asks(void* stream, const void* src, void* dst, uint64_t bytes, unsigne
  * launch finds there skips on it (tests/device_test.cpp). */
 int chains(void* stream);
 
+/* Drain `stream` and read its chained-launch counters: `issued` is s->chain_issued and
+ * `completed` is *s->chain_ctr. When idle they must match; drift means a non-chained
+ * r4dchain* dispatch incremented the counter via a stale chain record or a chained dispatch
+ * failed to complete it (tests/device_test.cpp). RAD_E_UNSUPPORTED without a chain counter. */
+int chain_counters(void* stream, uint64_t* issued, uint64_t* completed);
+
 /* Whether RADIANCE_AQL_CHAIN=0 disabled chained launches at the AQL stream layer while keeping
  * kernel arguments in VRAM and leaving rad_dev_chain_enabled() intact for lane-0 prefetching. */
 bool chain_env_off();
@@ -122,6 +128,10 @@ bool chain_env_off();
 /* Non-null reason when every AQL device disables chaining by default (host-memory kargs or
  * low-CU guard without RADIANCE_AQL_HOST_CHAIN=1). */
 const char* chain_blocked_why();
+
+/* Sample NUMA residency of pinned host ranges via move_pages (Linux) and report any mbind errno. */
+void pinned_numa_stats(int* target_node, int* spilled_node, int64_t* total_bytes,
+                       int64_t* spilled_bytes, int* mbind_errno);
 
 }  // namespace aql
 }  // namespace rad
