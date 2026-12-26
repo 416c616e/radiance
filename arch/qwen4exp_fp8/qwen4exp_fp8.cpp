@@ -134,6 +134,8 @@ constexpr int64_t kPrefetchBlocksSingle = 32;
 constexpr int64_t kPrefetchBlocksTriple = 11;
 constexpr int64_t kPrefetchBlocksVerifyShort = 16;
 constexpr int64_t kPrefetchBlocksVerify = 32;
+/* At T >= kVerifyLongRows Mixer AR runs hc_ffn.op_pf_down (11) beside op_pf_router_v (22) = 33 < 36 WGPs. */
+constexpr int64_t kPrefetchBlocksVerifyRouter = 22;
 constexpr int64_t kVerifyLongRows = 8;
 /* A layer's router likewise, read behind its mixer's out projection, beside the mixer's reduction
  * and the feed-forward's connection read (both latency, with the card's memory mostly idle): the
@@ -163,7 +165,7 @@ struct Layer {
      * deployment reads no weights ahead. */
     rad_op       op_pf_router = 0;
     rad_op       op_pf_router_s = 0;
-    /* The same at a verify step's workgroup count (kPrefetchBlocksVerify), from kVerifyLongRows rows. */
+    /* The same at a verify step's workgroup count (kPrefetchBlocksVerifyRouter), from kVerifyLongRows rows. */
     rad_op       op_pf_router_v = 0;
     /* Next layer's mixer input weight (ssm_inz / attn_qg), read beside the preceding FFN AR at T=1. */
     rad_op       op_pf_in = 0;
@@ -1967,7 +1969,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (kGdnOutPrefetchBytes), and the full-attention layers' beside the attention
      * (kAttnOutPrefetchBytes). At more than one rank; --weight-prefetch off declares none. */
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
-        for (Layer& lay : m.layers) {
+        for (size_t li = 0; li < m.layers.size(); ++li) {
+            Layer& lay = m.layers[li];
             if (lay.full) {
                 lay.attn.op_pf_o = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes,
                                                  kPrefetchBlocksSingle);
@@ -1977,7 +1980,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                    kPrefetchBlocksVerify);
                 lay.attn.pf_o_s_rows = kVerifyRows;
                 lay.attn.pf_o_v_rows = kVerifyLongRows;
-                if (lay.attn.qg.w)
+                if (li > 0 && lay.attn.qg.w)
                     lay.op_pf_in = decl_prefetch(b, lay.attn.qg.w, (int64_t)8 << 20,
                                                  kPrefetchBlocksTriple);
                 continue;
@@ -1992,7 +1995,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                   kPrefetchBlocksVerify);
             lay.gdn.pf_out_s_rows = kVerifyRows;
             lay.gdn.pf_out_v_rows = kVerifyLongRows;
-            if (lay.gdn.in.w)
+            if (li > 0 && lay.gdn.in.w)
                 lay.op_pf_in = decl_prefetch(b, lay.gdn.in.w, (int64_t)8 << 20,
                                              kPrefetchBlocksTriple);
         }
@@ -2003,7 +2006,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.op_pf_router_s = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
                                                kPrefetchBlocksVerifyShort);
             lay.op_pf_router_v = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
-                                               kPrefetchBlocksVerify);
+                                               kPrefetchBlocksVerifyRouter);
         }
         /* Connection matrices read beside the mixer and FFN all-reduces: 3 x 11 = 33 blocks
          * per AR window at T = 1 (strictly below 36 WGPs on gfx1030). */
