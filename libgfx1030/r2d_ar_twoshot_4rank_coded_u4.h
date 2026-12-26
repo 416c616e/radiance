@@ -530,8 +530,10 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
   const int cA = b * cpb;
   const int cB = (cA + cpb < sc_max) ? (cA + cpb) : sc_max;
 
+  const int kOff[NPEERS] = {1, 3, 2};
   for (int i = 0; i < NPEERS; ++i) {
-    const int p = (i + rank) % NPEERS;
+    const int dst_rank = (rank + kOff[i]) & 3;
+    const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
     const int owner = peers.rank[p];
     const int g_len = sh.off[owner + 1] - sh.off[owner];
     const int c_len = (g_len + kCg - 1) / kCg;
@@ -621,9 +623,11 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
     for (int p = 0; p < NPEERS; ++p) pbase[p] = r2d_ar_load_nt_u4(&peer_base[peers.rank[p]][c]);
 
     auto push_u4 = [&](int u, uint4 q) {
+      const int kOff[NPEERS] = {1, 3, 2};
 #pragma unroll
       for (int i = 0; i < NPEERS; ++i) {
-        const int p = (i + rank) % NPEERS;
+        const int dst_rank = (rank + kOff[i]) & 3;
+        const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
         r2d_ar_store_nt_u4(&((uint4*)pslot[p])[cbase + u * kWave], q);
       }
     };
@@ -664,9 +668,11 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
       if (live && e.base == 0xFFu) {
         e.w[0] = (unsigned)o.x; e.w[1] = (unsigned)o.y; e.w[2] = (unsigned)o.z;
         const size_t sh_idx = ((size_t)c * 4 + t) * kWave + lane;
+        const int kOff[NPEERS] = {1, 3, 2};
 #pragma unroll
         for (int i = 0; i < NPEERS; ++i) {
-          const int p = (i + rank) % NPEERS;
+          const int dst_rank = (rank + kOff[i]) & 3;
+          const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
           r2d_ar_store_nt_u1(&((unsigned int*)(pslot[p] + shad_off_bytes))[sh_idx], (unsigned)o.w);
         }
       }
@@ -696,9 +702,11 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
     push_u4(2, make_uint4(e2.w[2], e3.w[0], e3.w[1], e3.w[2]));
     if (lane == 0) {
       const uint4 bu = make_uint4(b0, b1, b2, b3);
+      const int kOff[NPEERS] = {1, 3, 2};
 #pragma unroll
       for (int i = 0; i < NPEERS; ++i) {
-        const int p = (i + rank) % NPEERS;
+        const int dst_rank = (rank + kOff[i]) & 3;
+        const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
         r2d_ar_store_nt_u4(&((uint4*)(pslot[p] + base_off_bytes))[c], bu);
       }
     }
