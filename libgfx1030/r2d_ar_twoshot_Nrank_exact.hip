@@ -840,9 +840,22 @@ void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
   };
   hipStream_t st = (hipStream_t)stream;
   r2d_ar_aql_next_fence(st, kR2dArFenceRelSys);
+  unsigned int row_mul = 0u, row_sh = 0u;
+  if (row_g > 0) {
+    const unsigned d = (unsigned)row_g;
+    if ((d & (d - 1u)) == 0u) {
+      row_mul = 0u;
+      row_sh  = (unsigned)__builtin_ctz(d);
+    } else {
+      const unsigned s = 32u - (unsigned)__builtin_clz(d - 1u);
+      row_sh  = s - 1u;
+      row_mul = (unsigned)(((1ULL << (32u + row_sh)) + (unsigned long long)d - 1ULL) /
+                           (unsigned long long)d);
+    }
+  }
   r2d_coded4::coded4_coarse_push1_kernel<<<nb, 512, 0, st>>>(
       (const int4*)inp, peers, (const unsigned int*)seq_ctrs, sh, slot_stride_bytes,
-      base_off, shad_off, (int)rank, row_g, pitch_g, off_g);
+      base_off, shad_off, (int)rank, row_g, pitch_g, off_g, row_mul, row_sh);
   chk_launch("push1");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
@@ -856,7 +869,7 @@ void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
   r2d_coded4::coded4_coarse_reduce_local_kernel<<<nb_local, 512, 0, st>>>(
       (const int4*)inp, (const char*)my_scratch, (int4*)out,
       (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, (int)rank,
-      row_g, pitch_g, off_g);
+      row_g, pitch_g, off_g, row_mul, row_sh);
   chk_launch("reduce_local");
 }
 

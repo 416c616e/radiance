@@ -1068,6 +1068,32 @@ extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
             if (i < j && op_a[i] < op_a[j] + 4 * nb_a[j] && op_a[j] < op_a[i] + 4 * nb_a[i])
                 return R2D_NO(RAD_E_INVAL);
         }
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
+                             tot_bytes <= in->host_slot_bytes;
+    if (use_host_mb) {
+        R2dArCfg cfgv;
+        r2d_cfg_ar(a, &cfgv);
+        const long words16 = tot_bytes / 16;
+        int nb = cfgv.nblocks > 0 ? cfgv.nblocks : 4;
+        int nt = cfgv.nthreads > 0 ? cfgv.nthreads : 512;
+        if (r2d_pgeti_or(a->p, a->n_p, "nblocks", 0) <= 0) {
+            if (words16 <= 512) {
+                nb = 1;
+                nt = (words16 <= 64) ? 256 : 512;
+            } else if (nb > 4) {
+                nb = 4;
+            }
+        }
+        if (nt > 512) nt = 512;
+        R2D_TRY("ar_gather_pack_4rank_host_mb",
+            r2d_ar_gather_pack_4rank_host_mb(
+                in->peer_scratch_host[0], in->peer_scratch_host[1], in->peer_scratch_host[2],
+                in->peer_flags_host[0], in->peer_flags_host[1], in->peer_flags_host[2],
+                in->my_scratch_host, in->my_flags_host, in->my_seq_host, in->host_slot16,
+                nseg, inp_ptrs, out_ptrs, nbytes_arr, in->rank, (long)(uintptr_t)s,
+                nb, nt, cfgv.drain, /*acq=*/2, cfgv.pub));
+        return RAD_OK;
+    }
     if (tot_bytes / 16 > in->slot16) return R2D_NO(RAD_E_SCRATCH);
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     R2dArCfg cfgv;

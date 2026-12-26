@@ -554,7 +554,7 @@ __global__ __launch_bounds__(512) void r2d_ar_gather4_pack_push_kernel(
       const int lo = start > s0 ? start : s0;
       const int hi = end < s1 ? end : s1;
       const int4* src = pk.in[s];
-      for (int k = lo + tid; k < hi; k += 512) r2d_ar_store_nt_i4(&dst[k], r2d_ar_load_nt_i4(&src[k - s0]));
+      for (int k = lo + tid; k < hi; k += 512) r2d_ar_store_nt_i4(&dst[k], src[k - s0]);
     }
   }
 }
@@ -671,4 +671,122 @@ extern "C" void r2d_ar_gather_pack_4rank_coarse(
   r2d_ar_gather4_pack_place_kernel<<<nb_local, 512, 0, st>>>(
       pk, (const int4*)my_scratch, (const unsigned int*)seq_ctrs, (int)slot_stride16, (int)rank);
   chk_launch();
+}
+
+__global__ void r2d_ar_gather4_pack_host_mb_kernel(
+    R2dGatherPack6 pk, R2dArWidePeers<int4, 3> peers, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
+    int slot_stride16, int rank, int drain, int acq, int pub) {
+  constexpr int WS = 4;
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  __shared__ unsigned int s_seq, s_slot;
+  r2d_ar_seq_take(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+  const unsigned int val = 2u * s_seq;
+  const int parity = (int)s_slot;
+
+  const int tot16 = pk.off16[pk.nseg];
+  const int w = (tot16 + nb - 1) / nb;
+  const int start = b * w;
+  const int end = (start + w < tot16) ? (start + w) : tot16;
+
+  int4* dst = peers.scratch[0] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+  for (int s = 0; s < pk.nseg; ++s) {
+    const int s0 = pk.off16[s], s1 = pk.off16[s + 1];
+    const int lo = start > s0 ? start : s0;
+    const int hi = end < s1 ? end : s1;
+    const int4* src = pk.in[s];
+    for (int k = lo + tid; k < hi; k += nt) dst[k] = src[k - s0];
+  }
+
+  r2d_ar_handshake<WS>(peers, my_flags, b, rank, val, drain, acq, pub);
+
+  const int4* pbase[WS];
+#pragma unroll
+  for (int r = 0; r < WS; ++r)
+    pbase[r] = my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16;
+
+  for (int s = 0; s < pk.nseg; ++s) {
+    const int s0 = pk.off16[s], s1 = pk.off16[s + 1];
+    const int len = s1 - s0;
+    const int lo = start > s0 ? start : s0;
+    const int hi = end < s1 ? end : s1;
+    int4* out = pk.out[s];
+    const int4* in_self = pk.in[s];
+    const bool self_in_place = (out + (size_t)rank * len == in_self);
+    for (int k = lo + tid; k < hi; k += nt) {
+      const int rel = k - s0;
+#pragma unroll
+      for (int r = 0; r < WS; ++r) {
+        if (r == rank && self_in_place) continue;
+        out[(size_t)r * len + rel] = (r == rank) ? in_self[rel] : pbase[r][k];
+      }
+    }
+  }
+}
+
+extern "C" void r2d_ar_gather_pack_4rank_host_mb(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2, long my_scratch,
+    long my_flags, long seq_ctrs, long slot_stride16,
+    int nseg, const long* inp_ptrs, const long* out_ptrs, const long* nbytes_arr,
+    long rank, long stream, long nblocks, long nthreads, long drain, long acq, long pub) {
+  constexpr int WS = 4;
+  constexpr int NPEERS = 3;
+  if (rank < 0 || rank >= WS)
+    throw std::runtime_error("all_gather_pack host_mb: rank out of range");
+  if (nseg < 1 || nseg > 6)
+    throw std::runtime_error("all_gather_pack host_mb: nseg must be 1..6");
+
+  R2dGatherPack6 pk{};
+  pk.nseg = nseg;
+  pk.off16[0] = 0;
+  for (int s = 0; s < nseg; ++s) {
+    if (nbytes_arr[s] <= 0 || (nbytes_arr[s] % 16) != 0)
+      throw std::runtime_error("all_gather_pack host_mb: segment bytes must be >0 and 16B-aligned");
+    pk.in[s] = (const int4*)inp_ptrs[s];
+    pk.out[s] = (int4*)out_ptrs[s];
+    pk.off16[s + 1] = pk.off16[s] + (int)(nbytes_arr[s] / 16);
+  }
+  const int tot16 = pk.off16[nseg];
+  if ((long)tot16 > (long)slot_stride16)
+    throw std::runtime_error("all_gather_pack host_mb: packed message exceeds slot stride");
+
+  int nb = (int)nblocks;
+  if (nb < 1) nb = 4;
+  if (nb > tot16) nb = tot16;
+  if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
+  int nt = (int)nthreads;
+  if (nt < 64) nt = 64;
+  if (nt > 512) nt = 512;
+
+  const long ps[NPEERS] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long pf[NPEERS] = {peer_flags0, peer_flags1, peer_flags2};
+  R2dArWidePeers<int4, NPEERS> peers{};
+  for (int i = 0; i < NPEERS; ++i) {
+    if (!ps[i] || !pf[i])
+      throw std::runtime_error("all_gather_pack host_mb: null peer pointer");
+    peers.scratch[i] = (int4*)ps[i];
+    peers.flags[i] = (unsigned int*)pf[i];
+    peers.rank[i] = (i < (int)rank) ? i : i + 1;
+  }
+
+  const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
+  const long flag_bytes = (long)nb * WS * 16L * (long)sizeof(unsigned int);
+  r2d_ar_check_extent(my_scratch, slot_bytes, "all_gather_pack host_mb", "my_scratch");
+  r2d_ar_check_extent(my_flags, flag_bytes, "all_gather_pack host_mb", "my_flags");
+  r2d_ar_check_extent(seq_ctrs, 2L * R2D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                      "all_gather_pack host_mb", "seq_ctrs");
+  for (int i = 0; i < NPEERS; ++i) {
+    r2d_ar_check_extent(ps[i], slot_bytes, "all_gather_pack host_mb", "peer scratch");
+    r2d_ar_check_extent(pf[i], flag_bytes, "all_gather_pack host_mb", "peer flags");
+  }
+
+  hipStream_t st = (hipStream_t)stream;
+  r2d_ar_gather4_pack_host_mb_kernel<<<nb, nt, 0, st>>>(
+      pk, peers, (const int4*)my_scratch, (unsigned int*)my_flags,
+      (unsigned int*)seq_ctrs, (int)slot_stride16, (int)rank,
+      (int)drain, (int)acq, (int)pub);
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    throw std::runtime_error(std::string("all_gather_pack host_mb: ") + hipGetErrorString(err));
 }

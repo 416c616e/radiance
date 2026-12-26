@@ -170,6 +170,19 @@ static const char* src_l(Names& nm, bool gguf, const char* pre, long long l,
                 : nm.ckpt("%s.%lld.%s", pre, l, hf_suffix);
 }
 
+struct OwnedEvent {
+    RadEvent e = nullptr;
+    OwnedEvent() = default;
+    ~OwnedEvent() { if (e) rad_event_destroy(e); }
+    OwnedEvent(const OwnedEvent&) = delete;
+    OwnedEvent& operator=(const OwnedEvent&) = delete;
+    OwnedEvent(OwnedEvent&& o) noexcept : e(o.e) { o.e = nullptr; }
+    OwnedEvent& operator=(OwnedEvent&& o) noexcept {
+        if (this != &o) { if (e) rad_event_destroy(e); e = o.e; o.e = nullptr; }
+        return *this;
+    }
+};
+
 struct Model {
     Names          nm{""};
     Geom           g{};
@@ -338,6 +351,7 @@ struct Model {
     rad_op   op_rs_ov_strip[MoeQ::kDnStrips] = {};
     rad_op   op_ag_moe = 0, op_ag_moe_prot = 0, op_ag_x = 0, op_ag_gdn = 0;
     rad_op   op_ag_moe_q8 = 0, op_ag_moe_meta = 0;
+    OwnedEvent ev_ag_moe0;
     rad_op   op_ag_qsa = 0, op_ag_qsa_fast = 0;
     rad_op   op_ag_qsa_sel = 0, op_ag_qsa_sel_fast = 0, op_ag_h = 0;
     rad_buf  b_ple_halo = 0;
@@ -2962,6 +2976,11 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     m.full_moe_pipe ? 1 : 0);
     }
 
+    if (sp_hc_ok && m.op_ag_moe_q8 && m.op_ag_moe_meta && !m.ev_ag_moe0.e) {
+        RadEvent ev = nullptr;
+        if (rad_event_create(&ev) == RAD_OK) m.ev_ag_moe0.e = ev;
+    }
+
     auto issue_rs = [&](int64_t p) {
         const int64_t nn = rn_pad(p);
         RAD_ISSUE_N(c, m.op_rs_ov, nn * g.n_embd,
@@ -3460,9 +3479,19 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 l.hc_ffn.wread_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
                 l.mlp.route_sp(c, m.b_sp_x, sp0(0), sr(0), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
                 wait1();
-                on1(true, [&] { issue_ag_moe(0, ag_x_now); });
+                const bool split_ag1 = full_m && !ag_x_now && m.op_ag_moe_q8 && m.op_ag_moe_meta;
+                on1(true, [&] {
+                    issue_ag_moe(0, ag_x_now);
+                    if (split_ag1 && m.ev_ag_moe0.e)
+                        rad_event_record(m.ev_ag_moe0.e, rad_stream(c));
+                });
                 l.hc_ffn.wread_sp(c, rp(1), sr(1), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(1));
-                if (full_m && !ag_x_now && m.op_ag_moe_q8 && m.op_ag_moe_meta) {
+                if (split_ag1 && m.ev_ag_moe0.e) {
+                    on1(true, [&] { issue_ag_moe_q8(1); });
+                    l.mlp.route_sp(c, m.b_sp_x, sp0(1), sr(1), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
+                    on1(true, [&] { issue_ag_moe_meta(1); });
+                    rad_event_wait(rad_stream(c), m.ev_ag_moe0.e);
+                } else if (split_ag1) {
                     wait1();
                     on1(true, [&] { issue_ag_moe_q8(1); });
                     l.mlp.route_sp(c, m.b_sp_x, sp0(1), sr(1), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);

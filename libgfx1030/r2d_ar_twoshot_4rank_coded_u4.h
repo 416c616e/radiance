@@ -510,11 +510,17 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
 
 // ---- Split-kernel 5-stage coarse coded_u4 (GL2 write-combining + 12.125 b/elem) ----
 
+__device__ __forceinline__ int fast_div_u32(int g, unsigned mul, unsigned sh) {
+  return mul ? (int)(__umulhi((unsigned)g, mul) >> sh)
+             : (int)((unsigned)g >> sh);
+}
+
 __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
     const int4* __restrict__ in4, R2dArWidePeers<char, 3> peers,
     const unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
     long base_off_bytes, long shad_off_bytes, int rank,
-    int row_g = 0, int pitch_g = 0, int off_g = 0) {
+    int row_g = 0, int pitch_g = 0, int off_g = 0,
+    unsigned int row_mul = 0u, unsigned int row_sh = 0u) {
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
   const int parity = (int)((__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
@@ -542,7 +548,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
     if (cA >= cE) continue;
     char* pslot = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes;
     const int4* src = (row_g > 0)
-        ? (in4 + (size_t)(sh.off[owner] / row_g) * (size_t)pitch_g * kLpg)
+        ? (in4 + (size_t)fast_div_u32(sh.off[owner], row_mul, row_sh) * (size_t)pitch_g * kLpg)
         : (in4 + (size_t)sh.off[owner] * kLpg);
     uint4* dst_pay = (uint4*)pslot;
     uint4* dst_base = (uint4*)(pslot + base_off_bytes);
@@ -554,7 +560,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
         const bool live = (g < g_len);
         size_t sidx = (size_t)g * kLpg + lig;
         if (row_g > 0 && live) {
-          const int r_loc = g / row_g;
+          const int r_loc = fast_div_u32(g, row_mul, row_sh);
           const int c_loc = g - r_loc * row_g;
           sidx = ((size_t)r_loc * (size_t)pitch_g + (size_t)(off_g + c_loc)) * kLpg + lig;
         }
@@ -785,7 +791,8 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce_local_kernel(
     const int4* __restrict__ in4, const char* __restrict__ my_base, int4* __restrict__ out4,
     const unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
     long base_off_bytes, long shad_off_bytes, int rank,
-    int row_g = 0, int pitch_g = 0, int off_g = 0) {
+    int row_g = 0, int pitch_g = 0, int off_g = 0,
+    unsigned int row_mul = 0u, unsigned int row_sh = 0u) {
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
   const int parity = (int)(__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
@@ -808,7 +815,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce_local_kernel(
   if (cA >= cE) return;
 
   const int4* my_in = (row_g > 0)
-      ? (in4 + (size_t)(sh.off[rank] / row_g) * (size_t)pitch_g * kLpg)
+      ? (in4 + (size_t)fast_div_u32(sh.off[rank], row_mul, row_sh) * (size_t)pitch_g * kLpg)
       : (in4 + (size_t)sh.off[rank] * kLpg);
 
   const uint4*        peer_pay[WS];
@@ -837,7 +844,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce_local_kernel(
       if (g >= my_g_len) return;
       size_t gidx = (size_t)g * kLpg + lig;
       if (row_g > 0) {
-        const int r_loc = g / row_g;
+        const int r_loc = fast_div_u32(g, row_mul, row_sh);
         const int c_loc = g - r_loc * row_g;
         gidx = ((size_t)r_loc * (size_t)pitch_g + (size_t)(off_g + c_loc)) * kLpg + lig;
       }

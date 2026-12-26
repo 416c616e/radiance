@@ -37594,6 +37594,81 @@ static void test_ar_gather_pack_4rank(const Plugin& pl, const std::vector<int>& 
     }
     ok(fmt("%s: 1-segment self-aliased gather across 4 ranks", name).c_str(),
        bad_self == 0, std::to_string(bad_self) + " mismatches");
+
+    /* Small-payload (31,744 B <= host_slot_bytes) 3-segment gather exercising shared_host_mb. */
+    const int64_t m0 = rows * 10, m1 = rows * 10, m2 = rows * 1;
+    std::vector<std::vector<uint8_t>> hm0((size_t)W), hm1((size_t)W), hm2((size_t)W);
+    std::atomic<int> init_err3{0};
+    std::fill(rcs.begin(), rcs.end(), 0);
+    std::vector<std::thread> th3;
+    for (int r = 0; r < W; ++r) {
+        th3.emplace_back([&, r]() {
+            (void)hipSetDevice(devs[(size_t)r]);
+            const int64_t tot_bf16 = (m0 * 4 + m1 * 2 + m2 * 2 + 1) / 2;
+            const RadParam params[] = {
+                PI("world_size", W), PS("dtype", "bf16"), PI("numel", tot_bf16),
+                PI("n_seg", 3), PI("overlap", overlap),
+                PI("n0", m0), PS("d0", "i32"),
+                PI("n1", m1), PS("d1", "bf16"),
+                PI("n2", m2), PS("d2", "bf16"),
+            };
+            void* inst = nullptr;
+            int rc = row->init ? row->init(params, (int)(sizeof(params) / sizeof(params[0])), r, W, &inst) : RAD_OK;
+            if (rc != RAD_OK) init_err3.store(1, std::memory_order_relaxed);
+            bar.wait();
+            if (init_err3.load(std::memory_order_relaxed)) {
+                rcs[(size_t)r] = rc != RAD_OK ? rc : RAD_E_STATE;
+                if (rc == RAD_OK && row->fini) row->fini(inst);
+                return;
+            }
+            auto fill_and_alloc = [&](int64_t bytes, uint8_t tag, void*& di, void*& do_) {
+                std::vector<uint8_t> h((size_t)bytes);
+                for (int64_t i = 0; i < bytes; ++i) h[(size_t)i] = (uint8_t)((i * 13 + tag + r * 29) & 0xFF);
+                di = nullptr; do_ = nullptr;
+                (void)hipMalloc(&di, (size_t)bytes);
+                (void)hipMalloc(&do_, (size_t)bytes * W);
+                st_memcpy(di, h.data(), (size_t)bytes, hipMemcpyHostToDevice);
+            };
+            void *di0, *do0, *di1, *do1, *di2, *do2;
+            fill_and_alloc(m0 * 4, 11, di0, do0);
+            fill_and_alloc(m1 * 2, 17, di1, do1);
+            fill_and_alloc(m2 * 2, 23, di2, do2);
+            RadTensor ts[6] = {
+                T(di0, RAD_I32,  { m0 }), T(do0, RAD_I32,  { W * m0 }),
+                T(di1, RAD_BF16, { m1 }), T(do1, RAD_BF16, { W * m1 }),
+                T(di2, RAD_BF16, { m2 }), T(do2, RAD_BF16, { W * m2 }),
+            };
+            RadArgs a{};
+            a.p = params; a.n_p = (int)(sizeof(params) / sizeof(params[0]));
+            a.t = ts; a.n_t = 6; a.instance = inst; a.rank = r; a.world_size = W;
+            hipStream_t s = nullptr; (void)hipStreamCreate(&s);
+            rc = row->launch(&a, (RadStream)s);
+            (void)hipStreamSynchronize(s);
+            (void)hipStreamDestroy(s);
+            hm0[(size_t)r].resize((size_t)m0 * 4 * W); st_memcpy(hm0[(size_t)r].data(), do0, (size_t)m0 * 4 * W, hipMemcpyDeviceToHost);
+            hm1[(size_t)r].resize((size_t)m1 * 2 * W); st_memcpy(hm1[(size_t)r].data(), do1, (size_t)m1 * 2 * W, hipMemcpyDeviceToHost);
+            hm2[(size_t)r].resize((size_t)m2 * 2 * W); st_memcpy(hm2[(size_t)r].data(), do2, (size_t)m2 * 2 * W, hipMemcpyDeviceToHost);
+            (void)hipFree(di0); (void)hipFree(do0); (void)hipFree(di1); (void)hipFree(do1); (void)hipFree(di2); (void)hipFree(do2);
+            bar.wait();
+            if (row->fini) row->fini(inst);
+            rcs[(size_t)r] = rc;
+        });
+    }
+    for (auto& t : th3) t.join();
+    int bad_hm = 0;
+    auto chk_hm = [&](const std::vector<std::vector<uint8_t>>& o, int64_t bytes, uint8_t tag) {
+        for (int r = 0; r < W; ++r) {
+            if ((rcs[(size_t)r] != RAD_OK && rcs[(size_t)r] != RAD_LINK_ENDED) ||
+                (int64_t)o[(size_t)r].size() < W * bytes) { ++bad_hm; continue; }
+            for (int sr = 0; sr < W; ++sr)
+                for (int64_t i = 0; i < bytes; ++i)
+                    if (o[(size_t)r][(size_t)sr * (size_t)bytes + (size_t)i] != (uint8_t)((i * 13 + tag + sr * 29) & 0xFF))
+                        ++bad_hm;
+        }
+    };
+    chk_hm(hm0, m0 * 4, 11); chk_hm(hm1, m1 * 2, 17); chk_hm(hm2, m2 * 2, 23);
+    ok(fmt("%s: 3-segment small shared_host_mb gather (31744 B) across 4 ranks", name).c_str(),
+       bad_hm == 0, std::to_string(bad_hm) + " mismatches");
 }
 
 static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const char* name) {
