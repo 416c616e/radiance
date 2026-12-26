@@ -663,10 +663,11 @@ void r2d_gemm_bf16_pf_16x32_kernel(
   }
 }
 
-enum { kBtLargeGrid = 192 };
+enum { kBtLargeGrid = 128 };
 
 int r2d_gemm_bf16_nt_tiled_arm(int M, int N) {
   if (N <= 128) {
+    if (M >= 4096 && N >= 96) return 1;
     const long long g32 = (long long)((N + 31) / 32) * ((M + 31) / 32);
     return g32 < 96 ? 4 : 3;
   }
