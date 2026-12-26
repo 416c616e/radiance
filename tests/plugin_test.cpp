@@ -1799,6 +1799,33 @@ TEST(libgfx1030_resolves_tp8_all_reduce_gather_and_gqa3_bs4) {
                      " 5242880:ar_twoshot_8rank_ti8" + suf + " ");
             for (const Band& band : b) CHECK_EQ(band.dom[RAD_DOMAIN_DEVICE].ranged_div, 0ll);
         }
+        /* The three-rank fused writes resolve on the exact wire only; the lossy wire keeps its
+         * unfused pair, and each row has its host twin when peer access is off. */
+        auto hc_bands = [&](const std::string& op, int wire) {
+            Geometry g;
+            g.set_i("n", 2560);
+            g.set_i("hc", 4);
+            g.set_i("world_size", 3);
+            g.set_s("dtype", "bf16");
+            g.set_i("wire", wire);
+            if (op == "ar_gather_hc_write") {
+                g.set_i("top_k", 10);
+                g.set_s("act", "sigmoid");
+            }
+            return r.build_bands(op, "M", 1, 32, g);
+        };
+        CHECK_EQ(band_names(hc_bands("ar_hc_write", 0)),
+                 "32:ar_hc_write_3rank" + suf + " ");
+        CHECK_EQ(band_names(hc_bands("ar_gather_hc_write", 0)),
+                 "32:ar_gather_hc_write_3rank" + suf + " ");
+        for (const char* op : { "ar_hc_write", "ar_gather_hc_write" }) {
+            const std::vector<Band> none = hc_bands(op, 6);
+            CHECK(!none.empty());
+            for (const Band& b : none) {
+                CHECK(!b.dom[RAD_DOMAIN_DEVICE]);
+                CHECK(has(b.miss[RAD_DOMAIN_DEVICE], "wire"));
+            }
+        }
         for (int64_t numel : { 65504ll, 65536ll, 65544ll }) {
             Geometry g;
             g.set_i("world_size", 8);

@@ -305,44 +305,50 @@ inline bool ar_fused_ok(const Geom& g, int64_t T) {
 static const int64_t kArWideWireTile = 128;
 
 /* The most rows a decode or verify step carries: 1 + max_spec per sequence, at most max_tok. The
- * four-rank fused write and gather are declared up to this, and ar_wide_write_exact takes no
- * larger step. */
+ * wide (three- and four-rank) fused write and gather are declared up to this, and
+ * ar_wide_write_exact takes no larger step. */
 inline int64_t ar_wide_write_rows(const Geom& g) {
     const int64_t r = g.max_seqs * (1 + (g.max_spec > 0 ? g.max_spec : 0));
     return r < g.max_tok ? r : g.max_tok;
 }
 
 /* Rows the exact fused write is declared for: every step at two ranks, decode and verify steps at
- * four (ar_wide_write_rows), none otherwise. */
+ * three, four and six (ar_wide_write_rows), none otherwise. */
 inline int64_t ar_exact_write_rows(const Geom& g) {
     if (g.world == 2) return g.max_tok;
-    if (g.world == 4 || g.world == 6) return ar_wide_write_rows(g);
+    if (g.world == 3 || g.world == 4 || g.world == 6) return ar_wide_write_rows(g);
     return 0;
 }
 
-/* Whether a four-rank step takes the fused write (ar_hc_write, exact one-shot only). Both must hold:
+/* Whether a wide (three- or four-rank) step takes the fused write (ar_hc_write, exact one-shot
+ * only). Both must hold:
  *
  *   rows      T <= ar_wide_write_rows (decode and verify steps). Larger steps keep the separate
  *             `all_reduce`, whose size bands choose one-shot or two-shot. This is a cost bound,
  *             not a correctness one.
- *   exact     --tp-wire exact, or a message the four-rank lossy row sends exact anyway
- *             (not a multiple of kArWideWireTile, or under `min_bytes`).
+ *   exact     --tp-wire exact, or a message the wide lossy row sends exact anyway (off its group
+ *             tile -- 32 elements at three ranks, kArWideWireTile at four -- or under `min_bytes`).
  *
  * ar_wire_is_exact stays false off two ranks: the embedding's collective uses it to ask whether
- * layer 0's fused norm absorbs the reduction, and at four ranks none does. */
+ * layer 0's fused norm absorbs the reduction, and at three and four ranks none does. */
 inline bool ar_wide_write_exact(const Geom& g, int64_t T) {
-    if ((g.world != 4 && g.world != 6) || T < 1 || T > ar_wide_write_rows(g)) return false;
+    if ((g.world != 3 && g.world != 4 && g.world != 6) || T < 1 ||
+        T > ar_wide_write_rows(g))
+        return false;
     const int64_t numel = T * g.n_embd;
     if (numel <= 0) return false;
     if (g.wire_exact) return true;
     if (g.world == 6) return false;   /* TP6 exposes exact collectives only. */
-    if (numel % kArWideWireTile) return true;
+    /* The three-rank ti8 row tiles the message in whole 32-element groups (unevenly across the
+     * ranks); the four-rank one tiles 128 elements (groups of 32 per shard). */
+    const int64_t tile = g.world == 3 ? 32 : kArWideWireTile;
+    if (numel % tile) return true;
     return numel * 2 < g.wire_min_bytes;   /* bf16 on the wire */
 }
 
 /* Whether a gated residual's exact fused write takes the all-reduce at T rows: at two ranks when
- * the wire is exact, at four per ar_wide_write_exact. Asked by both the write (HyperConn::ar_write)
- * and the preceding block (ar_taken with kArOutExact). */
+ * the wire is exact, at three and four per ar_wide_write_exact. Asked by both the write
+ * (HyperConn::ar_write) and the preceding block (ar_taken with kArOutExact). */
 inline bool ar_exact_write_takes(const Geom& g, int64_t T) {
     return g.world == 2 ? ar_wire_is_exact(g, T) : ar_wide_write_exact(g, T);
 }
@@ -353,8 +359,8 @@ inline bool ar_exact_write_takes(const Geom& g, int64_t T) {
  *   kArOutNorm   the next block's norm, which takes either wire it has a fused form for
  *                (ar_fused_ok);
  *   kArOutExact  a gated residual's write with the exact fused form only, so a message that would
- *                go out compressed stays with the block (ar_exact_write_takes -- at four ranks
- *                also one of a step larger than a decode or verify step);
+ *                go out compressed stays with the block (ar_exact_write_takes -- at three and
+ *                four ranks also one of a step larger than a decode or verify step);
  *   kArOutBoth   a gated residual's write with a fused form on each wire, which takes every
  *                message (HyperConn::ar_take). */
 enum ArOut : int {
@@ -401,8 +407,8 @@ struct ArPieces {
 /* Whether a MoE block's gather is folded into the following reduction (ar_gather_hc_write).
  * `rows` and `rows6` are the fused op's declared bounds on the exact and rotated wires (0 if not
  * declared), at most one MoE pass, so a served step is a single pass. The step's wire picks the
- * bound: `rows` wherever ar_exact_write_takes (at four ranks `rows6` is always 0). The block and
- * the write ask this with the same T and bounds, so they agree. */
+ * bound: `rows` wherever ar_exact_write_takes (at three and four ranks `rows6` is always 0). The
+ * block and the write ask this with the same T and bounds, so they agree. */
 inline bool gather_taken(const Geom& g, int64_t T, int64_t rows, int64_t rows6) {
     const int64_t r = ar_exact_write_takes(g, T) ? rows : rows6;
     return r > 0 && T <= r;

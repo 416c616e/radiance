@@ -160,8 +160,8 @@ struct HyperConn {
 
     int64_t hn() const { return c.hc * g.n_embd; }
     /* The reducing write for this step's wire, or 0 when that wire has no fused form (then the
-     * block's own collective runs before the plain write). At four ranks there is no rotated
-     * form, so steps ar_exact_write_takes declines get 0. */
+     * block's own collective runs before the plain write). At three and four ranks there is no
+     * rotated form, so steps ar_exact_write_takes declines get 0. */
     rad_op ar_write(int64_t T) const {
         return ar_exact_write_takes(g, T) ? op_ar_write : op_ar_write6;
     }
@@ -379,44 +379,50 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
                      {w.x.x, w.inj, w.h}, {w.h});
         if (!op_write) return RAD_E_INVAL;
         /* An unresolved handle is 0, not an error: without the fused kernel the pair runs and
-         * takes_ar() always answers no. At four ranks only the exact form exists, declared over the
-         * decode and verify rows. `wire` 0 is stated, not omitted, because rows constrain it. */
+         * takes_ar() always answers no. At three and four ranks only the exact form exists, declared
+         * over the decode and verify rows. `wire` 0 is stated, not omitted, because rows constrain
+         * it. */
         /* A library set none of whose rows is the fused write (Vega 20's, RDNA2's: libv20 or
          * libr2d with libgeneric) does not know the op's name at all, which declare refuses as a
          * misspelling rather than leaving the handle 0, so ask first. */
         const int64_t ar_rows = ar_exact_write_rows(g);
-        if (c.reduce && ar_rows >= 1 && rad_op_declared(b, "ar_hc_write"))
-            op_ar_write = rw(b, RAD_OP(b, "ar_hc_write",
-                                RAD_PARAMS(RAD_RANGE("M", 1, ar_rows), RAD_INT("n", g.n_embd),
-                                           RAD_INT("hc", c.hc), RAD_INT("world_size", g.world),
-                                           RAD_STR("dtype", g.dtype), RAD_INT("wire", 0)),
-                                RAD_NOWEIGHTS),
-                             {w.x.x, w.inj, w.h}, {w.x.x, w.h});
-        /* The rotated form at two ranks only: there is no four-rank form on that wire
-         * (docs/OPS.md), and an unresolvable op would be reported at startup as an unservable
-         * band. */
-        if (op_ar_write && !g.wire_exact && g.world == 2)
-            op_ar_write6 = rw(b, RAD_OP(b, "ar_hc_write",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                            RAD_INT("hc", c.hc), RAD_INT("world_size", g.world),
-                                            RAD_STR("dtype", g.dtype), RAD_INT("wire", 6)),
-                                 RAD_NOWEIGHTS),
-                              {w.x.x, w.inj, w.h}, {w.x.x, w.h});
+        if (c.reduce && ar_rows >= 1 && rad_op_declared(b, "ar_hc_write")) {
+            /* A wide fused write is optional: a backend that knows the op's name at other
+             * widths but has no row at this one keeps the unfused pair. */
+            auto decl_ar = [&](int wire, int64_t m_hi) {
+                std::vector<RadParam> arp = {
+                    RAD_RANGE("M", 1, m_hi), RAD_INT("n", g.n_embd), RAD_INT("hc", c.hc),
+                    RAD_INT("world_size", g.world), RAD_STR("dtype", g.dtype),
+                    RAD_INT("wire", wire),
+                };
+                const rad_op h = g.world == 2
+                    ? rad_decl_op(b, "ar_hc_write", arp.data(), (int)arp.size(), nullptr, 0)
+                    : rad_decl_op_optional(b, "ar_hc_write", arp.data(), (int)arp.size(),
+                                           nullptr, 0);
+                return rw(b, h, {w.x.x, w.inj, w.h}, {w.x.x, w.h});
+            };
+            op_ar_write = decl_ar(0, ar_rows);
+            /* The rotated form at two ranks only: there is no wide form on that wire
+             * (docs/OPS.md), and an unresolvable op would be reported at startup as an
+             * unservable band. */
+            if (op_ar_write && !g.wire_exact && g.world == 2)
+                op_ar_write6 = decl_ar(6, g.max_tok);
+        }
     }
     return RAD_OK;
 }
 
 inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
     if (!op_ar_write || src.top_k <= 0 || !src.ye || !src.ew || !src.sorted) return RAD_OK;
-    /* Two, four or six ranks. At four and six only the exact form exists (op_ar_write6 is 0).
-     * Other widths keep the block's own gather and both bounds stay 0. */
-    if (g.world != 2 && g.world != 4 && g.world != 6) return RAD_OK;
+    /* Two, three, four or six ranks. At three, four and six only the exact form exists
+     * (op_ar_write6 is 0). Other widths keep the block's own gather and both bounds stay 0. */
+    if (g.world != 2 && g.world != 3 && g.world != 4 && g.world != 6) return RAD_OK;
     if (!rad_op_declared(b, "ar_gather_hc_write")) return RAD_OK;   /* as ar_hc_write, above */
     const bool shared = src.sh && src.sg;
     gsrc = src;
     /* Up to one pass's rows, capped at the write's own bound (ar_exact_write_rows): prefill chunks
-     * at two ranks, decode and verify steps at four. The kernel reads its slots from an LDS table
-     * at decode and from an inverse table at a chunk. */
+     * at two ranks, decode and verify steps at three, four and six. The kernel reads its slots
+     * from an LDS table at decode and from an inverse table at a chunk. */
     int64_t rows = src.rows;
     const int64_t ar_rows = ar_exact_write_rows(g);
     if (rows > ar_rows) rows = ar_rows;
@@ -425,7 +431,7 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
     const rad_buf wr[2] = { w.x.x, w.h };
     /* One op per wire, the rotated form only beside the rotated write. An unresolved handle is 0:
      * the block keeps its gather and that wire's bound stays 0. */
-    op_ar_gather_write = RAD_OP(b, "ar_gather_hc_write",
+    op_ar_gather_write = RAD_OP_OPT(b, "ar_gather_hc_write",
                                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                            RAD_INT("hc", c.hc), RAD_INT("top_k", src.top_k),
                                            RAD_INT("world_size", g.world),
@@ -439,7 +445,7 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
         gather_rows = rows;
     }
     if (op_ar_write6) {
-        op_ar_gather_write6 = RAD_OP(b, "ar_gather_hc_write",
+        op_ar_gather_write6 = RAD_OP_OPT(b, "ar_gather_hc_write",
                                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                                 RAD_INT("hc", c.hc), RAD_INT("top_k", src.top_k),
                                                 RAD_INT("world_size", g.world),

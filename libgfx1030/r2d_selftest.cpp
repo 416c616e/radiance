@@ -44585,15 +44585,18 @@ static void device_phase(const Plugin& pl) {
         std::printf("  %s\n", n);
         ar_lane_forms(pl, devs, n);
     }
-    /* The fused write rows at both widths and both gathers. The `_host` twins take the same
+    /* The fused write rows at every width and both gathers. The `_host` twins take the same
      * calls; they differ only in where the mailbox lives. */
     for (const char* base : { "ar_hc_write", "ar_gather_hc_write",
+                              "ar_hc_write_3rank", "ar_gather_hc_write_3rank",
                               "ar_hc_write_4rank", "ar_gather_hc_write_4rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
             if (!sel(n.c_str())) continue;
             if (!g_case) std::printf("\ncross-rank, fused with the gated residual write\n");
             std::printf("  %s\n", n.c_str());
-            ar_hc_write_case(pl, devs, n.c_str(), std::strstr(base, "4rank") ? 4 : 2,
+            const int world = std::strstr(base, "4rank") ? 4
+                            : std::strstr(base, "3rank") ? 3 : 2;
+            ar_hc_write_case(pl, devs, n.c_str(), world,
                              std::strstr(base, "gather") != nullptr);
         }
     }
