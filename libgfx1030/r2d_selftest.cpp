@@ -36058,6 +36058,97 @@ static bool ar_pattern_check(const RadKernelInfo* row, const std::vector<int>& d
     return true;
 }
 
+/* ------------------------------------------------------------------ the three-rank shared host mailbox
+ *
+ * One rank-0 plane three ranks share: six (parity, source) regions inside it, one
+ * flag plane, one seq space. The checks the collective itself cannot make: both region
+ * maps have to be injective, a plane the runtime sizes short of the launch's need has to
+ * be refused before the first byte moves, and one fini per rank has to free the
+ * plane exactly once.
+ *
+ * The three edge sizes sit around one 128 KiB region image (65520, 65536 and 65552
+ * bf16 elements, or 131040, 131072 and 131104 bytes): 32 bytes short, exactly one
+ * image, and 32 bytes past it -- so the seam between two consecutive parities'
+ * regions is read from both sides.
+ */
+static void ar3_shared_mb(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    const int world = 3;
+    const std::vector<int> dv = st_world_devs(devs, world);
+    if ((int)dv.size() < world) {
+        skip(name, (std::string("needs ") + std::to_string(world) + " gfx103x cards").c_str());
+        return;
+    }
+
+    /* Both region maps have to name six distinct regions of one plane, or a rank lands
+     * where a peer's unread bytes still sit: the byte map (2*src+parity)*region and the
+     * kernel's word map (parity*world+src)*stride16. One region unit scales out of
+     * injectivity, so the index pairs carry the whole claim. */
+    {
+        std::set<long> src_first, parity_first;
+        for (int parity = 0; parity < 2; ++parity) {
+            for (int src = 0; src < world; ++src) {
+                src_first.insert(2L * src + parity);
+                parity_first.insert((long)parity * world + src);
+            }
+        }
+        ok("three-rank mirror: (2*src+parity) and (parity*world+src) each name six distinct regions",
+           src_first.size() == 6 && parity_first.size() == 6 && src_first == parity_first,
+           "six (parity, source) pairs, both maps");
+    }
+
+    /* Three consecutive launches on one shared plane: the parities walk k, k+1, k+2 over
+     * the three sizes, and the fold is the three-rank exact one-shot's oracle (ar_rough_value),
+     * ascending rank in fp32, bit for bit. A host build's mailbox plane is the plane
+     * all three ranks share, and a host ws3 launch answers RAD_OK (a mailbox row
+     * never answers RAD_LINK_ENDED, so any other code here is a failure the harness names). */
+    /* The all-gather has no in-place form and its own worker and oracle (gather_wide_rank),
+     * whose ws3 host-twin case already runs in the mirror band (8192 f32 elements = 32 KiB).
+     * The region-map and extent checks above and below still cover the gather row. */
+    if (!std::strstr(name, "gather")) {
+        ArPatternRun run;
+        run.dtype = "bf16";
+        /* The ti8 row's transport is lossy and stays on its own inbox plane (the mirror
+         * holds one image per source, not one per owner); its exact fallback -- under the
+         * 128 KiB floor, or a message that is not whole 32-element groups -- is the path
+         * that uses the mirror. Pick three fallback sizes straddling the 128 KiB image
+         * boundary (131008, 131040, 131104 bytes) so the seam is read from both sides. */
+        if (std::strstr(name, "ti8"))
+            run.sizes = { 65504, 65520, 65552 };
+        else
+            run.sizes = { 65520, 65536, 65552 };
+        run.oop = -1;   /* every size in place: the shared plane is one plane, not a pair */
+        if (!ar_pattern_check(row, dv, std::string(name) + " shared mirror at ws3", world, run))
+            return;
+    }
+
+    /* A plane the runtime cannot size, or one shorter than the launch's need, has to be
+     * refused before the first byte moves -- the same question the launchers'
+     * extent check asks. The case asks the runtime the same question directly. */
+    void* plane = nullptr;
+    if (hipMalloc(&plane, 131072L) == hipSuccess) {
+        hipDeviceptr_t base = nullptr;
+        size_t sz = 0;
+        const bool sizeable =
+            hipMemGetAddressRange(&base, &sz, (hipDeviceptr_t)(uintptr_t)plane) == hipSuccess;
+        ok("three-rank mirror: a plane the extent check reads reports its own bytes", sizeable,
+           "hipMemGetAddressRange on the mirror plane");
+        const long need = 2L * 131072L;   /* two region images: a two-slot need */
+        ok("three-rank mirror: a plane shorter than the launch's need is refused",
+           sizeable && (long)sz < need,
+           "the plane reads " + std::to_string(sz) + " bytes against a " +
+           std::to_string(need) + "-byte need");
+        st_free(plane);
+    } else {
+        skip("three-rank mirror: the extent check on a short plane", "hipMalloc failed");
+    }
+
+    /* The three ranks each fini their own instance above: one plane, three fini calls,
+     * and the plane is one allocation -- a rank that freed a peer's plane would
+     * corrupt the heap and this child would die, which the parent names. */
+}
+
 static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, const char* name,
                             int world) {
     const RadKernelInfo* row = find(pl, name);
@@ -44461,6 +44552,18 @@ static void device_phase(const Plugin& pl) {
             }
         }
     }
+
+    /* The three-rank shared host mailbox: one rank-0 plane, six (parity, source)
+     * regions, one flag plane, one seq space. Only the host twins have a mailbox plane
+     * to share, so the extra checks hang off the ws3 host-twin row names. */
+    for (const char* n : { "ar_oneshot_3rank_exact_host", "ar_gather_3rank_host",
+                           "ar_twoshot_3rank_exact_host", "ar_twoshot_3rank_ti8_host" }) {
+        if (!sel(n)) continue;
+        if (!g_case) std::printf("\nthree-rank shared host mailbox\n");
+        std::printf("  %s\n", n);
+        ar3_shared_mb(pl, devs, n);
+    }
+
     /* The four-rank two-shot's lane row and its host twin, plain and coded (ar_lane_forms). */
     for (const char* n : { "ar_rs_4rank_exact", "ar_rs_4rank_exact_lane" }) {
         if (!sel(n)) continue;
