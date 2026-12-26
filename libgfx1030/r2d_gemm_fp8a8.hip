@@ -24,10 +24,13 @@
 #include "r2d_fp8_wmma.h"   // r2d_fp8::e4m3_pk: the exact e4m3 decoder
 #include "r2d_wmma.h"
 #include "r2d_gdn_wmma.h"   // fragP / accRow for the LDS-tiled prefill kernel
+#include "r2d_q8.h"         // r2d_fwht_wave<128>, q8_top, q8_pack4
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
+#include <mutex>
 
 typedef int int4v __attribute__((ext_vector_type(4)));
 using r2d::deq16_e4m3;
@@ -2978,6 +2981,327 @@ extern "C" int64_t r2d_rad_gemm_fp8a8_gated_m16_scratch(const RadArgs* a) {
                     K = r2d_geti_or(a, "K", 0);
     if (M <= fp8_tiled_min_m() || M > R2D_GEMM_FP8_MAX_M || N < 1 || K < 1) return 0;
     return M * N * 2 + M * K * 2;
+}
+
+/* ---- Rock D2B: fused rotated INT8 GEMV + SwiGLU + FWHT-128 + INT8 quant (gemm_i8a8h_gated_nt_m16)
+ *
+ * Eliminates the standalone gated_had_quant_i8g launch on the shared MoE arm (48 launches/tok) and
+ * reads A/Ascale once for both gate and up halves. Each block owns one 16-column tile pair
+ * (tile_g in [0, nout/16), tile_u = nout/16 + tile_g) with SK waves splitting K, writes its bf16
+ * silu(gate)*up product to y_buf, and the 8th block finishing 128-column group g runs the exact
+ * FWHT-128 + int8 quantizer inline and self-resets done_ctr[g] = 0 before r2d_chain_done(). */
+namespace {
+
+constexpr int kI8gCtrSlots  = 128;
+constexpr int kI8gCtrStride = 256;   /* supports nout <= 32768 */
+
+struct I8gCtrBlock {
+    unsigned int* base = nullptr;
+    int           next = 0;
+};
+struct I8gInst {
+    unsigned int* ctr = nullptr;
+};
+
+static std::mutex g_i8g_mu;
+static std::map<int, I8gCtrBlock> g_i8g_blocks;
+
+__device__ __forceinline__ float i8g_bf2f(uint16_t h) {
+    return __uint_as_float((uint32_t)h << 16);
+}
+__device__ __forceinline__ uint16_t i8g_f2bf(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+template <int MR, int D, class CH>
+__global__ __launch_bounds__(512) void r2d_gemm_i8v_gated_kernel(
+        const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
+        const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
+        uint16_t* __restrict__ y_buf,
+        uint8_t* __restrict__ Q, float* __restrict__ Qs,
+        unsigned int* __restrict__ done_ctr,
+        int M, int K, int nout, int a_ld, int sa_ld, int y_ld, int q_ld, int s_ld, int SK) {
+    if constexpr (CH::on) r2d_chain_wait();
+    (void)M;
+    R2D_DYN_LDS(float, red);   /* [SK][16][2][MR] */
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int ks   = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    const int c    = lane & 15, p = lane >> 4, p32 = p << 5;
+    const int tig  = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const int ggrp = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const int ts_g = ggrp * 8 + tig;
+    const int ts_u = (nout >> 4) + ts_g;
+
+    const int Kb = K / SK, kbase = ks * Kb, ng = Kb / 128, nkb = K / 128;
+    const int rot = (SK > 1 && ng > 1) ? ((ts_g * 5 + ks * 3) % ng) : 0;
+    auto gmap = [&](int g) { return g + rot < ng ? g + rot : g + rot - ng; };
+
+    struct Slot { uint4 w[4]; float wsc; };
+    const size_t t_stride = (size_t)(K >> 6) * 1024;
+    const uint8_t* wt_g = W + (size_t)ts_g * t_stride + c * 32 + p * 16;
+    const uint8_t* wt_u = W + (size_t)ts_u * t_stride + c * 32 + p * 16;
+    const uint16_t* wst_g = Ws + (size_t)ts_g * nkb * 16 + c;
+    const uint16_t* wst_u = Ws + (size_t)ts_u * nkb * 16 + c;
+
+    auto load_slot = [&](Slot& sg, Slot& su, int g) {
+        const int k0 = __builtin_amdgcn_readfirstlane(kbase + gmap(g) * 128);
+        const int gabs = __builtin_amdgcn_readfirstlane(k0 >> 7);
+        const size_t off = (size_t)(k0 >> 6) * 1024;
+        const uint8_t* chg = wt_g + off;
+        const uint8_t* chu = wt_u + off;
+        sg.w[0] = *(const uint4*)chg;
+        sg.w[1] = *(const uint4*)(chg + 512);
+        sg.w[2] = *(const uint4*)(chg + 1024);
+        sg.w[3] = *(const uint4*)(chg + 1536);
+        sg.wsc  = __uint_as_float((uint32_t)wst_g[(size_t)gabs * 16] << 16);
+        su.w[0] = *(const uint4*)chu;
+        su.w[1] = *(const uint4*)(chu + 512);
+        su.w[2] = *(const uint4*)(chu + 1024);
+        su.w[3] = *(const uint4*)(chu + 1536);
+        su.wsc  = __uint_as_float((uint32_t)wst_u[(size_t)gabs * 16] << 16);
+    };
+
+    Slot rg[D], ru[D];
+#pragma unroll
+    for (int d = 0; d < D; ++d) {
+        if constexpr (MR <= 4) load_slot(rg[d], ru[d], d < ng ? d : ng - 1);
+        else if (d < ng) load_slot(rg[d], ru[d], d);
+    }
+
+    float acc_g[MR], acc_u[MR];
+#pragma unroll
+    for (int m = 0; m < MR; ++m) { acc_g[m] = 0.f; acc_u[m] = 0.f; }
+    using i8v_cf32 = __attribute__((address_space(4))) const float*;
+    for (int g0 = 0; g0 < ng; g0 += D) {
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const int g = g0 + d;
+            if (g < ng) {
+                const int k0 = __builtin_amdgcn_readfirstlane(kbase + gmap(g) * 128);
+                const int gabs = __builtin_amdgcn_readfirstlane(k0 >> 7);
+#pragma unroll
+                for (int m = 0; m < MR; ++m) {
+                    const uint8_t* a_row = A + (size_t)m * a_ld + k0;
+                    int tg = 0, tu = 0;
+#pragma unroll
+                    for (int c2 = 0; c2 < 2; ++c2) {
+                        const uint4 a0 = *(const uint4*)(a_row + c2 * 64 + p32);
+                        const uint4 a1 = *(const uint4*)(a_row + c2 * 64 + p32 + 16);
+                        const uint4 gl = rg[d].w[2 * c2], gh = rg[d].w[2 * c2 + 1];
+                        const uint4 ul = ru[d].w[2 * c2], uh = ru[d].w[2 * c2 + 1];
+                        tg = i8v_dot4((int)gl.x, (int)a0.x, tg);
+                        tg = i8v_dot4((int)gl.y, (int)a0.y, tg);
+                        tg = i8v_dot4((int)gh.x, (int)a0.z, tg);
+                        tg = i8v_dot4((int)gh.y, (int)a0.w, tg);
+                        tg = i8v_dot4((int)gl.z, (int)a1.x, tg);
+                        tg = i8v_dot4((int)gl.w, (int)a1.y, tg);
+                        tg = i8v_dot4((int)gh.z, (int)a1.z, tg);
+                        tg = i8v_dot4((int)gh.w, (int)a1.w, tg);
+                        tu = i8v_dot4((int)ul.x, (int)a0.x, tu);
+                        tu = i8v_dot4((int)ul.y, (int)a0.y, tu);
+                        tu = i8v_dot4((int)uh.x, (int)a0.z, tu);
+                        tu = i8v_dot4((int)uh.y, (int)a0.w, tu);
+                        tu = i8v_dot4((int)ul.z, (int)a1.x, tu);
+                        tu = i8v_dot4((int)ul.w, (int)a1.y, tu);
+                        tu = i8v_dot4((int)uh.z, (int)a1.z, tu);
+                        tu = i8v_dot4((int)uh.w, (int)a1.w, tu);
+                    }
+                    const int sum_g = tg + (int)r2d_xor_lane_u32<16>((uint32_t)tg);
+                    const int sum_u = tu + (int)r2d_xor_lane_u32<16>((uint32_t)tu);
+                    const float as = ((i8v_cf32)(uintptr_t)(Ascale + (size_t)m * sa_ld + gabs))[0];
+                    acc_g[m] = fmaf((float)sum_g, as * rg[d].wsc, acc_g[m]);
+                    acc_u[m] = fmaf((float)sum_u, as * ru[d].wsc, acc_u[m]);
+                }
+            }
+            if constexpr (MR <= 4) load_slot(rg[d], ru[d], g + D < ng ? g + D : ng - 1);
+            else if (g + D < ng) load_slot(rg[d], ru[d], g + D);
+        }
+    }
+
+    if (SK > 1) {
+        if (p == 0) {
+#pragma unroll
+            for (int m = 0; m < MR; ++m) {
+                const size_t base_r = ((size_t)ks * 16 + c) * (2 * MR) + 2 * m;
+                red[base_r]     = acc_g[m];
+                red[base_r + 1] = acc_u[m];
+            }
+        }
+        __syncthreads();
+        if (ks == 0) {
+            for (int s2 = 1; s2 < SK; ++s2) {
+#pragma unroll
+                for (int m = 0; m < MR; ++m) {
+                    const size_t base_r = ((size_t)s2 * 16 + c) * (2 * MR) + 2 * m;
+                    acc_g[m] += red[base_r];
+                    acc_u[m] += red[base_r + 1];
+                }
+            }
+        }
+    }
+    if (ks == 0 && p == 0) {
+        const int col = ts_g * 16 + c;
+#pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            const float gf = i8g_bf2f(i8g_f2bf(acc_g[m]));
+            const float uf = i8g_bf2f(i8g_f2bf(acc_u[m]));
+            const float act = gf / (1.0f + __expf(-gf));
+            y_buf[(size_t)m * y_ld + col] = i8g_f2bf(act * uf);
+        }
+    }
+
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    __shared__ int s_last;
+    if (threadIdx.x == 0) {
+        const unsigned prev = __hip_atomic_fetch_add(done_ctr + ggrp, 1u, __ATOMIC_ACQ_REL,
+                                                     __HIP_MEMORY_SCOPE_AGENT);
+        if (prev == 7u) {
+            __hip_atomic_store(done_ctr + ggrp, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            s_last = 1;
+        } else {
+            s_last = 0;
+        }
+    }
+    __syncthreads();
+    if (s_last && threadIdx.x < 32) {
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        const int ql = threadIdx.x;
+        const int c0 = ggrp * 128 + ql * 4;
+#pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            const uint2 hv = *(const uint2*)(y_buf + (size_t)m * y_ld + c0);
+            float v[4] = {
+                i8g_bf2f((uint16_t)(hv.x & 0xffffu)),
+                i8g_bf2f((uint16_t)(hv.x >> 16)),
+                i8g_bf2f((uint16_t)(hv.y & 0xffffu)),
+                i8g_bf2f((uint16_t)(hv.y >> 16)),
+            };
+            r2d_fwht_wave<128>(v, ql);
+            float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            mx = r2d_xor_max<32>(mx);
+            const float sc = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+            if (ql == 0) Qs[(size_t)m * s_ld + ggrp] = sc;
+            *(uint32_t*)(Q + (size_t)m * q_ld + c0) =
+                q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+        }
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+}  // namespace
+
+extern "C" int r2d_rad_gemm_i8a8h_gated_init(const RadParam*, int, int, int, void** out) {
+    if (!out) return RAD_E_INVAL;
+    *out = nullptr;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return R2D_NO(RAD_E_DEVICE);
+    std::lock_guard<std::mutex> lk(g_i8g_mu);
+    I8gCtrBlock& blk = g_i8g_blocks[dev];
+    if (!blk.base) {
+        const size_t bytes = (size_t)kI8gCtrSlots * kI8gCtrStride * sizeof(unsigned int);
+        void* p = nullptr;
+        if (hipMalloc(&p, bytes) != hipSuccess) return R2D_NO(RAD_E_NOMEM);
+        if (hipMemset(p, 0, bytes) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
+            (void)hipFree(p);
+            return R2D_NO(RAD_E_DEVICE);
+        }
+        blk.base = (unsigned int*)p;
+        blk.next = 0;
+    }
+    if (blk.next >= kI8gCtrSlots) return R2D_NO(RAD_E_FULL);
+    I8gInst* in = new I8gInst;
+    in->ctr = blk.base + (size_t)blk.next * kI8gCtrStride;
+    ++blk.next;
+    *out = in;
+    return RAD_OK;
+}
+
+extern "C" void r2d_rad_gemm_i8a8h_gated_fini(void* inst) {
+    delete (I8gInst*)inst;
+}
+
+extern "C" int64_t r2d_rad_gemm_i8a8h_gated_m16_scratch(const RadArgs* a) {
+    const long long M = r2d_geti_or(a, "M", 0), N = r2d_geti_or(a, "N", 0);
+    if (M < 1 || M > R2D_GEMM_FP8_MAX_M || N < 1) return 0;
+    return M <= 16 ? (M * (N / 2) * 2) : (M * N * 2);
+}
+
+extern "C" int r2d_rad_gemm_i8a8h_gated_m16(const RadArgs* a, RadStream s) {
+    const RadTensor *ta = r2d_opt(a, 0), *tas = r2d_opt(a, 1), *tw = r2d_opt(a, 2),
+                    *tws = r2d_opt(a, 3), *tq = r2d_opt(a, 4), *tqs = r2d_opt(a, 5),
+                    *ty = r2d_opt(a, 6);
+    if (!ta || !tas || !tw || !tws || !tq || !tqs) return R2D_NO(RAD_E_INVAL);
+    if (ta->dtype != RAD_I8 || tw->dtype != RAD_I8 || tq->dtype != RAD_I8 ||
+        tas->dtype != RAD_F32 || tws->dtype != RAD_BF16 || tqs->dtype != RAD_F32 ||
+        (ty && ty->dtype != RAD_BF16))
+        return R2D_NO(RAD_E_DTYPE);
+    const char* dt = r2d_gets(a, "dtype");
+    if (!dt || std::strcmp(dt, "i8a8h")) return R2D_NO(RAD_E_DTYPE);
+    const char* act = r2d_gets(a, "act");
+    if (act && *act && std::strcmp(act, "silu")) return R2D_NO(RAD_E_UNSUPPORTED);
+    if (r2d_geti_or(a, "group", 128) != 128) return R2D_NO(RAD_E_SHAPE);
+
+    const long long N = r2d_geti_or(a, "N", r2d_dim(tw, 0));
+    const long long K = r2d_geti_or(a, "K", r2d_dim(tw, 1));
+    if (K < 128 || (K % 128) || N < 256 || (N % 256)) return R2D_NO(RAD_E_SHAPE);
+    const long long M = r2d_numel(ta) / K;
+    if (M < 1 || M > R2D_GEMM_FP8_MAX_M || M > r2d_geti_or(a, "M", M)) return R2D_NO(RAD_E_SHAPE);
+    const int nout = (int)(N / 2);
+    const int a_ld = (int)r2d_row_pitch(ta), sa_ld = (int)r2d_row_pitch(tas);
+    const int q_ld = (int)r2d_row_pitch(tq), s_ld = (int)r2d_row_pitch(tqs);
+    if (a_ld < K || sa_ld < K / 128 || q_ld < nout || s_ld < nout / 128) return R2D_NO(RAD_E_STRIDE);
+    if (r2d_numel(tq) < M * nout || r2d_numel(tqs) < M * (nout / 128) ||
+        (ty && r2d_numel(ty) < M * nout))
+        return R2D_NO(RAD_E_SHAPE);
+    const int y_ld = ty ? (int)r2d_row_pitch(ty) : nout;
+    if (ty && y_ld < nout) return R2D_NO(RAD_E_STRIDE);
+
+    const I8gInst* inst = (const I8gInst*)a->instance;
+    const int SK = i8v_sk((int)K, (int)N, 128);
+    const int ng = ((int)K / SK) / 128;
+    const bool rot_eq = (SK <= 1) || (ng <= 1) || (((nout / 16) * 5) % ng == 0);
+    const bool use_fused = (M <= 16) && i8v_takes((int)M, (int)K, a_ld, r2d_p(ta)) &&
+                           (nout / 128 <= kI8gCtrStride) && rot_eq && inst && inst->ctr &&
+                           (ty || (a->scratch && a->scratch_bytes >= M * nout * 2)) &&
+                           SK >= 1 && SK <= 16 && ((K / 128) % SK == 0);
+    if (use_fused) {
+        uint16_t* y_buf = ty ? (uint16_t*)r2d_p(ty) : (uint16_t*)a->scratch;
+        const bool chain = r2d_geti_or(a, "chain", 0) != 0;
+        const dim3 grid(8u, (unsigned)(nout / 128));
+        const size_t smem = SK > 1 ? (size_t)SK * 16 * 2 * (size_t)M * sizeof(float) : 0;
+        hipStream_t st = (hipStream_t)s;
+#define I8VG_L(MR_, D_, CH_) hipLaunchKernelGGL((r2d_gemm_i8v_gated_kernel<MR_, D_, CH_>), \
+            grid, dim3((unsigned)(SK * 32)), smem, st,                                      \
+            (const uint8_t*)r2d_p(ta), (const float*)r2d_p(tas),                            \
+            (const uint8_t*)r2d_p(tw), (const uint16_t*)r2d_p(tws),                         \
+            y_buf, (uint8_t*)r2d_p(tq), (float*)r2d_p(tqs), inst->ctr,                      \
+            (int)M, (int)K, nout, a_ld, sa_ld, y_ld, q_ld, s_ld, SK)
+#define I8VG_M(CH_) do { switch ((int)M) { \
+            case 1:  I8VG_L(1,  2, CH_); break; case 2:  I8VG_L(2,  2, CH_); break; \
+            case 3:  I8VG_L(3,  2, CH_); break; case 4:  I8VG_L(4,  2, CH_); break; \
+            case 5:  I8VG_L(5,  1, CH_); break; case 6:  I8VG_L(6,  1, CH_); break; \
+            case 7:  I8VG_L(7,  1, CH_); break; case 8:  I8VG_L(8,  1, CH_); break; \
+            case 9:  I8VG_L(9,  1, CH_); break; case 10: I8VG_L(10, 1, CH_); break; \
+            case 11: I8VG_L(11, 1, CH_); break; case 12: I8VG_L(12, 1, CH_); break; \
+            case 13: I8VG_L(13, 1, CH_); break; case 14: I8VG_L(14, 1, CH_); break; \
+            case 15: I8VG_L(15, 1, CH_); break; default: I8VG_L(16, 1, CH_); break; } } while (0)
+        if (chain) I8VG_M(r4dchain); else I8VG_M(R2dUnchained);
+#undef I8VG_M
+#undef I8VG_L
+        return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
+    }
+
+    if (!a->scratch || a->scratch_bytes < M * N * 2) return R2D_NO(RAD_E_NOMEM);
+    const long gu = (long)(uintptr_t)a->scratch;
+    int rc = i8_nt_m16(r2d_addr(ta), r2d_addr(tas), r2d_addr(tw), r2d_addr(tws), gu,
+                       (int)M, (int)K, (int)N, a_ld, sa_ld, (long)(uintptr_t)s, 0, 128, false);
+    if (rc) return R2D_NO(RAD_E_DEVICE);
+    rc = r2d_gated_had_quant_i8g(gu, ty ? r2d_addr(ty) : 0, r2d_addr(tq), r2d_addr(tqs),
+                                 (int)M, nout, 0, (int)N, ty ? y_ld : nout, q_ld, s_ld,
+                                 (long)(uintptr_t)s);
+    return rc ? R2D_NO(RAD_E_DEVICE) : RAD_OK;
 }
 
 /* The raw-pointer gated entry libr4d exports beside the row (halo.h): same kernel, the

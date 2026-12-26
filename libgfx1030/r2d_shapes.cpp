@@ -1228,16 +1228,18 @@ extern "C" int r2d_shape_gemm_nt_q_gated(const RadParam* p, int n_p, int operand
     const int64_t K = pi(p, n_p, "K");
     const int64_t g = pi(p, n_p, "group", R2D_FP8_BLOCK);
     const char* q = r2d_pgets(p, n_p, "dtype");
-    if (!q || std::strcmp(q, "fp8a8") || g != R2D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
+    if (!q || (std::strcmp(q, "fp8a8") && std::strcmp(q, "i8a8h")) || g != R2D_FP8_BLOCK)
+        return RAD_E_UNSUPPORTED;
     if (N <= 0 || N % 2 || K <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt_q = std::strcmp(q, "i8a8h") == 0 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3;
     const int64_t nout = N / 2;
     const int64_t kb = (K + g - 1) / g;
     const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_F8E4M3, M, K),
+        opd(dt_q, M, K),
         opd((uint32_t)RAD_F32, M, kb),
-        opd((uint32_t)RAD_F8E4M3, N, K),
+        opd(dt_q, N, K),
         opd((uint32_t)RAD_BF16, (N + g - 1) / g, kb),
-        opd((uint32_t)RAD_F8E4M3, M, nout),
+        opd(dt_q, M, nout),
         opd((uint32_t)RAD_F32, M, (nout + g - 1) / g),
         opd((uint32_t)RAD_BF16, M, nout),
     };

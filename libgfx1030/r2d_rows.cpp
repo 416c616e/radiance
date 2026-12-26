@@ -1727,6 +1727,10 @@ static const RadConstraint cGemmNtQGatedFp8[] = {
     C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 256), C_GE("N", 2048),
     C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "fp8a8"), C_IN("act", "silu"),
 };
+static const RadConstraint cGemmNtQGatedI8h[] = {
+    C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 256),
+    C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
+};
 /* r2d_gemm_mxfp4a8_gated_gemv: the gemv row's WMMA form (K a multiple of 128, M <= 8) with a block
  * per 16-column tile pair of the gated output. N/2 is a multiple of 128, so each 128-column
  * group's eight blocks meet at its last arriver, which quantises the group. */
@@ -5642,6 +5646,20 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_layout_i8_block, r2d_rad_relayout_i8_block,
   nullptr, r2d_rad_unrelayout_i8_block },
 
+{ "gemm_i8a8h_gated_nt_m16", "gemm_nt_q_gated", "gemm",
+  "gemm_i8a8_nt_m16 over a rotated int8 gate_up weight with SwiGLU + FWHT-128 + int8 quantisation "
+  "fused via per-128-column-group completion counter (unfuses cleanly past M=16)",
+  "M <= 64; K a multiple of 128; N a multiple of 256; group 128; dtype i8a8h; act silu",
+  "i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per ROW per 128 K, rotated i8 "
+  "codes + f32 scale per (row, 128) + optional bf16 product: byte-identical to gemm_i8a8_nt_m16 "
+  "followed by gated_had_quant_i8g",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGemmNtQGatedI8h), NOTUNE,
+  r2d_rad_gemm_i8a8h_gated_init, r2d_rad_gemm_i8a8h_gated_fini,
+  r2d_rad_gemm_i8a8h_gated_m16, r2d_rad_gemm_i8a8h_gated_m16_scratch,
+  r2d_rad_layout_i8_block, r2d_rad_relayout_i8_block,
+  r2d_shape_gemm_nt_q_gated, r2d_rad_unrelayout_i8_block },
+
 { "gemm_i8a8_tiled", "gemm_nt_q", "gemm",
   "gemm_fp8a8_tiled at INT8 codes: the same 128x128 prefill tile, the iu8 WMMA for the fp8 one and "
   "the weight's scale per row, eight a lane a tile in the fold",
@@ -7584,7 +7602,7 @@ extern "C" int rad_kernel_chain(int i) {
          * trellis's GEMV and 16-token tile, plain and gated, and the 128-group gated and gate
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
         "hc_read_e4m3", "hc_write_read_e4m3", "hc_write_read_ar_e4m3", "hc_gather_write_read_ar_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
-        "gemm_iqr_nt_m64", "gemm_iqr_multi_m4", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
+        "gemm_iqr_nt_m64", "gemm_iqr_multi_m4", "gemm_iqr_gated", "gemm_i8a8h_gated_nt_m16", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind
          * the routed gather (the exact wire's kernels; the rotated wire's stay plain) */

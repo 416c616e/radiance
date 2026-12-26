@@ -759,6 +759,10 @@ int64_t r2d_rad_gemm_mxfp4a8_m64_scratch(const RadArgs*);
 int r2d_rad_gemm_fp8a8_tiled(const RadArgs*, RadStream);
 int r2d_rad_gemm_i8a8_m16  (const RadArgs*, RadStream);
 int64_t r2d_rad_gemm_i8a8_m16_scratch(const RadArgs*);
+int r2d_rad_gemm_i8a8h_gated_init(const RadParam*, int, int rank, int world, void** out);
+void r2d_rad_gemm_i8a8h_gated_fini(void*);
+int r2d_rad_gemm_i8a8h_gated_m16(const RadArgs*, RadStream);
+int64_t r2d_rad_gemm_i8a8h_gated_m16_scratch(const RadArgs*);
 int r2d_rad_logits_gemm_i8(const RadArgs*, RadStream);
 int r2d_rad_logits_gemm_iqr(const RadArgs*, RadStream);
 /* `logits_gemm_vocab`: the head as width classes of the vocabulary's rows (r2d_logits_vocab.hip). */
