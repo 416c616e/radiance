@@ -2080,8 +2080,8 @@ void hcf_down_i8_kernel(
     }
 }
 
-/* 64x64 double-buffered tile (128 threads = 2M x 2N waves, 17 KiB LDS -> 7 blocks/WGP = 7 waves/SIMD):
- * 1 lds_barrier() per kt, 16-VGPR half-step overlap, bit-identical K_slice accumulation. */
+/* 64x64 double-buffered tile (128 threads = 2M x 2N waves, 16 KiB LDS -> 8 blocks/WGP):
+ * 1 lds_barrier() per kt, direct L1/L2 scale loads, bit-identical K_slice accumulation. */
 template <int KS = kHcfPfS>
 __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void hcf_down_i8_64_kernel(
@@ -2090,8 +2090,6 @@ void hcf_down_i8_64_kernel(
     float* __restrict__ P, long pslice_pf, int rows, int HN, int lr) {
     __shared__ __attribute__((aligned(16))) uint32_t sA[2][16][64];
     __shared__ __attribute__((aligned(16))) uint32_t sB[2][16][64];
-    __shared__ __attribute__((aligned(16))) float sSA[2][64];
-    __shared__ __attribute__((aligned(16))) float sSB[2][64];
 
     const int n0 = (int)blockIdx.x * 64;
     const int m0 = (int)blockIdx.y * 64;
@@ -2137,14 +2135,10 @@ void hcf_down_i8_64_kernel(
         sB[0][kba + 2][xa0] = rb0.z; sB[0][kba + 3][xa0] = rb0.w;
         sB[0][kba + 0][xa1] = rb1.x; sB[0][kba + 1][xa1] = rb1.y;
         sB[0][kba + 2][xa1] = rb1.z; sB[0][kba + 3][xa1] = rb1.w;
-        const int g_k = (s * K_slice) >> 7;
-        if (tid < 64) sSA[0][tid] = Nf_s[(long)min(m0 + tid, rows - 1) * (HN >> 7) + g_k];
-        else          sSB[0][tid - 64] = Wdn_s[(long)g_k * lr + n0 + (tid - 64)];
     }
     lds_barrier();
 
     uint4 ra0_n{}, ra1_n{}, rb0_n{}, rb1_n{};
-    float rs_n = 0.0f;
     if (nk > 1) {
         ap0 += 64; bp0 += 4096;
         ra0_n = *(const uint4*)ap0;
@@ -2154,7 +2148,7 @@ void hcf_down_i8_64_kernel(
     }
 
     for (int kt = 0; kt < nk; ++kt) {
-        const int buf = kt & 1, nxt = buf ^ 1, sbuf = (kt >> 1) & 1;
+        const int buf = kt & 1, nxt = buf ^ 1;
 
         auto dot_half = [&](const r2d_u32x4& a4, const r2d_u32x4& b, int coff) {
 #pragma unroll
@@ -2179,12 +2173,13 @@ void hcf_down_i8_64_kernel(
             }
         }
         if ((kt & 1) == 1) {
-            const float4 sb0 = *(const float4*)&sSB[sbuf][b_col0];
-            const float4 sb1 = *(const float4*)&sSB[sbuf][b_col1];
+            const int g_k = (s * K_slice >> 7) + (kt >> 1);
+            const float4 sb0 = *(const float4*)&Wdn_s[(long)g_k * lr + n0 + b_col0];
+            const float4 sb1 = *(const float4*)&Wdn_s[(long)g_k * lr + n0 + b_col1];
             const float sbf[8] = { sb0.x, sb0.y, sb0.z, sb0.w, sb1.x, sb1.y, sb1.z, sb1.w };
 #pragma unroll
             for (int im = 0; im < 4; ++im) {
-                const float sa_r = sSA[sbuf][a_col0 + im];
+                const float sa_r = Nf_s[(long)min(m0 + a_col0 + im, rows - 1) * (HN >> 7) + g_k];
 #pragma unroll
                 for (int in = 0; in < 8; ++in) {
                     acc[im][in] = fmaf((float)tmp[im][in], sa_r * sbf[in], acc[im][in]);
@@ -2201,11 +2196,6 @@ void hcf_down_i8_64_kernel(
             sB[nxt][kba + 2][xa0] = rb0_n.z; sB[nxt][kba + 3][xa0] = rb0_n.w;
             sB[nxt][kba + 0][xa1] = rb1_n.x; sB[nxt][kba + 1][xa1] = rb1_n.y;
             sB[nxt][kba + 2][xa1] = rb1_n.z; sB[nxt][kba + 3][xa1] = rb1_n.w;
-            if (((kt + 1) & 1) == 0) {
-                const int snxt = sbuf ^ 1;
-                if (tid < 64) sSA[snxt][tid] = rs_n;
-                else          sSB[snxt][tid - 64] = rs_n;
-            }
             lds_barrier();
             if (kt + 2 < nk) {
                 ap0 += 64; bp0 += 4096;
@@ -2213,11 +2203,6 @@ void hcf_down_i8_64_kernel(
                 ra1_n = *(const uint4*)(ap0 + a_step32);
                 rb0_n = *(const uint4*)bp0;
                 rb1_n = *(const uint4*)(bp0 + 2048);
-                if (((kt + 2) & 1) == 0) {
-                    const int g_k = (s * K_slice >> 7) + ((kt + 2) >> 1);
-                    rs_n = (tid < 64) ? Nf_s[(long)min(m0 + tid, rows - 1) * (HN >> 7) + g_k]
-                                      : Wdn_s[(long)g_k * lr + n0 + (tid - 64)];
-                }
             }
         }
     }
@@ -2422,10 +2407,10 @@ __global__ __launch_bounds__(256) void hcf_dsum_i8_kernel(
     }
 }
 
-/* Up product via native full-rate int8 v_dot4c_i32_i8: BM=64, BN=128, BK=64, 256 threads (8 waves, 8x4 tile),
- * double-buffered sD (8 KiB) + pre-tiled sW (16 KiB) -> 25.25 KiB LDS (4 blocks/WGP = 8 waves/SIMD), 20 barriers. */
-template <int LR, bool HAS_Q = true, bool HAS_RQ = true>
-__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
+/* Up product via native full-rate int8 v_dot4c_i32_i8: BM=64/32, BN=128, BK=64, 8x4 thread tile,
+ * pre-tiled sW (8 KiB), cached sD (20 KiB @ BM=64 / 10 KiB @ BM=32), templated I8. */
+template <int LR, bool HAS_Q = true, bool HAS_RQ = true, int BM = 64, int NW = 8, bool I8 = true>
+__global__ __launch_bounds__(NW * 32) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void hcf_upmix_i8_kernel(
     const int8_t* __restrict__ D_q, const float* __restrict__ D_s,
     const int8_t* __restrict__ Wup_q, const float* __restrict__ Wup_s,
@@ -2433,14 +2418,17 @@ void hcf_upmix_i8_kernel(
     const float* __restrict__ pf_sm, uint16_t* __restrict__ x, long xrow,
     uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
     uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
-    int rows, int n, int i8) {
+    int rows, int n) {
     constexpr int nkt = LR >> 6;
-    __shared__ __attribute__((aligned(16))) uint32_t sD[nkt][16][64];
+    constexpr int NTH = NW * 32;
+    constexpr int W_IT = 512 / NTH;
+    static_assert(BM == NW * 8 && (BM == 64 || BM == 32), "BM must be 64 (8w) or 32 (4w)");
+    __shared__ __attribute__((aligned(16))) uint32_t sD[nkt][16][BM];
     __shared__ __attribute__((aligned(16))) uint32_t sW[16][128];
-    __shared__ __attribute__((aligned(16))) float sSD[64];
-    __shared__ float sSM[64][4];
+    __shared__ __attribute__((aligned(16))) float sSD[BM];
+    __shared__ float sSM[BM][4];
 
-    const int m0 = (int)blockIdx.x * 64;
+    const int m0 = (int)blockIdx.x * BM;
     const int g  = (int)blockIdx.y;
     const int tid = threadIdx.x;
     const int wave = tid >> 5, lane = tid & 31;
@@ -2448,10 +2436,9 @@ void hcf_upmix_i8_kernel(
 
     const int d_row = tid >> 2, d_q = tid & 3;
     const int xd = d_row ^ (d_q << 3);
-    const int w_row0 = tid >> 2, w_row1 = w_row0 + 64, w_q = tid & 3;
-    const int xw0 = w_row0 ^ (w_q << 3), xw1 = w_row1 ^ (w_q << 3);
+    const int w_row = tid >> 2, w_q = tid & 3;
 
-    if (tid < 64) sSD[tid] = D_s[min(m0 + tid, rows - 1)];
+    if (tid < BM) sSD[tid] = D_s[min(m0 + tid, rows - 1)];
     sSM[tid >> 2][tid & 3] = pf_sm[(long)min(m0 + (tid >> 2), rows - 1) * 4 + (tid & 3)];
 
     float ax[8][4];
@@ -2464,8 +2451,9 @@ void hcf_upmix_i8_kernel(
     const int8_t* dp = D_q + (long)min(m0 + d_row, rows - 1) * LR + d_q * 16;
     const int8_t* wp = Wup_q + (((long)g * 4 * nkt) << 13) + tid * 16;
 
-    uint4 rw0 = *(const uint4*)wp;
-    uint4 rw1 = *(const uint4*)(wp + 4096);
+    uint4 rw_arr[W_IT];
+#pragma unroll
+    for (int i = 0; i < W_IT; ++i) rw_arr[i] = *(const uint4*)(wp + i * NTH * 16);
     {
         uint4 rd_arr[nkt];
 #pragma unroll
@@ -2489,15 +2477,19 @@ void hcf_upmix_i8_kernel(
         for (int kt = 0; kt < nkt; ++kt) {
             const int step = c * nkt + kt;
             if (step) lds_barrier();
-            sW[w_q * 4 + 0][xw0] = rw0.x; sW[w_q * 4 + 1][xw0] = rw0.y;
-            sW[w_q * 4 + 2][xw0] = rw0.z; sW[w_q * 4 + 3][xw0] = rw0.w;
-            sW[w_q * 4 + 0][xw1] = rw1.x; sW[w_q * 4 + 1][xw1] = rw1.y;
-            sW[w_q * 4 + 2][xw1] = rw1.z; sW[w_q * 4 + 3][xw1] = rw1.w;
+#pragma unroll
+            for (int i = 0; i < W_IT; ++i) {
+                const int xw = (w_row + i * (NTH >> 2)) ^ (w_q << 3);
+                sW[w_q * 4 + 0][xw] = rw_arr[i].x;
+                sW[w_q * 4 + 1][xw] = rw_arr[i].y;
+                sW[w_q * 4 + 2][xw] = rw_arr[i].z;
+                sW[w_q * 4 + 3][xw] = rw_arr[i].w;
+            }
             lds_barrier();
             if (step + 1 < total_steps) {
                 wp += 8192;
-                rw0 = *(const uint4*)wp;
-                rw1 = *(const uint4*)(wp + 4096);
+#pragma unroll
+                for (int i = 0; i < W_IT; ++i) rw_arr[i] = *(const uint4*)(wp + i * NTH * 16);
             }
 
             auto dot_half = [&](const r2d_u32x4& a, const r2d_u32x4& bv, int roff) {
@@ -2510,33 +2502,19 @@ void hcf_upmix_i8_kernel(
                         acc[roff + r][e] = r2d_sdot4((int)au[r], (int)bu[e], acc[roff + r][e]);
             };
             const int wa = wave * 8, la = lane * 4;
-            r2d_u32x4 a0 = *(const r2d_u32x4*)(&sD[kt][0][wa]);
-            r2d_u32x4 bv = *(const r2d_u32x4*)(&sW[0][la]);
-#pragma unroll 1
-            for (int r = 0; r < 14; r += 2) {
-                const int sw0 = (r >> 2) << 3;
-                r2d_u32x4 a1 = *(const r2d_u32x4*)(&sD[kt][r][(wa ^ sw0) + 4]);
-                dot_half(a0, bv, 0);
-                const int r1 = r + 1, sw1 = (r1 >> 2) << 3;
-                a0 = *(const r2d_u32x4*)(&sD[kt][r1][wa ^ sw1]);
-                const r2d_u32x4 bv1 = *(const r2d_u32x4*)(&sW[r1][la ^ sw1]);
-                dot_half(a1, bv, 4);
-                a1 = *(const r2d_u32x4*)(&sD[kt][r1][(wa ^ sw1) + 4]);
-                dot_half(a0, bv1, 0);
-                const int r2 = r + 2, sw2 = (r2 >> 2) << 3;
-                a0 = *(const r2d_u32x4*)(&sD[kt][r2][wa ^ sw2]);
-                bv = *(const r2d_u32x4*)(&sW[r2][la ^ sw2]);
-                dot_half(a1, bv1, 4);
-            }
-            {
-                r2d_u32x4 a1 = *(const r2d_u32x4*)(&sD[kt][14][(wa ^ 24) + 4]);
-                dot_half(a0, bv, 0);
-                a0 = *(const r2d_u32x4*)(&sD[kt][15][wa ^ 24]);
-                const r2d_u32x4 bv1 = *(const r2d_u32x4*)(&sW[15][la ^ 24]);
-                dot_half(a1, bv, 4);
-                a1 = *(const r2d_u32x4*)(&sD[kt][15][(wa ^ 24) + 4]);
-                dot_half(a0, bv1, 0);
-                dot_half(a1, bv1, 4);
+#pragma unroll 4
+            for (int kg = 0; kg < 4; ++kg) {
+                const int sw = kg << 3;
+                const uint32_t* dpk = &sD[kt][kg * 4][wa ^ sw];
+                const uint32_t* wpk = &sW[kg * 4][la ^ sw];
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const r2d_u32x4 a0 = *(const r2d_u32x4*)(dpk + t * BM);
+                    const r2d_u32x4 a1 = *(const r2d_u32x4*)(dpk + t * BM + 4);
+                    const r2d_u32x4 bv = *(const r2d_u32x4*)(wpk + t * 128);
+                    dot_half(a0, bv, 0);
+                    dot_half(a1, bv, 4);
+                }
             }
         }
 
@@ -2587,7 +2565,7 @@ void hcf_upmix_i8_kernel(
                 float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
                 am = r2d_wave_max(am);
                 uint32_t qw = 0u;
-                if (i8) {
+                if constexpr (I8) {
                     const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
                     if (lane == 0) qs[(long)m * srow + g] = s8;
                     const float inv = 1.0f / s8;
@@ -2630,13 +2608,13 @@ void hcf_upmix_i8_kernel(
                 fwht_step([](float v) { return r2d_xor_lane<16>(v); }, 16);
                 float ra = fmaxf(fmaxf(fabsf(rw4[0]), fabsf(rw4[1])), fmaxf(fabsf(rw4[2]), fabsf(rw4[3])));
                 ra = r2d_wave_max(ra);
-                const float rsc = ra > 0.0f ? ra * (1.0f / (i8 ? 127.0f : 448.0f)) : 1.0f;
+                const float rsc = ra > 0.0f ? ra * (1.0f / (I8 ? 127.0f : 448.0f)) : 1.0f;
                 if (lane == 0) rs[(long)m * rsrow + g] = rsc;
                 const float rinv = 1.0f / rsc;
                 uint32_t rw = 0u;
 #pragma unroll
                 for (int e = 0; e < 4; ++e)
-                    rw |= (i8 ? (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(rw4[e] * rinv, -127.0f), 127.0f))
+                    rw |= (I8 ? (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(rw4[e] * rinv, -127.0f), 127.0f))
                               : r2d_fp8::f32_to_e4m3(fminf(fmaxf(rw4[e] * rinv, -448.0f), 448.0f)))
                           << (8 * e);
                 *(uint32_t*)(rq + (long)m * rqrow + gc) = rw;
@@ -4018,49 +3996,32 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
         const long pd = (long)lr * (HN / 16);
 
         if (hcf_pf_i8_on()) {
+            const int nup_blk = (int)((HN + 7) / 8);
+            const int ndn_blk = (int)((pd + 255) / 256);
             int8_t*   pf_Wup_q = nullptr;
             float*    pf_Wup_s = nullptr;
             int8_t*   pf_Wdn_q = nullptr;
             float*    pf_Wdn_s = nullptr;
-            uint32_t* done_flag = nullptr;
-
-            HcWCacheInst* cache_inst = nullptr;
-            HcWCacheKey cache_key{};
-            HcWCacheEntry pending_ent{};
-            bool cache_miss = false;
-            std::unique_lock<std::mutex> cache_lk;
+            bool      cache_hit = false;
 
             if (a->instance && hc_wcache_enabled()) {
-                cache_inst = static_cast<HcWCacheInst*>(a->instance);
-                cache_key = HcWCacheKey{ upp, dp, (int)HN, (int)lr };
-                cache_lk = std::unique_lock<std::mutex>(cache_inst->mu);
+                auto* cache_inst = static_cast<HcWCacheInst*>(a->instance);
+                const HcWCacheKey cache_key{ upp, dp, (int)HN, (int)lr };
+                std::unique_lock<std::mutex> cache_lk(cache_inst->mu);
                 auto it = cache_inst->map.find(cache_key);
                 if (it != cache_inst->map.end()) {
-                    bool sync_ok = true;
-                    if (!it->second.host_synced && it->second.first_stream != (void*)st) {
-                        /* Sync under inst->mu so concurrent streams wait until the first
-                         * writer finishes, and avoid dereferencing a possibly destroyed
-                         * stream handle (or skipping nullptr default stream). */
-                        if (hipDeviceSynchronize() == hipSuccess)
-                            it->second.host_synced = true;
-                        else
-                            sync_ok = false;
-                    }
-                    if (sync_ok) {
-                        pf_Wup_q  = it->second.wup_q;
-                        pf_Wup_s  = it->second.wup_s;
-                        pf_Wdn_q  = it->second.wdn_q;
-                        pf_Wdn_s  = it->second.wdn_s;
-                        done_flag = it->second.done_flag;
-                    }
-                    cache_lk.unlock();
+                    pf_Wup_q  = it->second.wup_q;
+                    pf_Wup_s  = it->second.wup_s;
+                    pf_Wdn_q  = it->second.wdn_q;
+                    pf_Wdn_s  = it->second.wdn_s;
+                    cache_hit = true;
                 } else {
                     size_t woff = 0;
                     const size_t o_wup_q = woff; woff = up256(woff + (size_t)HN * lr);
                     const size_t o_wup_s = woff; woff = up256(woff + (size_t)HN * 4);
                     const size_t o_wdn_q = woff; woff = up256(woff + (size_t)lr * HN);
                     const size_t o_wdn_s = woff; woff = up256(woff + (size_t)(HN >> 7) * lr * 4);
-                    const size_t alloc_bytes = woff + 256;
+                    const size_t alloc_bytes = woff;
                     int cur_dev = 0;
                     if (hipGetDevice(&cur_dev) == hipSuccess) {
                         size_t free_b = 0, tot_b = 0;
@@ -4068,29 +4029,38 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                             free_b >= alloc_bytes + (128ull << 20)) {
                             uint8_t* ptr = nullptr;
                             if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
-                                uint32_t* dflag = (uint32_t*)(ptr + woff);
-                                /* Init on the null stream + sync so it is ordered before `st`
-                                 * without inserting a one-time memset into `st`'s AQL tape. */
-                                if (hipMemset(dflag, 0, 8) == hipSuccess &&
+                                int8_t* wup_q = (int8_t*)(ptr + o_wup_q);
+                                float*  wup_s = (float*)(ptr + o_wup_s);
+                                int8_t* wdn_q = (int8_t*)(ptr + o_wdn_q);
+                                float*  wdn_s = (float*)(ptr + o_wdn_s);
+                                /* Decode once on the null stream + sync so all subsequent calls
+                                 * (and any stream / AQL tape) skip launching plane_pair entirely. */
+                                hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, 0>>>(
+                                    upp, uld, wup_q, wup_s, (int)r2d_hc8::up_group(lr),
+                                    dp, dld, wdn_q, wdn_s, (int)r2d_hc8::down_group(HN),
+                                    (int)HN, (int)lr, pd, nup_blk, nullptr);
+                                if (hipGetLastError() == hipSuccess &&
                                     hipDeviceSynchronize() == hipSuccess) {
-                                    pending_ent.dev          = cur_dev;
-                                    pending_ent.base         = ptr;
-                                    pending_ent.wup_q        = (int8_t*)(ptr + o_wup_q);
-                                    pending_ent.wup_s        = (float*)(ptr + o_wup_s);
-                                    pending_ent.wdn_q        = (int8_t*)(ptr + o_wdn_q);
-                                    pending_ent.wdn_s        = (float*)(ptr + o_wdn_s);
-                                    pending_ent.done_flag    = dflag;
-                                    pending_ent.bytes        = alloc_bytes;
-                                    pending_ent.first_stream = (void*)st;
-                                    pending_ent.host_synced  = false;
-                                    pf_Wup_q   = pending_ent.wup_q;
-                                    pf_Wup_s   = pending_ent.wup_s;
-                                    pf_Wdn_q   = pending_ent.wdn_q;
-                                    pf_Wdn_s   = pending_ent.wdn_s;
-                                    done_flag  = pending_ent.done_flag;
-                                    cache_miss = true;
+                                    HcWCacheEntry ent{};
+                                    ent.dev          = cur_dev;
+                                    ent.base         = ptr;
+                                    ent.wup_q        = wup_q;
+                                    ent.wup_s        = wup_s;
+                                    ent.wdn_q        = wdn_q;
+                                    ent.wdn_s        = wdn_s;
+                                    ent.done_flag    = nullptr;
+                                    ent.bytes        = alloc_bytes;
+                                    ent.first_stream = (void*)st;
+                                    ent.host_synced  = true;
+                                    cache_inst->map.emplace(cache_key, ent);
+                                    pf_Wup_q  = wup_q;
+                                    pf_Wup_s  = wup_s;
+                                    pf_Wdn_q  = wdn_q;
+                                    pf_Wdn_s  = wdn_s;
+                                    cache_hit = true;
                                 } else {
                                     (void)hipFree(ptr);
+                                    return R2D_NO(RAD_E_DEVICE);
                                 }
                             }
                         } else {
@@ -4101,7 +4071,6 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                                              (double)(alloc_bytes + (128ull << 20)) / (1024*1024));
                         }
                     }
-                    if (!cache_miss) cache_lk.unlock();
                 }
             }
 
@@ -4119,21 +4088,11 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
             int8_t*   pf_Dd_q  = (int8_t*)(scr + off);   off = up256(off + (size_t)sr_max * lr);
             float*    pf_Dd_s  = (float*)(scr + off);
 
-            const int nup_blk = (int)((HN + 7) / 8);
-            const int ndn_blk = (int)((pd + 255) / 256);
-            hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
-                upp, uld, pf_Wup_q, pf_Wup_s, (int)r2d_hc8::up_group(lr),
-                dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
-                (int)HN, (int)lr, pd, nup_blk, done_flag);
-            if (cache_miss) {
-                if (hipGetLastError() == hipSuccess) {
-                    cache_inst->map.emplace(cache_key, pending_ent);
-                } else {
-                    (void)hipFree(pending_ent.base);
-                    cache_lk.unlock();
-                    return R2D_NO(RAD_E_DEVICE);
-                }
-                cache_lk.unlock();
+            if (!cache_hit) {
+                hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
+                    upp, uld, pf_Wup_q, pf_Wup_s, (int)r2d_hc8::up_group(lr),
+                    dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
+                    (int)HN, (int)lr, pd, nup_blk, nullptr);
             }
 
             for (long long r0 = 0; r0 < rows; r0 += kHcfPfSlice) {
@@ -4155,26 +4114,41 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                     pf_Nf_q, pf_Nf_s, pf_Wdn_q, pf_Wdn_s, pf_P, pslice_pf, sr, (int)HN, (int)lr);
                 hcf_dsum_i8_kernel<kHcfPfS><<<dim3((unsigned)((sr + 7) / 8)), 256, 0, st>>>(
                     pf_P, pslice_pf, pf_Dd_q, pf_Dd_s, sr, (int)lr);
-                const dim3 ugrid((unsigned)((sr + 63) / 64), (unsigned)(n / 128));
+                const bool use_bm32 = (sr <= 512);
+                const dim3 ugrid(
+                    use_bm32 ? (unsigned)((sr + 31) / 32) : (unsigned)((sr + 63) / 64),
+                    (unsigned)(n / 128));
                 uint8_t* qp_s = qp ? qp + r0 * qrow : nullptr;
                 float* qsp_s = qsp ? qsp + r0 * srow : nullptr;
                 uint8_t* rqp_s = rqp ? rqp + r0 * rqrow : nullptr;
                 float* rsp_s = rsp ? rsp + r0 * rsrow : nullptr;
-#define HCF_UP_I8(LR_, HQ_, HRQ_)                                                                  \
-                hcf_upmix_i8_kernel<LR_, HQ_, HRQ_><<<ugrid, 256, 0, st>>>(                        \
+#define HCF_UP_I8(LR_, HQ_, HRQ_, BM_, NW_, I8_)                                                   \
+                hcf_upmix_i8_kernel<LR_, HQ_, HRQ_, BM_, NW_, I8_><<<ugrid, (NW_) * 32, 0, st>>>(  \
                     pf_Dd_q, pf_Dd_s, pf_Wup_q, pf_Wup_s, hs, hrow, wp, wadd, pf_sm,               \
                     xp + r0 * xrow, xrow, qp_s, qsp_s, qrow, srow, rqp_s, rsp_s, rqrow, rsrow,     \
-                    sr, (int)n, i8)
+                    sr, (int)n)
+#define HCF_UP_I8_BM(LR_, HQ_, HRQ_, I8_)                                                          \
+                do {                                                                               \
+                    if (use_bm32) HCF_UP_I8(LR_, HQ_, HRQ_, 32, 4, I8_);                           \
+                    else          HCF_UP_I8(LR_, HQ_, HRQ_, 64, 8, I8_);                           \
+                } while (0)
+#define HCF_UP_I8_Q(LR_, I8_)                                                                      \
+                do {                                                                               \
+                    if (qp_s && rqp_s)      HCF_UP_I8_BM(LR_, true,  true,  I8_);                  \
+                    else if (qp_s)          HCF_UP_I8_BM(LR_, true,  false, I8_);                  \
+                    else if (rqp_s)         HCF_UP_I8_BM(LR_, false, true,  I8_);                  \
+                    else                    HCF_UP_I8_BM(LR_, false, false, I8_);                  \
+                } while (0)
 #define HCF_UP_I8_LR(LR_)                                                                          \
                 do {                                                                               \
-                    if (qp_s && rqp_s)      HCF_UP_I8(LR_, true,  true);                           \
-                    else if (qp_s)          HCF_UP_I8(LR_, true,  false);                          \
-                    else if (rqp_s)         HCF_UP_I8(LR_, false, true);                           \
-                    else                    HCF_UP_I8(LR_, false, false);                          \
+                    if (i8) HCF_UP_I8_Q(LR_, true);                                                \
+                    else    HCF_UP_I8_Q(LR_, false);                                               \
                 } while (0)
                 if (lr == 320) HCF_UP_I8_LR(320);
                 else           HCF_UP_I8_LR(256);
 #undef HCF_UP_I8_LR
+#undef HCF_UP_I8_Q
+#undef HCF_UP_I8_BM
 #undef HCF_UP_I8
             }
             return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
