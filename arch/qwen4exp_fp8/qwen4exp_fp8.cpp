@@ -2945,7 +2945,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     auto issue_ag_qsa_sel = [&](int64_t p, bool ov = false) {
         const int64_t s = sr(p), r = r0(p), nn = rn_pad(p), tk = m.qsacfg.topk;
         const int64_t tot_bf16 = (s * ((tk + 1) * 4 + 4 + 4) + 1) / 2;
-        RAD_ISSUE_N(c, (p == 0 || ov) ? m.op_ag_qsa_sel : m.op_ag_qsa_sel_fast, tot_bf16,
+        RAD_ISSUE_N(c, ov ? m.op_ag_qsa_sel : m.op_ag_qsa_sel_fast, tot_bf16,
                     brows(m.qsaw.sel_part, s),  brow_slice(m.qsaw.sel,  r, nn, tk + 1),
                     brows(m.qsaw.nsel_part, s), brow_slice(m.qsaw.nsel, r, nn, 1),
                     brows(m.qsaw.sequ_part, s), brow_slice(m.qsaw.sequ, r, nn, 1));
@@ -3360,7 +3360,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     if (pre_qsa_want_q && l.qsa.c.emit_sel) {
                         l.qsa.score_sp(c, batch, rp(0), sr(0), pcu + 7);
                         l.qsa.select_sp(c, batch, rp(0), sr(0), pcu + 7);
-                        on1(true, [&] { issue_ag_qsa_sel(0); });
+                        on1(true, [&] { issue_ag_qsa_sel(0, /*ov=*/false); });
                         l.qsa.score_sp(c, batch, rp(1), sr(1), pcu + 9);
                         wait1();
                         l.qsa.select_sp(c, batch, rp(1), sr(1), pcu + 9);
@@ -3407,12 +3407,17 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                             issue_ag_x(1);
                         });
                     }
+                    const bool early_rs0 = (rn_pad(0) == R);
+                    auto fire_rs0 = [&] { on1(true, [&] { issue_rs(0); }); };
+                    void (*call_fire_rs0)(void*) = [](void* u) { (*static_cast<decltype(fire_rs0)*>(u))(); };
                     void (*wait_x_fn)(void*) = [](void* u) { rad_lane_join((RadCtx*)u, 1, 0); };
                     l.mlp.pass_routed_split(c, T, R,
                                             defer_x ? wait_x_fn : nullptr,
-                                            defer_x ? (void*)c : nullptr);
+                                            defer_x ? (void*)c : nullptr,
+                                            early_rs0 ? call_fire_rs0 : nullptr,
+                                            early_rs0 ? (void*)&fire_rs0 : nullptr);
                     l.mlp.route_report(c);
-                    on1(true, [&] { issue_rs(0); });
+                    if (!early_rs0) fire_rs0();
                     l.mlp.shared_pass(c, T, r0(1), rn(1), /*gate_done=*/true, /*add_to_x=*/true);
                     wait1();
                     on1(true, [&] { issue_rs(1); });
