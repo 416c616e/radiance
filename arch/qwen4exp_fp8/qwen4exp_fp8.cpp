@@ -1998,6 +1998,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.layers[li].hc_ffn.op_pf_down = decl_prefetch(b, m.layers[li].hc_ffn.w_down,
                                                            (int64_t)8 << 20,
                                                            kPrefetchBlocksVerifyShort);
+        for (size_t li = 1; li < m.layers.size(); ++li)
+            m.layers[li].hc_mix.op_pf_up = decl_prefetch(b, m.layers[li].hc_mix.w_up,
+                                                         (int64_t)8 << 20,
+                                                         kPrefetchBlocksVerifyShort);
     }
 
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
@@ -3828,9 +3832,12 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         if (!wfuse) dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
         rd(l.hc_ffn);
         l.mlp.step(c, batch);
-        if (batch->phase == RAD_PHASE_DECODE && li + 1 < (int64_t)m.layers.size())
+        if (batch->phase == RAD_PHASE_DECODE && li + 1 < (int64_t)m.layers.size()) {
             prefetch_beside(c, m.layers[(size_t)(li + 1)].hc_mix.op_pf_down,
                             m.layers[(size_t)(li + 1)].hc_mix.w_down, T);
+            prefetch_beside(c, m.layers[(size_t)(li + 1)].hc_mix.op_pf_up,
+                            m.layers[(size_t)(li + 1)].hc_mix.w_up, T);
+        }
         wdefer(l.hc_ffn);
         /* The request's control vector, on the stream the write just finished. */
         if (l.proj.steered()) wflush();
