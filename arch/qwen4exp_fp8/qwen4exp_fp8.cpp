@@ -342,6 +342,7 @@ struct Model {
     rad_op   op_ag_ple_halo = 0, op_ple_halo_cp = 0;
     bool     sp_h_valid = false;
     bool     sp_h_has_tail = false;
+    int      sp_h_step = -1;
     int64_t  sp_h_T = 0;
     int64_t  sp_h_r0[2] = { 0, 0 };
     int64_t  sp_h_rn_pad[2] = { 0, 0 };
@@ -2713,6 +2714,120 @@ static void mix_rs_piece(void* u, int64_t r0, int64_t n) {
     rad_lane(s.c, 0);
 }
 
+static bool sp_hc_trunk_ok(const Model& m, const RadBatch* batch, bool has_pcu) {
+    const Geom& g = m.g;
+    const int64_t T = batch->n_tok, R = pipe_piece_rows(T, m.piece_rows);
+    const int64_t K = (T + R - 1) / R;
+    const int64_t n = (int64_t)m.layers.size();
+    auto r0 = [&](int64_t p) { return p * R; };
+    auto rn = [&](int64_t p) { return T - p * R < R ? T - p * R : R; };
+    auto rn_pad = [&](int64_t p) { return (rn(p) + 31) & ~31LL; };
+    const int64_t sp_start = (m.ple_layer > 0) ? m.ple_layer : 1;
+    const bool wfuse = !m.calib.on && !m.moecfg.calib && !dbg_resid_on();
+    const bool gcu_ok = has_pcu && K == 2 && batch->n_seq == 1 &&
+                        batch->phase == RAD_PHASE_PREFILL && pipe_ckpt_ok(batch, T, R);
+    bool sp_hc_ok = sp_hc_env_on() && m.sp_hc_on && K == 2 && sp_start < n &&
+                    gcu_ok && has_pcu && wfuse &&
+                    batch->phase == RAD_PHASE_PREFILL && batch->n_seq == 1 &&
+                    batch->n_tok_decode == 0 && pipe_ckpt_ok(batch, T, R) &&
+                    !batch->control_vector && !rope_mixed(batch) &&
+                    rn(0) >= 32 && (rn(0) % 32) == 0 &&
+                    rn(1) >= 96 && (r0(1) + rn_pad(1)) <= g.max_tok &&
+                    (rn_pad(0) / 4) <= m.sp_cap && (rn_pad(1) / 4) <= m.sp_cap;
+    if (sp_hc_ok) {
+        static const int32_t kDummyCu[1] = {0};
+        ArPieces chk_pc{};
+        chk_pc.rows = R;
+        chk_pc.cu = kDummyCu;
+        chk_pc.cu_ck = (batch->ckpt_cut > R && batch->ckpt_cut < T && batch->ckpt_cu)
+                     ? kDummyCu : nullptr;
+        for (int64_t li = sp_start; li < n && sp_hc_ok; ++li) {
+            const Layer& l = m.layers[(size_t)li];
+            const Layer& prev = m.layers[(size_t)li - 1];
+            const bool after_ple = (li == m.ple_layer);
+            for (int64_t p = 0; p < K; ++p) {
+                if (!l.hc_ffn.wread_takes_piece(l.hc_mix, T, rn_pad(p) / 4))
+                    sp_hc_ok = false;
+                if (!after_ple && !l.hc_mix.wread_takes_piece(prev.hc_ffn, T, rn_pad(p) / 4))
+                    sp_hc_ok = false;
+            }
+            if (after_ple && l.full) sp_hc_ok = false;
+            if (l.full) {
+                if (!l.attn.qg.i8 || !l.attn.kp.i8 || !l.attn.vp.i8 ||
+                    l.attn.qg.op_q || l.attn.kp.op_q || l.attn.vp.op_q ||
+                    !l.qsa.on() || l.qsa.proj.w4 || l.qsa.proj.row_i8 ||
+                    !l.qsa.op_pack_k || !l.qsa.op_select_part)
+                    sp_hc_ok = false;
+            } else {
+                if (!l.gdn.in.i8 || l.gdn.in.op_q || !l.gdn.takes_pieces(batch, &chk_pc, /*need_done=*/false) ||
+                    (g.world > 1 && !l.gdn.ab_replicated()))
+                    sp_hc_ok = false;
+            }
+            if (!l.mlp.sh_gate_up.i8 || l.mlp.sh_gate_up.op_q || l.mlp.w_router_bias ||
+                !l.mlp.op_topk_part || !l.mlp.op_sgate || l.mlp.op_hq ||
+                l.mlp.act_bf16() || l.mlp.op_combine || l.mlp.c.cyclic6 ||
+                l.mlp.op_gu_bias || l.mlp.op_dn_bias)
+                sp_hc_ok = false;
+        }
+    }
+    return sp_hc_ok;
+}
+
+static bool sp_hc_defer_info(const Model& m, const RadBatch* batch, int64_t r0_1, int64_t sr_1,
+                             bool* out_tail1_only) {
+    const int64_t T = batch->n_tok;
+    const int64_t ple_h = (m.ple_layer >= 0) ? m.ple.c.hist() : 0;
+    const bool tail1_only =
+        batch->n_out == 1 && batch->n_seq == 1 && batch->n_tok_decode == 0 &&
+        batch->n_spec == 0 && !m.has_tail_tap && m.cs_head < 0 &&
+        m.b_ple_halo && m.op_ag_ple_halo && m.op_ple_halo_cp &&
+        ple_h > 0 && T >= ple_h && (T - (r0_1 + 3 * sr_1)) >= ple_h;
+    const bool defer_ag_h =
+        m.have_mtp && m.mtp.op_ag_hist && m.mtp.op_ag_hist_ov &&
+        m.mtp.op_embed_rs && m.mtp.op_embed_rs_ov &&
+        !m.has_tail_tap && m.cs_head < 0 &&
+        (batch->n_out <= 0 || tail1_only);
+    if (out_tail1_only) *out_tail1_only = tail1_only;
+    return defer_ag_h;
+}
+
+static void sp_hc_update_trunk(Model& m, const RadBatch* batch, bool has_pcu) {
+    m.sp_h_valid = false;
+    m.sp_h_has_tail = false;
+    m.sp_h_step = -1;
+    const bool pid_serial =
+        m.cvec_has_pid && (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 ||
+                           (batch->control_vector & 3) != 0);
+    if (!pipelined(m, batch) || pid_serial || !sp_hc_trunk_ok(m, batch, has_pcu)) return;
+    const int64_t T = batch->n_tok, R = pipe_piece_rows(T, m.piece_rows);
+    const int64_t r0_p[2] = { 0, R };
+    const int64_t rn_p[2] = { R, T - R };
+    const int64_t rn_pad_p[2] = { (rn_p[0] + 31) & ~31LL, (rn_p[1] + 31) & ~31LL };
+    const int64_t sr_p[2] = { rn_pad_p[0] / 4, rn_pad_p[1] / 4 };
+    bool tail1_only = false;
+    if (sp_hc_defer_info(m, batch, r0_p[1], sr_p[1], &tail1_only)) {
+        m.sp_h_valid = true;
+        m.sp_h_has_tail = tail1_only;
+        m.sp_h_step = batch->step;
+        m.sp_h_T = T;
+        for (int p = 0; p < 2; ++p) {
+            m.sp_h_r0[p] = r0_p[p];
+            m.sp_h_rn_pad[p] = rn_pad_p[p];
+            m.sp_h_sr[p] = sr_p[p];
+        }
+    }
+}
+
+static bool sp_hc_can_direct(const Model& m, const RadBatch* batch, bool sp_h_active) {
+    const bool tap_hist = batch->draft_pass < 0 && m.mtp.mlp.c.calib && !m.mtp.mlp.calib_done;
+    return sp_h_active && batch->draft_pass < 0 &&
+           (batch->n_draft_out <= 0 ||
+            (batch->n_draft_out == 1 && m.sp_h_has_tail && m.mtp.op_embed_ar != 0)) &&
+           !tap_hist &&
+           batch->n_seq == 1 && batch->n_tok == m.sp_h_T && batch->n_out == m.sp_h_T &&
+           m.mtp.op_ag_hist && m.mtp.op_ag_hist_ov && m.mtp.op_embed_rs && m.mtp.op_embed_rs_ov;
+}
+
 static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok, R = pipe_piece_rows(T, m.piece_rows);
@@ -2751,46 +2866,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
 
     auto rn_pad = [&](int64_t p) { return (rn(p) + 31) & ~31LL; };
     const int64_t sp_start = (m.ple_layer > 0) ? m.ple_layer : 1;
-    bool sp_hc_ok = sp_hc_env_on() && m.sp_hc_on && K == 2 && sp_start < n &&
-                    gcu != nullptr && pcu != nullptr && wfuse &&
-                    batch->phase == RAD_PHASE_PREFILL && batch->n_seq == 1 &&
-                    batch->n_tok_decode == 0 && pipe_ckpt_ok(batch, T, R) &&
-                    !batch->control_vector && !rope_mixed(batch) &&
-                    rn(0) >= 32 && (rn(0) % 32) == 0 &&
-                    rn(1) >= 96 && (r0(1) + rn_pad(1)) <= g.max_tok &&
-                    (rn_pad(0) / 4) <= m.sp_cap && (rn_pad(1) / 4) <= m.sp_cap;
-    if (sp_hc_ok) {
-        ArPieces chk_pc{};
-        chk_pc.rows = R; chk_pc.cu = gcu; chk_pc.cu_ck = gcu_ck;
-        for (int64_t li = sp_start; li < n && sp_hc_ok; ++li) {
-            const Layer& l = m.layers[(size_t)li];
-            const Layer& prev = m.layers[(size_t)li - 1];
-            const bool after_ple = (li == m.ple_layer);
-            for (int64_t p = 0; p < K; ++p) {
-                if (!l.hc_ffn.wread_takes_piece(l.hc_mix, T, rn_pad(p) / 4))
-                    sp_hc_ok = false;
-                if (!after_ple && !l.hc_mix.wread_takes_piece(prev.hc_ffn, T, rn_pad(p) / 4))
-                    sp_hc_ok = false;
-            }
-            if (after_ple && l.full) sp_hc_ok = false;
-            if (l.full) {
-                if (!l.attn.qg.i8 || !l.attn.kp.i8 || !l.attn.vp.i8 ||
-                    l.attn.qg.op_q || l.attn.kp.op_q || l.attn.vp.op_q ||
-                    !l.qsa.on() || l.qsa.proj.w4 || l.qsa.proj.row_i8 ||
-                    !l.qsa.op_pack_k || !l.qsa.op_select_part)
-                    sp_hc_ok = false;
-            } else {
-                if (!l.gdn.in.i8 || l.gdn.in.op_q || !l.gdn.takes_pieces(batch, &chk_pc, /*need_done=*/false) ||
-                    (g.world > 1 && !l.gdn.ab_replicated()))
-                    sp_hc_ok = false;
-            }
-            if (!l.mlp.sh_gate_up.i8 || l.mlp.sh_gate_up.op_q || l.mlp.w_router_bias ||
-                !l.mlp.op_topk_part || !l.mlp.op_sgate || l.mlp.op_hq ||
-                l.mlp.act_bf16() || l.mlp.op_combine || l.mlp.c.cyclic6 ||
-                l.mlp.op_gu_bias || l.mlp.op_dn_bias)
-                sp_hc_ok = false;
-        }
-    }
+    const bool sp_hc_ok = sp_hc_trunk_ok(m, batch, pcu != nullptr);
     auto sr  = [&](int64_t p) { return rn_pad(p) / 4; };
     auto sp0 = [&](int64_t p) { return p == 0 ? 0LL : sr(0); };
     auto rp  = [&](int64_t p) { return r0(p) + (int64_t)g.rank * sr(p); };
@@ -3182,16 +3258,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 pre_qsa_want_q = want_q;
                 pre_qsa_ov = nx_ov_qsa;
             } else {
-                const bool tail1_only =
-                    batch->n_out == 1 && batch->n_seq == 1 && batch->n_tok_decode == 0 &&
-                    batch->n_spec == 0 && !m.has_tail_tap && m.cs_head < 0 &&
-                    m.b_ple_halo && m.op_ag_ple_halo && m.op_ple_halo_cp &&
-                    ple_h > 0 && T >= ple_h && (T - (r0(1) + 3 * sr(1))) >= ple_h;
-                const bool defer_ag_h =
-                    m.have_mtp && m.mtp.op_ag_hist && m.mtp.op_ag_hist_ov &&
-                    m.mtp.op_embed_rs && m.mtp.op_embed_rs_ov &&
-                    !m.has_tail_tap && m.cs_head < 0 &&
-                    (batch->n_out <= 0 || tail1_only);
+                bool tail1_only = false;
+                const bool defer_ag_h = sp_hc_defer_info(m, batch, r0(1), sr(1), &tail1_only);
                 const bool need_ag_h =
                     !defer_ag_h && !tail1_only &&
                     (m.have_mtp || m.has_tail_tap || m.cs_head >= 0 || batch->n_out > 0);
@@ -3222,6 +3290,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     if (defer_ag_h) {
                         m.sp_h_valid = true;
                         m.sp_h_has_tail = tail1_only;
+                        m.sp_h_step = batch->step;
                         m.sp_h_T = T;
                         for (int p = 0; p < 2; ++p) {
                             m.sp_h_r0[p] = r0(p);
@@ -3628,6 +3697,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (batch->enc) {
         m.sp_h_valid = false;
         m.sp_h_has_tail = false;
+        m.sp_h_step = -1;
         m.vit.step(c, batch);
         return;
     }
@@ -3665,15 +3735,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const int32_t* pcu = pipe_bounds(c, batch, m);
         m.mtp.qsa_win_cu = pcu ? (pcu + 5) : nullptr;
         m.mtp.qsa_rem_cu = pcu ? (pcu + 14) : nullptr;
-        const bool tap_hist = batch->draft_pass < 0 && m.mtp.mlp.c.calib && !m.mtp.mlp.calib_done;
-        const bool use_sp_h =
-            m.sp_h_valid && batch->draft_pass < 0 &&
-            (batch->n_draft_out <= 0 ||
-             (batch->n_draft_out == 1 && m.sp_h_has_tail && m.mtp.op_embed_ar != 0)) &&
-            !tap_hist &&
-            batch->n_seq == 1 && batch->n_tok == m.sp_h_T && batch->n_out == m.sp_h_T &&
-            m.mtp.op_ag_hist && m.mtp.op_ag_hist_ov && m.mtp.op_embed_rs && m.mtp.op_embed_rs_ov;
-        if (m.sp_h_valid && !use_sp_h) {
+        const bool sp_h_active = (batch->draft_pass < 0) && m.sp_h_valid && m.sp_h_step == batch->step;
+        const bool use_sp_h = sp_hc_can_direct(m, batch, sp_h_active);
+        if (sp_h_active && !use_sp_h) {
             const int64_t HN = m.hccfg.hc * g.n_embd;
             rad_lane(c, 1);
             rad_lane_join(c, 0, 1);
@@ -3696,6 +3760,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         m.sp_h_valid = false;
         m.sp_h_has_tail = false;
+        m.sp_h_step = -1;
         m.mtp.step(c, batch);
         m.mtp.sp_h_direct = false;
         if (do_hints) m.ple.hint_fetch(c, batch);
@@ -3704,6 +3769,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     m.sp_h_valid = false;
     m.sp_h_has_tail = false;
+    m.sp_h_step = -1;
     m.mtp.sp_h_direct = false;
     m.last_trunk_prefill = (batch->phase == RAD_PHASE_PREFILL || batch->n_tok > 64);
 
@@ -3781,8 +3847,19 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     if (batch->enc) return 1;
     Model& m = g_model[rad_slot(c)];
     /* Graph-replayed decode trunk steps call pass_key() without step(), so track trunk phase here too. */
-    if (batch->draft_pass == 0)
+    bool use_sp_h = false;
+    if (batch->draft_pass == 0) {
         m.last_trunk_prefill = (batch->phase == RAD_PHASE_PREFILL || batch->n_tok > 64);
+        sp_hc_update_trunk(m, batch, m.b_pipe_cu != 0 && (!m.pipe_cu_tried || m.pipe_cu_h != nullptr));
+    } else if (batch->draft_pass > 0) {
+        m.sp_h_valid = false;
+        m.sp_h_has_tail = false;
+        m.sp_h_step = -1;
+    } else {
+        const bool sp_h_active = m.sp_h_valid && m.sp_h_step == batch->step;
+        use_sp_h = sp_hc_can_direct(m, batch, sp_h_active);
+        if (sp_h_active && !use_sp_h) return 0;
+    }
     /* Which side of the indexer's exactness bound the step is on by the attention group's exact
      * host bound, by which the full-attention layers and the indexer decide whether the step
      * needs scores (AttnGatedQ::qsa_within, qsa_exact_host). The core's key holds only the
@@ -3801,7 +3878,8 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
      * step's keyed context bound (RadArgs::kv_used_max_h), never the live maximum, so the core's
      * key holds its geometry. */
     if (batch->phase == RAD_PHASE_DECODE)
-        return 1 | sel | ((batch->draft_pass != 0 && m.last_trunk_prefill) ? 4u : 0u);
+        return 1 | sel | ((batch->draft_pass != 0 && m.last_trunk_prefill) ? 4u : 0u) |
+               ((batch->draft_pass < 0 && use_sp_h) ? 8u : 0u);
     /* Mixed batches split the query rows into decode and prefill subsets before attention, which
      * read the live maximum. The whole-batch host summary cannot key those subset geometries
      * exactly, nor a drafter's or a verify's rows inside a prefill pass. */
