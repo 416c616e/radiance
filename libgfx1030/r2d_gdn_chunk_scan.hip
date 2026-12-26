@@ -500,16 +500,20 @@ void gdn_chunk_h_kernel(
   }
 
   __shared__ __attribute__((aligned(16))) uint32_t sK[BT][64];
+  __shared__ __attribute__((aligned(16))) uint32_t sA[BT][32];
   __shared__ __attribute__((aligned(16))) union {
     uint32_t sS[64][16];
-    uint16_t sGvp_h[16][BT];
+    uint32_t sGvp_t[BT][8];
   } su;
-  __shared__ __attribute__((aligned(16))) uint16_t sW[16][BT];
+  __shared__ __attribute__((aligned(16))) uint16_t sW[16][BT + 4];
   __shared__ float s_ge[BT], s_gv[BT], s_bt[BT];
 
   const int k_st_k4 = tid & 15;
   const int k_st_r0 = tid >> 4;
   const int k_st_kc = k_st_k4 * 8;
+  const int a_col8 = tid & 7;
+  const int a_row0 = tid >> 3;
+  const int j0a = a_col8 * 8;
   const size_t krs = (size_t)Hg * KD, vrs = (size_t)H * VD, ars = (size_t)H * BT;
 
   const int kp0 = lane * 2;
@@ -564,8 +568,18 @@ void gdn_chunk_h_kernel(
     }
     lds_barrier();
 
-    // ---- Step 3: U = K @ S (2x4 tile, su.sS packed f16x2) + W -> sW (fp32) ----
+    // ---- Step 3: U = K @ S (2x4 tile, su.sS packed f16x2) + overlap Amat/V global loads ----
     {
+      const uint16_t* ag = Amat + (size_t)c0 * ars + (size_t)hv * BT + j0a;
+      const uint4 ar0 = (a_row0 +  0 < nval && j0a <= a_row0 +  0)
+          ? *(const uint4*)(ag + (size_t)(a_row0 +  0) * ars) : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 ar1 = (a_row0 + 16 < nval && j0a <= a_row0 + 16)
+          ? *(const uint4*)(ag + (size_t)(a_row0 + 16) * ars) : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 ar2 = (a_row0 + 32 < nval && j0a <= a_row0 + 32)
+          ? *(const uint4*)(ag + (size_t)(a_row0 + 32) * ars) : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 ar3 = (a_row0 + 48 < nval && j0a <= a_row0 + 48)
+          ? *(const uint4*)(ag + (size_t)(a_row0 + 48) * ars) : make_uint4(0u, 0u, 0u, 0u);
+
       float u0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
       float u1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
@@ -612,57 +626,48 @@ void gdn_chunk_h_kernel(
       };
       write_w(t0, u0);
       write_w(t1_s3, u1);
+
+      const uint4 arr[4] = { ar0, ar1, ar2, ar3 };
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const int row = a_row0 + u * 16;
+        uint32_t p[4] = { gdn_bf2_to_f16x2(arr[u].x), gdn_bf2_to_f16x2(arr[u].y),
+                          gdn_bf2_to_f16x2(arr[u].z), gdn_bf2_to_f16x2(arr[u].w) };
+        if (j0a + 7 > row) {
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            const int jj = j0a + 2 * q;
+            if (jj > row) p[q] = 0u;
+            else if (jj + 1 > row) p[q] &= 0xFFFFu;
+          }
+        }
+        *(uint4*)&sA[row][(a_col8 ^ (row & 7)) * 4] = make_uint4(p[0], p[1], p[2], p[3]);
+      }
     }
     lds_barrier();
 
-    // ---- Step 4: V' = A @ W (load-balanced (t0, 63 - t0) 2x4 tile, f16 sW + gdn_fdot2) ----
+    // ---- Step 4: V' = A @ W from XOR-swizzled LDS sA + conflict-free uint2 sW[16][BT+4] ----
     {
       float vp0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
       float vp1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-      uint4 a0_next = (t0 < nval && 0 <= t0)
-          ? *(const uint4*)(Amat + (size_t)(c0 + t0) * ars + (size_t)hv * BT + 0)
-          : make_uint4(0u, 0u, 0u, 0u);
-      uint4 a1_next = (t1_s4 < nval && 0 <= t1_s4)
-          ? *(const uint4*)(Amat + (size_t)(c0 + t1_s4) * ars + (size_t)hv * BT + 0)
-          : make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll 1
       for (int jb = 0; jb < 8; ++jb) {
         const int j_base = jb * 8;
         if (j_base >= nval || j_base > t1_s4) break;
-        const uint4 a0 = a0_next;
-        const uint4 a1 = a1_next;
-        const int j_next = j_base + 8;
-        if (jb + 1 < 8 && j_next < nval && j_next <= t1_s4) {
-          a0_next = (t0 < nval && j_next <= t0)
-              ? *(const uint4*)(Amat + (size_t)(c0 + t0) * ars + (size_t)hv * BT + j_next)
-              : make_uint4(0u, 0u, 0u, 0u);
-          a1_next = (t1_s4 < nval && j_next <= t1_s4)
-              ? *(const uint4*)(Amat + (size_t)(c0 + t1_s4) * ars + (size_t)hv * BT + j_next)
-              : make_uint4(0u, 0u, 0u, 0u);
-        }
-        uint32_t a0p[4] = { gdn_bf2_to_f16x2(a0.x), gdn_bf2_to_f16x2(a0.y),
-                            gdn_bf2_to_f16x2(a0.z), gdn_bf2_to_f16x2(a0.w) };
-        uint32_t a1p[4] = { gdn_bf2_to_f16x2(a1.x), gdn_bf2_to_f16x2(a1.y),
-                            gdn_bf2_to_f16x2(a1.z), gdn_bf2_to_f16x2(a1.w) };
-#pragma unroll
-        for (int p = 0; p < 4; ++p) {
-          const int j0 = j_base + 2 * p;
-          if (j0 > t0) a0p[p] = 0u;
-          else if (j0 + 1 > t0) a0p[p] &= 0xFFFFu;
-          if (j0 > t1_s4) a1p[p] = 0u;
-          else if (j0 + 1 > t1_s4) a1p[p] &= 0xFFFFu;
-        }
+        const uint4 a0p = *(const uint4*)&sA[t0][(jb ^ (t0 & 7)) * 4];
+        const uint4 a1p = *(const uint4*)&sA[t1_s4][(jb ^ (t1_s4 & 7)) * 4];
 #pragma unroll
         for (int d = 0; d < 4; ++d) {
-          const uint4 wv = *(const uint4*)&sW[vg * 4 + d][j_base];
-          vp0[d] = gdn_fdot2(a0p[0], wv.x, vp0[d]);
-          vp0[d] = gdn_fdot2(a0p[1], wv.y, vp0[d]);
-          vp0[d] = gdn_fdot2(a0p[2], wv.z, vp0[d]);
-          vp0[d] = gdn_fdot2(a0p[3], wv.w, vp0[d]);
-          vp1[d] = gdn_fdot2(a1p[0], wv.x, vp1[d]);
-          vp1[d] = gdn_fdot2(a1p[1], wv.y, vp1[d]);
-          vp1[d] = gdn_fdot2(a1p[2], wv.z, vp1[d]);
-          vp1[d] = gdn_fdot2(a1p[3], wv.w, vp1[d]);
+          const uint2 wa = *(const uint2*)&sW[vg * 4 + d][j_base + 0];
+          const uint2 wb = *(const uint2*)&sW[vg * 4 + d][j_base + 4];
+          vp0[d] = gdn_fdot2(a0p.x, wa.x, vp0[d]);
+          vp0[d] = gdn_fdot2(a0p.y, wa.y, vp0[d]);
+          vp0[d] = gdn_fdot2(a0p.z, wb.x, vp0[d]);
+          vp0[d] = gdn_fdot2(a0p.w, wb.y, vp0[d]);
+          vp1[d] = gdn_fdot2(a1p.x, wa.x, vp1[d]);
+          vp1[d] = gdn_fdot2(a1p.y, wa.y, vp1[d]);
+          vp1[d] = gdn_fdot2(a1p.z, wb.x, vp1[d]);
+          vp1[d] = gdn_fdot2(a1p.w, wb.y, vp1[d]);
         }
       }
 
@@ -671,15 +676,13 @@ void gdn_chunk_h_kernel(
           const uint2 vpk = make_uint2(cs_pk_bf16(vp[0], vp[1]), cs_pk_bf16(vp[2], vp[3]));
           *(uint2*)(Vp_all + (size_t)(c0 + tok) * vrs + (size_t)hv * VD + v0 + vg * 4) = vpk;
           const float gv_t = s_gv[tok];
-          su.sGvp_h[vg * 4 + 0][tok] = (uint16_t)__builtin_bit_cast(uint16_t, (_Float16)(gv_t * vp[0]));
-          su.sGvp_h[vg * 4 + 1][tok] = (uint16_t)__builtin_bit_cast(uint16_t, (_Float16)(gv_t * vp[1]));
-          su.sGvp_h[vg * 4 + 2][tok] = (uint16_t)__builtin_bit_cast(uint16_t, (_Float16)(gv_t * vp[2]));
-          su.sGvp_h[vg * 4 + 3][tok] = (uint16_t)__builtin_bit_cast(uint16_t, (_Float16)(gv_t * vp[3]));
+          const uint32_t h0 = (uint32_t)__builtin_bit_cast(uint16_t, (_Float16)(gv_t * vp[0]));
+          const uint32_t h1 = (uint32_t)__builtin_bit_cast(uint16_t, (_Float16)(gv_t * vp[1]));
+          const uint32_t h2 = (uint32_t)__builtin_bit_cast(uint16_t, (_Float16)(gv_t * vp[2]));
+          const uint32_t h3 = (uint32_t)__builtin_bit_cast(uint16_t, (_Float16)(gv_t * vp[3]));
+          *(uint2*)&su.sGvp_t[tok][(vg ^ (tok & 3)) * 2] = make_uint2(h0 | (h1 << 16), h2 | (h3 << 16));
         } else {
-          su.sGvp_h[vg * 4 + 0][tok] = 0;
-          su.sGvp_h[vg * 4 + 1][tok] = 0;
-          su.sGvp_h[vg * 4 + 2][tok] = 0;
-          su.sGvp_h[vg * 4 + 3][tok] = 0;
+          *(uint2*)&su.sGvp_t[tok][(vg ^ (tok & 3)) * 2] = make_uint2(0u, 0u);
         }
       };
       write_vp(t0, vp0);
@@ -696,22 +699,21 @@ void gdn_chunk_h_kernel(
       }
 
       for (int tr8 = 0; tr8 < nval; tr8 += 8) {
-        const uint4 gvp0_v = *(const uint4*)&su.sGvp_h[sv_base + 0][tr8];
-        const uint4 gvp1_v = *(const uint4*)&su.sGvp_h[sv_base + 1][tr8];
-        const uint4 gvp2_v = *(const uint4*)&su.sGvp_h[sv_base + 2][tr8];
-        const uint4 gvp3_v = *(const uint4*)&su.sGvp_h[sv_base + 3][tr8];
-        const uint32_t gvp0_a[4] = { gvp0_v.x, gvp0_v.y, gvp0_v.z, gvp0_v.w };
-        const uint32_t gvp1_a[4] = { gvp1_v.x, gvp1_v.y, gvp1_v.z, gvp1_v.w };
-        const uint32_t gvp2_a[4] = { gvp2_v.x, gvp2_v.y, gvp2_v.z, gvp2_v.w };
-        const uint32_t gvp3_a[4] = { gvp3_v.x, gvp3_v.y, gvp3_v.z, gvp3_v.w };
+        uint32_t ga0[4], ga1[4], ga2[4], ga3[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          const int jj0 = tr8 + 2 * s, jj1 = jj0 + 1;
+          const uint2 p0 = *(const uint2*)&su.sGvp_t[jj0][(wave ^ (jj0 & 3)) * 2];
+          const uint2 p1 = *(const uint2*)&su.sGvp_t[jj1][(wave ^ (jj1 & 3)) * 2];
+          ga0[s] = __builtin_amdgcn_perm(p1.x, p0.x, 0x05040100u);
+          ga1[s] = __builtin_amdgcn_perm(p1.x, p0.x, 0x07060302u);
+          ga2[s] = __builtin_amdgcn_perm(p1.y, p0.y, 0x05040100u);
+          ga3[s] = __builtin_amdgcn_perm(p1.y, p0.y, 0x07060302u);
+        }
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
           const int tr0 = tr8 + 2 * s;
           const int tr1 = tr0 + 1;
-          const uint32_t gvp0 = gvp0_a[s];
-          const uint32_t gvp1 = gvp1_a[s];
-          const uint32_t gvp2 = gvp2_a[s];
-          const uint32_t gvp3 = gvp3_a[s];
           const uint2 kv0 = *(const uint2*)&sK[tr0][(st_k4 ^ (tr0 & 7)) * 4 + st_dw2];
           const uint2 kv1 = *(const uint2*)&sK[tr1][(st_k4 ^ (tr1 & 7)) * 4 + st_dw2];
           const uint32_t kp0 = __builtin_amdgcn_perm(kv1.x, kv0.x, 0x05040100u);
@@ -719,17 +721,17 @@ void gdn_chunk_h_kernel(
           const uint32_t kp2 = __builtin_amdgcn_perm(kv1.y, kv0.y, 0x05040100u);
           const uint32_t kp3 = __builtin_amdgcn_perm(kv1.y, kv0.y, 0x07060302u);
 
-          st[0][0] = gdn_fdot2(gvp0, kp0, st[0][0]); st[0][1] = gdn_fdot2(gvp0, kp1, st[0][1]);
-          st[0][2] = gdn_fdot2(gvp0, kp2, st[0][2]); st[0][3] = gdn_fdot2(gvp0, kp3, st[0][3]);
+          st[0][0] = gdn_fdot2(ga0[s], kp0, st[0][0]); st[0][1] = gdn_fdot2(ga0[s], kp1, st[0][1]);
+          st[0][2] = gdn_fdot2(ga0[s], kp2, st[0][2]); st[0][3] = gdn_fdot2(ga0[s], kp3, st[0][3]);
 
-          st[1][0] = gdn_fdot2(gvp1, kp0, st[1][0]); st[1][1] = gdn_fdot2(gvp1, kp1, st[1][1]);
-          st[1][2] = gdn_fdot2(gvp1, kp2, st[1][2]); st[1][3] = gdn_fdot2(gvp1, kp3, st[1][3]);
+          st[1][0] = gdn_fdot2(ga1[s], kp0, st[1][0]); st[1][1] = gdn_fdot2(ga1[s], kp1, st[1][1]);
+          st[1][2] = gdn_fdot2(ga1[s], kp2, st[1][2]); st[1][3] = gdn_fdot2(ga1[s], kp3, st[1][3]);
 
-          st[2][0] = gdn_fdot2(gvp2, kp0, st[2][0]); st[2][1] = gdn_fdot2(gvp2, kp1, st[2][1]);
-          st[2][2] = gdn_fdot2(gvp2, kp2, st[2][2]); st[2][3] = gdn_fdot2(gvp2, kp3, st[2][3]);
+          st[2][0] = gdn_fdot2(ga2[s], kp0, st[2][0]); st[2][1] = gdn_fdot2(ga2[s], kp1, st[2][1]);
+          st[2][2] = gdn_fdot2(ga2[s], kp2, st[2][2]); st[2][3] = gdn_fdot2(ga2[s], kp3, st[2][3]);
 
-          st[3][0] = gdn_fdot2(gvp3, kp0, st[3][0]); st[3][1] = gdn_fdot2(gvp3, kp1, st[3][1]);
-          st[3][2] = gdn_fdot2(gvp3, kp2, st[3][2]); st[3][3] = gdn_fdot2(gvp3, kp3, st[3][3]);
+          st[3][0] = gdn_fdot2(ga3[s], kp0, st[3][0]); st[3][1] = gdn_fdot2(ga3[s], kp1, st[3][1]);
+          st[3][2] = gdn_fdot2(ga3[s], kp2, st[3][2]); st[3][3] = gdn_fdot2(ga3[s], kp3, st[3][3]);
         }
       }
     }
