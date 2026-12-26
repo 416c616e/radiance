@@ -1994,6 +1994,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.layers[li].hc_mix.op_pf_down = decl_prefetch(b, m.layers[li].hc_mix.w_down,
                                                            (int64_t)8 << 20,
                                                            kPrefetchBlocksVerifyShort);
+        for (size_t li = 0; li < m.layers.size(); ++li)
+            m.layers[li].hc_ffn.op_pf_down = decl_prefetch(b, m.layers[li].hc_ffn.w_down,
+                                                           (int64_t)8 << 20,
+                                                           kPrefetchBlocksVerifyShort);
     }
 
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
@@ -3817,6 +3821,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
             const rad_op pf_r = (l.op_pf_router_v && T >= kVerifyLongRows) ? l.op_pf_router_v
                               : (l.op_pf_router_s && T >= kVerifyRows)     ? l.op_pf_router_s
                                                                            : l.op_pf_router;
+            prefetch_beside(c, l.hc_ffn.op_pf_down, l.hc_ffn.w_down, T);
             prefetch_beside(c, pf_r, l.mlp.w_router, T);
         }
         wdefer(l.hc_mix);
