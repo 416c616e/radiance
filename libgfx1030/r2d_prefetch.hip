@@ -81,6 +81,9 @@ extern "C" int r2d_rad_prefetch(const RadArgs* a, RadStream stream) {
         if (blocks > 0 && blocks <= 1024) nb = (int)blocks;
     }
     const bool ch = r2d_geti_or(a, "chain", 0) != 0;
+    /* On gfx1030 (72 CUs) chained decode prefetch overlaps with the collective/normdec behind it:
+     * capping at 13 blocks (vs 16/32/64) avoids stealing CUs and DRAM queues (+2.85 tok/s M=1). */
+    if (ch && nb > 13) nb = 13;
     return R2D_EMIT(stream, (ch ? r2d_r4dchain_prefetch : prefetch_kernel), dim3((unsigned)nb), dim3(256), 0,
                     (const int4*)w->data, (size_t)(bytes / 16));
 }
