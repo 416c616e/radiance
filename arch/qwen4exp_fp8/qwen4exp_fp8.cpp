@@ -335,7 +335,9 @@ struct Model {
     rad_buf  b_sp_x = 0, b_sp_q8 = 0, b_sp_s8 = 0, b_sp_sg = 0;
     rad_buf  b_sp_ab = 0, b_sp_eids = 0, b_sp_ew = 0, b_sp_k = 0;
     rad_op   op_rs_ov = 0, op_rs_fast = 0;
+    rad_op   op_rs_ov_strip[MoeQ::kDnStrips] = {};
     rad_op   op_ag_moe = 0, op_ag_moe_prot = 0, op_ag_x = 0, op_ag_gdn = 0;
+    rad_op   op_ag_moe_q8 = 0, op_ag_moe_meta = 0;
     rad_op   op_ag_qsa = 0, op_ag_qsa_fast = 0;
     rad_op   op_ag_qsa_sel = 0, op_ag_qsa_sel_fast = 0, op_ag_h = 0;
     rad_buf  b_ple_halo = 0;
@@ -2286,6 +2288,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       nullptr, 0),
                         {m.a_x.x}, {m.b_sp_x});
 
+        if (g.n_embd == MoeQ::kDnStrips * MoeQ::kDnStripW &&
+            (MoeQ::kDnStripW % 64) == 0 && (g.n_embd % 64) == 0) {
+            for (int s = 0; s < MoeQ::kDnStrips; ++s) {
+                m.op_rs_ov_strip[s] = rw(b, RAD_OP_OPT(b, "ar_reduce_scatter",
+                                                       RAD_PARAMS(RAD_INT("world_size", 4),
+                                                                  RAD_RANGE("numel", 256, T * g.n_embd),
+                                                                  RAD_STR("dtype", g.dtype),
+                                                                  RAD_INT("exact", 1),
+                                                                  RAD_INT("overlap", 1),
+                                                                  RAD_INT("col_off", (int64_t)s * MoeQ::kDnStripW),
+                                                                  RAD_INT("col_n", MoeQ::kDnStripW),
+                                                                  RAD_INT("row_pitch", g.n_embd)),
+                                                       nullptr, 0),
+                                         {m.a_x.x}, {m.b_sp_x});
+            }
+        }
+
         m.op_rs_fast = rw(b, RAD_OP_OPT(b, "ar_reduce_scatter",
                                         RAD_PARAMS(RAD_INT("world_size", 4),
                                                    RAD_RANGE("numel", 256, T * g.n_embd),
@@ -2310,6 +2329,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                        nullptr, 0),
                          {m.b_sp_q8, m.b_sp_s8, m.b_sp_eids, m.b_sp_ew, m.b_sp_sg},
                          {m.a_x.q8, m.a_x.s8, m.b_eids, m.b_ew, m.b_sgate});
+
+        m.op_ag_moe_q8 = rw(b, RAD_OP_OPT(b, "all_gather_pack",
+                                          RAD_PARAMS(RAD_INT("world_size", 4),
+                                                     RAD_RANGE("numel", 16, ag_hi),
+                                                     RAD_STR("dtype", "bf16"),
+                                                     RAD_INT("n_seg", 2),
+                                                     RAD_INT("overlap", 1),
+                                                     RAD_INT("n0", g.n_embd), RAD_STR("d0", "i8"),
+                                                     RAD_INT("n1", ng), RAD_STR("d1", "f32")),
+                                          nullptr, 0),
+                            {m.b_sp_q8, m.b_sp_s8},
+                            {m.a_x.q8, m.a_x.s8});
+
+        m.op_ag_moe_meta = rw(b, RAD_OP_OPT(b, "all_gather_pack",
+                                            RAD_PARAMS(RAD_INT("world_size", 4),
+                                                       RAD_RANGE("numel", 16, ag_hi),
+                                                       RAD_STR("dtype", "bf16"),
+                                                       RAD_INT("n_seg", 3),
+                                                       RAD_INT("overlap", 1),
+                                                       RAD_INT("n0", m.moecfg.top_k), RAD_STR("d0", "i32"),
+                                                       RAD_INT("n1", m.moecfg.top_k), RAD_STR("d1", "bf16"),
+                                                       RAD_INT("n2", 1), RAD_STR("d2", "bf16")),
+                                            nullptr, 0),
+                              {m.b_sp_eids, m.b_sp_ew, m.b_sp_sg},
+                              {m.b_eids, m.b_ew, m.b_sgate});
 
         m.op_ag_moe_prot = rw(b, RAD_OP_OPT(b, "all_gather_pack",
                                             RAD_PARAMS(RAD_INT("world_size", 4),
@@ -2924,6 +2968,12 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     brow_slice(m.a_x.x, r0(p), nn, g.n_embd),
                     brow_slice(m.b_sp_x, sp0(p), sr(p), g.n_embd));
     };
+    auto issue_rs_strip = [&](int64_t p, int s) {
+        const int64_t nn = rn_pad(p);
+        RAD_ISSUE_N(c, m.op_rs_ov_strip[s], nn * g.n_embd,
+                    brow_slice(m.a_x.x, r0(p), nn, g.n_embd),
+                    brow_slice(m.b_sp_x, sp0(p), sr(p), g.n_embd));
+    };
     auto issue_ag_gdn = [&](int64_t p) {
         const int64_t s = sr(p), q = sp0(p), r = r0(p), nn = rn_pad(p);
         const int64_t ne = g.n_embd, ng = ne / RAD_SCALE_GROUP, abd = m.sp_ab_dim;
@@ -2971,6 +3021,23 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                         brow_slice(m.b_sp_ew,   q, s, tk), brow_slice(m.b_ew,    r, nn, tk),
                         brow_slice(m.b_sp_sg,   q, s, 1),  brow_slice(m.b_sgate, r, nn, 1));
         }
+    };
+    auto issue_ag_moe_q8 = [&](int64_t p) {
+        const int64_t s = sr(p), q = sp0(p), r = r0(p), nn = rn_pad(p);
+        const int64_t ne = g.n_embd, ng = ne / RAD_SCALE_GROUP;
+        const int64_t tot_bf16 = (s * (ne * 1 + ng * 4) + 1) / 2;
+        RAD_ISSUE_N(c, m.op_ag_moe_q8, tot_bf16,
+                    brow_slice(m.b_sp_q8, q, s, ne), brow_slice(m.a_x.q8, r, nn, ne),
+                    brow_slice(m.b_sp_s8, q, s, ng), brow_slice(m.a_x.s8, r, nn, ng));
+    };
+    auto issue_ag_moe_meta = [&](int64_t p) {
+        const int64_t s = sr(p), q = sp0(p), r = r0(p), nn = rn_pad(p);
+        const int64_t tk = m.moecfg.top_k;
+        const int64_t tot_bf16 = (s * (tk * 4 + tk * 2 + 1 * 2) + 1) / 2;
+        RAD_ISSUE_N(c, m.op_ag_moe_meta, tot_bf16,
+                    brow_slice(m.b_sp_eids, q, s, tk), brow_slice(m.b_eids,  r, nn, tk),
+                    brow_slice(m.b_sp_ew,   q, s, tk), brow_slice(m.b_ew,    r, nn, tk),
+                    brow_slice(m.b_sp_sg,   q, s, 1),  brow_slice(m.b_sgate, r, nn, 1));
     };
     auto issue_ag_x = [&](int64_t p) {
         const int64_t s = sr(p), q = sp0(p), r = r0(p), nn = rn_pad(p);
@@ -3395,9 +3462,16 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 wait1();
                 on1(true, [&] { issue_ag_moe(0, ag_x_now); });
                 l.hc_ffn.wread_sp(c, rp(1), sr(1), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(1));
-                l.mlp.route_sp(c, m.b_sp_x, sp0(1), sr(1), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
-                wait1();
-                on1(true, [&] { issue_ag_moe(1, ag_x_now); });
+                if (full_m && !ag_x_now && m.op_ag_moe_q8 && m.op_ag_moe_meta) {
+                    wait1();
+                    on1(true, [&] { issue_ag_moe_q8(1); });
+                    l.mlp.route_sp(c, m.b_sp_x, sp0(1), sr(1), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
+                    on1(true, [&] { issue_ag_moe_meta(1); });
+                } else {
+                    l.mlp.route_sp(c, m.b_sp_x, sp0(1), sr(1), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
+                    wait1();
+                    on1(true, [&] { issue_ag_moe(1, ag_x_now); });
+                }
                 if (full_m) {
                     l.mlp.shared_pass(c, T, r0(0), rn(0), /*gate_done=*/true, /*add_to_x=*/false);
                     wait1();
@@ -3408,8 +3482,18 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                         });
                     }
                     const bool early_rs0 = (rn_pad(0) == R);
-                    auto fire_rs0 = [&] { on1(true, [&] { issue_rs(0); }); };
-                    void (*call_fire_rs0)(void*) = [](void* u) { (*static_cast<decltype(fire_rs0)*>(u))(); };
+                    const bool strip_rs0 = early_rs0 && l.mlp.dn_strip_ok &&
+                                           m.op_rs_ov_strip[0] && m.op_rs_ov_strip[1];
+                    auto fire_rs0 = [&](int strip) {
+                        if (strip_rs0 && strip >= 0) {
+                            on1(true, [&] { issue_rs_strip(0, strip); });
+                        } else if (strip < 0 || strip + 1 == MoeQ::kDnStrips) {
+                            on1(true, [&] { issue_rs(0); });
+                        }
+                    };
+                    void (*call_fire_rs0)(void*, int) = [](void* u, int s) {
+                        (*static_cast<decltype(fire_rs0)*>(u))(s);
+                    };
                     void (*wait_x_fn)(void*) = [](void* u) { rad_lane_join((RadCtx*)u, 1, 0); };
                     l.mlp.pass_routed_split(c, T, R,
                                             defer_x ? wait_x_fn : nullptr,
@@ -3417,7 +3501,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                                             early_rs0 ? call_fire_rs0 : nullptr,
                                             early_rs0 ? (void*)&fire_rs0 : nullptr);
                     l.mlp.route_report(c);
-                    if (!early_rs0) fire_rs0();
+                    if (!early_rs0) on1(true, [&] { issue_rs(0); });
                     l.mlp.shared_pass(c, T, r0(1), rn(1), /*gate_done=*/true, /*add_to_x=*/true);
                     wait1();
                     on1(true, [&] { issue_rs(1); });

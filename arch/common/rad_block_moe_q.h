@@ -820,7 +820,7 @@ struct MoeQ {
                      bool gate_done, bool add_to_x) const;
     void pass_routed_split(RadCtx* c_, int64_t T, int64_t R,
                            void (*wait_x)(void*) = nullptr, void* wait_x_arg = nullptr,
-                           void (*on_p0)(void*) = nullptr, void* on_p0_arg = nullptr) const;
+                           void (*on_p0)(void*, int) = nullptr, void* on_p0_arg = nullptr) const;
     void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
               const Beside* beside = nullptr, bool ext_scatter = false,
               bool sp_routed = false) const;
@@ -3037,7 +3037,7 @@ inline void MoeQ::shared_pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
 
 inline void MoeQ::pass_routed_split(RadCtx* c_, int64_t T, int64_t R,
                                     void (*wait_x)(void*), void* wait_x_arg,
-                                    void (*on_p0)(void*), void* on_p0_arg) const {
+                                    void (*on_p0)(void*, int), void* on_p0_arg) const {
     const int64_t ne = c.n_expert, k = c.top_k;
     const int64_t rn1 = T - R;
     const RadOperand ecnt = w.ecnt_pitch > 0 ? brow_slice(w.ecnt, layer, 1, w.ecnt_pitch)
@@ -3104,7 +3104,7 @@ inline void MoeQ::pass_routed_split(RadCtx* c_, int64_t T, int64_t R,
                         brow_slice(w.sout, 0, R, g.n_embd),
                         brow_slice(w.sgate, 0, R, 1),
                         brow_slice(w.h.x, 0, R, g.n_embd));
-            if (s + 1 == kDnStrips && on_p0) on_p0(on_p0_arg);
+            if (on_p0) on_p0(on_p0_arg, s);
             RAD_ISSUE_N(c_, op_gather_strip[s], rn1, strip_out, brow_slice(w.ew, R, rn1, k),
                         brow_slice(w.inv_strip, R * k, rn1 * k, 1),
                         RAD_NONE, RAD_NONE,
@@ -3144,7 +3144,7 @@ inline void MoeQ::pass_routed_split(RadCtx* c_, int64_t T, int64_t R,
                     brow_slice(w.sout, 0, R, g.n_embd),
                     brow_slice(w.sgate, 0, R, 1),
                     brow_slice(w.h.x, 0, R, g.n_embd));
-        if (on_p0) on_p0(on_p0_arg);
+        if (on_p0) on_p0(on_p0_arg, -1);
         RAD_ISSUE_N(c_, op_gather_inv_full, rn1, out_dn, brow_slice(w.ew, R, rn1, k),
                     brow_slice(w.inv_strip, R * k, rn1 * k, 1),
                     RAD_NONE, RAD_NONE,

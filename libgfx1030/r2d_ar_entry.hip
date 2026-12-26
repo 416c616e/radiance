@@ -1098,6 +1098,16 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
     const long n = (long)r2d_numel(x);
     if (n <= 0 || (n % 256) != 0 || (long)r2d_numel(y) != n / 4) return R2D_NO(RAD_E_SHAPE);
     if (n > in->max_numel) return R2D_NO(RAD_E_SHAPE);
+    const long col_off   = (long)r2d_pgeti_or(a->p, a->n_p, "col_off", 0);
+    const long col_n     = (long)r2d_pgeti_or(a->p, a->n_p, "col_n", 0);
+    const long row_pitch = (long)r2d_pgeti_or(a->p, a->n_p, "row_pitch", 0);
+    if (col_off != 0 || col_n != 0 || row_pitch != 0) {
+        if (row_pitch <= 0 || col_n <= 0 || col_off < 0 ||
+            col_n > row_pitch || col_off > row_pitch - col_n ||
+            (row_pitch % 64) != 0 || (col_off % 64) != 0 || (col_n % 64) != 0 ||
+            (n % (4L * row_pitch)) != 0)
+            return R2D_NO(RAD_E_SHAPE);
+    }
     if (!r2d_aligned(x->data, 16) || !r2d_aligned(y->data, 16)) return R2D_NO(RAD_E_ALIGN);
     const uintptr_t xp = (uintptr_t)x->data;
     const uintptr_t yp = (uintptr_t)y->data;
@@ -1114,7 +1124,8 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
             in->peer_scratch_coarse[2], in->peer_flags[0], in->peer_flags[1],
             in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
             in->slot16, r2d_addr(x), r2d_addr(y), n, in->rank,
-            (long)(uintptr_t)s, nb, gate, gate ? in->gate_ctr : 0L));
+            (long)(uintptr_t)s, nb, gate, gate ? in->gate_ctr : 0L,
+            col_off, col_n, row_pitch));
     return gate ? RAD_LINK_ENDED : RAD_OK;
 }
 

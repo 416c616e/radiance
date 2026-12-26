@@ -36941,10 +36941,10 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
     const int64_t numel = 2048LL * 2560LL;   /* 5,242,880 bf16 = 10 MiB */
     const int64_t shard = numel / W;
     StBarrier bar(W);
-    std::vector<int> rcs((size_t)W, 0);
-    std::vector<long long> gate_after((size_t)W, -1);
+    std::vector<int> rcs((size_t)W, 0), s_rcs0((size_t)W, 0), s_rcs1((size_t)W, 0);
+    std::vector<long long> gate_after((size_t)W, -1), s_gate0((size_t)W, -1), s_gate1((size_t)W, -1);
     std::atomic<int> init_err{0};
-    std::vector<std::vector<uint16_t>> outs((size_t)W);
+    std::vector<std::vector<uint16_t>> outs((size_t)W), s_outs((size_t)W);
     std::vector<std::thread> th;
     for (int r = 0; r < W; ++r) {
         th.emplace_back([&, r]() {
@@ -36968,9 +36968,11 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
                 float v = 0.01f * (float)(((i + r * 17) % 113) - 56) * (r == 2 ? -1.0f : 1.0f);
                 h_in[(size_t)i] = h_to_bf16(v);
             }
-            void *d_in = nullptr, *d_out = nullptr;
+            void *d_in = nullptr, *d_out = nullptr, *d_sout = nullptr;
             (void)hipMalloc(&d_in, (size_t)numel * 2);
             (void)hipMalloc(&d_out, (size_t)shard * 2);
+            (void)hipMalloc(&d_sout, (size_t)shard * 2);
+            (void)hipMemset(d_sout, 0, (size_t)shard * 2);
             st_memcpy(d_in, h_in.data(), (size_t)numel * 2, hipMemcpyHostToDevice);
             long long* h_gate = nullptr;
             void* d_gate = nullptr;
@@ -36979,7 +36981,7 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
                 *h_gate = 1LL;
                 (void)hipHostGetDevicePointer(&d_gate, h_gate, 0);
             }
-            RadParam lparams[6];
+            RadParam lparams[9];
             const int base_np = (int)(sizeof(params) / sizeof(params[0]));
             for (int i = 0; i < base_np; ++i) lparams[i] = params[i];
             int np = base_np;
@@ -36991,25 +36993,49 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
             hipStream_t s = nullptr; (void)hipStreamCreate(&s);
             rc = row->launch(&a, (RadStream)s);
             (void)hipStreamSynchronize(s);
-            (void)hipStreamDestroy(s);
-            if (h_gate) {
-                gate_after[(size_t)r] = *h_gate;
-                (void)hipHostFree(h_gate);
-            }
+            if (h_gate) gate_after[(size_t)r] = *h_gate;
             outs[(size_t)r].resize((size_t)shard);
             st_memcpy(outs[(size_t)r].data(), d_out, (size_t)shard * 2, hipMemcpyDeviceToHost);
-            (void)hipFree(d_in); (void)hipFree(d_out);
+
+            // 2-strip bit-exact sub-test: col_n=1280, row_pitch=2560
+            int rc0 = 0, rc1 = 0;
+            RadTensor sts[2] = { T(d_in, RAD_BF16, { numel }), T(d_sout, RAD_BF16, { shard }) };
+            a.t = sts;
+            if (h_gate) *h_gate = 1LL;
+            int snp = np;
+            lparams[snp++] = PI("col_off", 0);
+            lparams[snp++] = PI("col_n", 1280);
+            lparams[snp++] = PI("row_pitch", 2560);
+            a.n_p = snp;
+            rc0 = row->launch(&a, (RadStream)s);
+            (void)hipStreamSynchronize(s);
+            if (h_gate) s_gate0[(size_t)r] = *h_gate;
+            if (h_gate) *h_gate = 1LL;
+            lparams[np] = PI("col_off", 1280);
+            rc1 = row->launch(&a, (RadStream)s);
+            (void)hipStreamSynchronize(s);
+            if (h_gate) s_gate1[(size_t)r] = *h_gate;
+            s_rcs0[(size_t)r] = rc0;
+            s_rcs1[(size_t)r] = rc1;
+            s_outs[(size_t)r].resize((size_t)shard);
+            st_memcpy(s_outs[(size_t)r].data(), d_sout, (size_t)shard * 2, hipMemcpyDeviceToHost);
+
+            (void)hipStreamDestroy(s);
+            if (h_gate) (void)hipHostFree(h_gate);
+            (void)hipFree(d_in); (void)hipFree(d_out); (void)hipFree(d_sout);
             bar.wait();
             if (row->fini) row->fini(inst);
             rcs[(size_t)r] = rc;
         });
     }
     for (auto& t : th) t.join();
-    int bad = 0;
+    int bad = 0, sbad = 0;
     for (int r = 0; r < W; ++r) {
         if (rcs[(size_t)r] != RAD_LINK_ENDED) { ++bad; continue; }
         if (gate_after[(size_t)r] != 0LL) ++bad;
         if ((int64_t)outs[(size_t)r].size() < shard) { ++bad; continue; }
+        if (s_rcs0[(size_t)r] != RAD_LINK_ENDED || s_rcs1[(size_t)r] != RAD_LINK_ENDED) ++sbad;
+        if (s_gate0[(size_t)r] != 0LL || s_gate1[(size_t)r] != 0LL) ++sbad;
         for (int64_t i = 0; i < shard; ++i) {
             const int64_t gi = r * shard + i;
             float sum = 0.0f;
@@ -37017,11 +37043,15 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
                 float v = 0.01f * (float)(((gi + sr * 17) % 113) - 56) * (sr == 2 ? -1.0f : 1.0f);
                 sum += h_bf16(h_to_bf16(v));
             }
-            if (outs[(size_t)r][(size_t)i] != h_to_bf16(sum)) ++bad;
+            const uint16_t want = h_to_bf16(sum);
+            if (outs[(size_t)r][(size_t)i] != want) ++bad;
+            if ((int64_t)s_outs[(size_t)r].size() < shard || s_outs[(size_t)r][(size_t)i] != want) ++sbad;
         }
     }
     ok(fmt("%s: bit-exact reduce-scatter + link_gate release over 4 ranks (%lld elems)", name, (long long)numel).c_str(),
        bad == 0, std::to_string(bad) + " mismatches");
+    ok(fmt("%s: 2-strip bit-exact reduce-scatter (col_n=1280, row_pitch=2560)", name).c_str(),
+       sbad == 0, std::to_string(sbad) + " mismatches");
 }
 
 static void test_moe_gather_inv_strip(const Plugin& pl) {
