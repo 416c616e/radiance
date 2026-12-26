@@ -7659,6 +7659,117 @@ static void i8a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_t N
     ok(nm, rel < 5e-3, d);
 }
 
+static void i8a8_scale_add_case(const Plugin& pl, int64_t M, int64_t N, int64_t K,
+                                const char* act, bool inplace) {
+    if (!sel("gemm_i8a8_scale_add") && !sel("gemm_i8a8_scale_add_tiled") &&
+        !sel("gemm_i8a8_tiled"))
+        return;
+    char nm[192];
+    std::snprintf(nm, sizeof nm, "gemm_i8a8_scale_add_tiled M=%lld N=%lld K=%lld act=%s%s",
+                  (long long)M, (long long)N, (long long)K, act, inplace ? " inplace" : "");
+    const RadKernelInfo* rf = find(pl, "gemm_i8a8_scale_add_tiled");
+    const RadKernelInfo* rg = find(pl, "gemm_i8a8_tiled");
+    const RadKernelInfo* rs = find(pl, "scale_rows_bf16");
+    if (!rf || !rg || !rs || !rf->layout || !rf->relayout) {
+        ok(nm, false, "rows or hooks absent");
+        return;
+    }
+    const int64_t nkb = K / 128;
+    std::vector<float> wf((size_t)(N * K));
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t k = 0; k < K; ++k)
+            wf[(size_t)(n * K + k)] = std::ldexp(1.0f, (int)((n / 16) % 5) - 2)
+                                      * (0.031f * (float)((n * 37 + k * 11) % 61) - 0.9f);
+    Planes p;
+    p.enc = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    p.size(N, K);
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t g = 0; g < nkb; ++g) {
+            float amax = 0.0f;
+            for (int64_t j = 0; j < 128; ++j)
+                amax = std::max(amax, std::fabs(wf[(size_t)(n * K + g * 128 + j)]));
+            rad_store_f32(p.data[1].data(), RAD_BF16, n * nkb + g, amax > 0 ? amax / 127.0f : 1.0f);
+            const float sc = rad_load_f32(p.data[1].data(), RAD_BF16, n * nkb + g);
+            for (int64_t j = 0; j < 128; ++j) {
+                const float q = std::nearbyint(wf[(size_t)(n * K + g * 128 + j)] / sc);
+                p.data[0][(size_t)(n * K + g * 128 + j)] =
+                    (uint8_t)(int8_t)std::max(-127.0f, std::min(127.0f, q));
+            }
+        }
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128) };
+    std::vector<uint8_t> wq, wsc;
+    if (stored(rf, lp, 2, p, { "codes" }, &wq) != RAD_OK ||
+        stored(rf, lp, 3, p, { "scale" }, &wsc) != RAD_OK) {
+        ok(nm, false, "relayout failed");
+        return;
+    }
+    std::vector<int8_t> hq((size_t)(M * K));
+    std::vector<float> hqs((size_t)(M * nkb));
+    std::vector<uint16_t> hsc((size_t)M), had((size_t)(M * N));
+    for (int64_t i = 0; i < M * K; ++i) hq[(size_t)i] = (int8_t)(((i * 37 + 13) % 251) - 125);
+    for (int64_t i = 0; i < M * nkb; ++i) hqs[(size_t)i] = 0.01f * (float)((i % 19) + 1);
+    for (int64_t i = 0; i < M; ++i) hsc[(size_t)i] = h_to_bf16(((float)((i % 41) - 20)) * 0.17f);
+    for (int64_t i = 0; i < M * N; ++i) had[(size_t)i] = h_to_bf16(((float)((i * 17) % 101) - 50.0f) * 0.08f);
+
+    void* d_q = dalloc(hq.size());
+    void* d_qs = dalloc(hqs.size() * 4);
+    void* d_w = dalloc(wq.size());
+    void* d_ws = dalloc(wsc.size());
+    void* d_sc = dalloc(hsc.size() * 2);
+    void* d_ad = dalloc(had.size() * 2);
+    void* d_tmp = dalloc(had.size() * 2);
+    void* d_ref = dalloc(had.size() * 2);
+    void* d_got = dalloc(had.size() * 2);
+    if (!d_q || !d_qs || !d_w || !d_ws || !d_sc || !d_ad || !d_tmp || !d_ref || !d_got) {
+        ok(nm, false, "hipMalloc failed");
+        return;
+    }
+    st_memcpy(d_q, hq.data(), hq.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_qs, hqs.data(), hqs.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_w, wq.data(), wq.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_ws, wsc.data(), wsc.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_sc, hsc.data(), hsc.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_ad, had.data(), had.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_got, had.data(), had.size() * 2, hipMemcpyHostToDevice);
+
+    auto launch = [&](const RadKernelInfo* k, std::vector<RadTensor> ts, std::vector<RadParam> ps) {
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        const int rc = k->launch(&a, (RadStream)nullptr);
+        return rc == RAD_OK && st_stream_sync(nullptr) == hipSuccess ? RAD_OK : (rc ? rc : -1);
+    };
+    std::vector<RadTensor> gt = {
+        T(d_q, RAD_I8, { M, K }), T(d_qs, RAD_F32, { M, nkb }), T(d_w, RAD_I8, { N, K }),
+        T(d_ws, RAD_BF16, { N, nkb }), T(d_tmp, RAD_BF16, { M, N }),
+        T(nullptr, RAD_F32, { 1 }), T(nullptr, RAD_U8, { 1 }),
+    };
+    absent(gt[5]); absent(gt[6]);
+    int rc = launch(rg, gt, { PI("M", M), PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "i8a8h") });
+    if (rc != RAD_OK) { ok(nm, false, "ref gemm rc=" + std::to_string(rc)); return; }
+    rc = launch(rs,
+                { T(d_tmp, RAD_BF16, { M, N }), T(d_sc, RAD_BF16, { M, 1 }),
+                  T(d_ad, RAD_BF16, { M, N }), T(d_ref, RAD_BF16, { M, N }) },
+                { PI("M", M), PI("n", N), PS("dtype", "bf16"), PS("act", act) });
+    if (rc != RAD_OK) { ok(nm, false, "ref scale_rows rc=" + std::to_string(rc)); return; }
+    void* ad_ptr = inplace ? d_got : d_ad;
+    rc = launch(rf,
+                { T(d_q, RAD_I8, { M, K }), T(d_qs, RAD_F32, { M, nkb }), T(d_w, RAD_I8, { N, K }),
+                  T(d_ws, RAD_BF16, { N, nkb }), T(d_sc, RAD_BF16, { M, 1 }),
+                  T(ad_ptr, RAD_BF16, { M, N }), T(d_got, RAD_BF16, { M, N }) },
+                { PI("M", M), PI("N", N), PI("K", K), PI("group", 128),
+                  PS("dtype", "i8a8h"), PS("act", act) });
+    if (rc != RAD_OK) { ok(nm, false, "fused rc=" + std::to_string(rc)); return; }
+    std::vector<uint16_t> href((size_t)(M * N)), hgot((size_t)(M * N));
+    st_memcpy(href.data(), d_ref, href.size() * 2, hipMemcpyDeviceToHost);
+    st_memcpy(hgot.data(), d_got, hgot.size() * 2, hipMemcpyDeviceToHost);
+    int64_t diffs = 0;
+    for (size_t i = 0; i < href.size(); ++i) diffs += (href[i] != hgot[i]);
+    ok(nm, diffs == 0, std::to_string(diffs) + " / " + std::to_string(href.size()) + " diffs");
+}
+
 /* gemm_iqr_nt_m64 and gemm_iqr_tiled against the int8 rows over the same weight decoded on the
  * host. An IQR form's int8 values and fold scales, stored as `codes=i8` through gemm_i8a8's hooks,
  * must give the same output bytes: the IQR rows run the int8 rows' arithmetic over the values they
@@ -42720,6 +42831,10 @@ static void device_phase(const Plugin& pl) {
         i8a8_numeric(pl, "gemm_i8a8_nt_m16", 64, 512, 640);
         i8a8_numeric(pl, "gemm_i8a8_tiled", 200, 256, 640);
         i8a8_numeric(pl, "gemm_i8a8_tiled", 2048, 512, 2560);
+        i8a8_scale_add_case(pl, 256, 256, 128, "sigmoid", false);
+        i8a8_scale_add_case(pl, 300, 2560, 128, "sigmoid", true);
+        i8a8_scale_add_case(pl, 2048, 2560, 128, "sigmoid", true);
+        i8a8_scale_add_case(pl, 300, 2560, 128, "none", true);
         i8a8_numeric(pl, "gemm_i8a8_rb8_tiled", 200, 256, 640, 8);
         i8a8_numeric(pl, "gemm_i8a8_rb8_tiled", 2048, 512, 2560, 8);
         i8a8_numeric(pl, "gemm_i8a8_rb8_tiled", 300, 256, 5120, 8);

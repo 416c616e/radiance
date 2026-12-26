@@ -1583,6 +1583,10 @@ static const RadConstraint cGemmNtI8A8Rb32Tiled[] = {
     C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK),
     C_IN("dtype", "i8a8 i8a8h"), C_GE("w_rb", 32), C_DIV("w_rb", 32),
 };
+static const RadConstraint cGemmNtQI8A8ScaleAddTiled[] = {
+    C_GE("M", 128), C_EQ("K", R2D_FP8_BLOCK), C_DIV("N", R2D_FP8_BLOCK),
+    C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "i8a8 i8a8h"), C_IN("act", "sigmoid none"),
+};
 /* libr2d's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
 static const RadConstraint cQuantActFp8[] = {
     C_DIV("n", 4), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
@@ -5678,6 +5682,18 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_FP8_TILED + 2,
   ROW(cGemmNtI8A8Rb32Tiled), NOTUNE,
   nullptr, nullptr, r2d_rad_gemm_i8a8_rb32_tiled, nullptr,
+  r2d_rad_layout_i8_block, r2d_rad_relayout_i8_block,
+  nullptr, r2d_rad_unrelayout_i8_block },
+
+{ "gemm_i8a8_scale_add_tiled", "gemm_nt_q_scale_add", "gemm",
+  "K=128 single-buffered 128x128 i8a8/i8a8h GEMM with scale_rows (sigmoid or none) and residual "
+  "add folded into the epilogue: byte-identical to gemm_i8a8_tiled followed by scale_rows",
+  "M >= 128; K == 128; N a multiple of 128; group == 128; dtype i8a8 or i8a8h; act sigmoid or none",
+  "i8 A with f32 scale per (row, 128), i8 W with bf16 scale per (row, 128), bf16 scale [M], "
+  "bf16 add [M, N], bf16 y [M, N]",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGemmNtQI8A8ScaleAddTiled), NOTUNE,
+  nullptr, nullptr, r2d_rad_gemm_i8a8_scale_add_tiled, nullptr,
   r2d_rad_layout_i8_block, r2d_rad_relayout_i8_block,
   nullptr, r2d_rad_unrelayout_i8_block },
 

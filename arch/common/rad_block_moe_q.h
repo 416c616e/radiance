@@ -546,6 +546,7 @@ struct MoeQ {
     rad_op op_gather_strip[kDnStrips] = {};
     rad_op op_gather_inv_full = 0;
     rad_op op_scale_rows = 0;
+    rad_op op_sh_down_scale_add = 0;
     bool   dn_strip_ok = false;
     /* The routed arm's activations are int8: rotated codes with an f32 scale per (row, group),
      * which the grouped GEMMs meet with the iu8 WMMA (the `a8i8` and `i8a8h` dtypes). The
@@ -2711,6 +2712,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                      { shared_down },
                                      w.sff, w.sout, c.rows, {},
                                      c.shared_lo, c.shared_hi));
+        if (op_scale_rows && sh_down.i8 && sh_down.i8_rot && !sh_down.iqr && !sh_down.w4 &&
+            sh_down.ws && w.sff.q8_fed && w.sff.q8_rot && w.sff.g8 == RAD_SCALE_GROUP &&
+            sh_down.K == RAD_SCALE_GROUP && (sh_down.N % RAD_SCALE_GROUP) == 0 &&
+            sh_down.a_full_k <= sh_down.K && c.rows >= 128 &&
+            rad_op_declared(b, "gemm_nt_q_scale_add")) {
+            op_sh_down_scale_add = rw(b, RAD_OP_OPT(b, "gemm_nt_q_scale_add",
+                RAD_PARAMS(RAD_RANGE("M", 128, c.rows), RAD_INT("N", sh_down.N),
+                           RAD_INT("K", sh_down.K), RAD_INT("group", RAD_SCALE_GROUP),
+                           RAD_STR("dtype", "i8a8h"),
+                           RAD_STR("act", !c.shared_ungated ? "sigmoid" : "none")),
+                RAD_WEIGHTS(sh_down.w, sh_down.ws)),
+                { w.sff.cq(), w.sff.cs(), w.sgate, w.h.x }, { w.h.x });
+        }
         /* The shared gate, replicated like the router so every rank computes the same gate. One
          * output column: the skinny GEMM kernel clamps its N tile rather than masking, so N = 1 is
          * legal. An ungated arm (shared_ungated) fills the gate with 1 instead. */
@@ -3025,6 +3039,16 @@ inline void MoeQ::shared_pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
                               bool gate_done, bool add_to_x) const {
     shared_up(c_, T, r0, rows, gate_done);
     if (!(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+    if (add_to_x && op_sh_down_scale_add && rows >= 128) {
+        RAD_ISSUE_N(c_, op_sh_down_scale_add, rows,
+                    brow_slice(w.sff.cq(), r0, rows, sh_down.K),
+                    brow_slice(w.sff.cs(), r0, rows, sh_down.K / RAD_SCALE_GROUP),
+                    RAD_W(sh_down.w), RAD_W(sh_down.ws),
+                    brow_slice(w.sgate, r0, rows, 1),
+                    brow_slice(w.h.x, r0, rows, g.n_embd),
+                    brow_slice(w.h.x, r0, rows, g.n_embd));
+        return;
+    }
     sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     if (add_to_x) {
         RAD_ISSUE_N(c_, op_scale_rows, rows,
