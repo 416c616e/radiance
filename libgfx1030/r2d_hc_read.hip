@@ -1111,47 +1111,94 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
 
     uint32_t cw0[SPS], cw1[SPS];
     float cs0[SPS], cs1[SPS];
+    if constexpr (MR < 8) {
 #pragma unroll
-    for (int i = 0; i < SPS; ++i) {
-        const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
-        cw0[i] = *(const uint32_t*)(wrow0 + k);
-        cw1[i] = *(const uint32_t*)(wrow1 + k);
-        cs0[i] = wsc0[sub0 + i] * 256.0f;
-        cs1[i] = wsc1[sub0 + i] * 256.0f;
+        for (int i = 0; i < SPS; ++i) {
+            const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
+            cw0[i] = *(const uint32_t*)(wrow0 + k);
+            cw1[i] = *(const uint32_t*)(wrow1 + k);
+            cs0[i] = wsc0[sub0 + i] * 256.0f;
+            cs1[i] = wsc1[sub0 + i] * 256.0f;
+        }
     }
 
     float acc0[MR], acc1[MR];
 #pragma unroll
     for (int m = 0; m < MR; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
 
-    auto step_i = [&](int i) {
-        const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
-        uint32_t b00, b01, b10, b11;
-        r2d_hcf::e4m3x4(cw0[i], b00, b01);
-        r2d_hcf::e4m3x4(cw1[i], b10, b11);
-        constexpr int MB = (MR <= 4) ? MR : 4;
+    if constexpr (MR >= 8) {
+        /* 1-ahead weight preload + serial MB=2 Nf reuse keeps V low for 2 blocks/WGP on 36 WGPs. */
+        const long k_init = (long)sub0 * kHcfSub + lane * 4;
+        uint32_t cur_w0 = *(const uint32_t*)(wrow0 + k_init);
+        uint32_t cur_w1 = *(const uint32_t*)(wrow1 + k_init);
+        float cur_s0 = wsc0[sub0] * 256.0f;
+        float cur_s1 = wsc1[sub0] * 256.0f;
 #pragma unroll
-        for (int m0 = 0; m0 < MR; m0 += MB) {
-            uint2 av[MB];
-#pragma unroll
-            for (int dm = 0; dm < MB && m0 + dm < MR; ++dm) {
-                const int m = m0 + dm;
-                const int rm = (EXACT_MR || MR == 1 || m < rows) ? m : 0;
-                av[dm] = *(const uint2*)(Nf + (long)rm * HN + k);
+        for (int i = 0; i < SPS; ++i) {
+            uint32_t nxt_w0 = 0u, nxt_w1 = 0u;
+            float nxt_s0 = 0.0f, nxt_s1 = 0.0f;
+            if (i + 1 < SPS) {
+                const long kn = (long)(sub0 + i + 1) * kHcfSub + lane * 4;
+                nxt_w0 = *(const uint32_t*)(wrow0 + kn);
+                nxt_w1 = *(const uint32_t*)(wrow1 + kn);
+                nxt_s0 = wsc0[sub0 + i + 1] * 256.0f;
+                nxt_s1 = wsc1[sub0 + i + 1] * 256.0f;
             }
+            const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
+            uint32_t b00, b01, b10, b11;
+            r2d_hcf::e4m3x4(cur_w0, b00, b01);
+            r2d_hcf::e4m3x4(cur_w1, b10, b11);
 #pragma unroll
-            for (int dm = 0; dm < MB && m0 + dm < MR; ++dm) {
-                const int m = m0 + dm;
-                if (EXACT_MR || MR == 1 || m < rows) {
-                    const uint2 a = av[dm];
-                    acc0[m] = fmaf(cs0[i], r2d_hcf::fdot2(a.x, b00, r2d_hcf::fdot2_zero(a.y, b01)), acc0[m]);
-                    acc1[m] = fmaf(cs1[i], r2d_hcf::fdot2(a.x, b10, r2d_hcf::fdot2_zero(a.y, b11)), acc1[m]);
+            for (int m0 = 0; m0 < MR; m0 += 2) {
+                const int r0 = (EXACT_MR || m0 < rows) ? m0 : 0;
+                const uint2 a0 = *(const uint2*)(Nf + (long)r0 * HN + k);
+                uint2 a1{};
+                if (m0 + 1 < MR) {
+                    const int r1 = (EXACT_MR || m0 + 1 < rows) ? (m0 + 1) : 0;
+                    a1 = *(const uint2*)(Nf + (long)r1 * HN + k);
+                }
+                if (EXACT_MR || m0 < rows) {
+                    acc0[m0] = fmaf(cur_s0, r2d_hcf::fdot2(a0.x, b00, r2d_hcf::fdot2_zero(a0.y, b01)), acc0[m0]);
+                    acc1[m0] = fmaf(cur_s1, r2d_hcf::fdot2(a0.x, b10, r2d_hcf::fdot2_zero(a0.y, b11)), acc1[m0]);
+                }
+                if (m0 + 1 < MR && (EXACT_MR || m0 + 1 < rows)) {
+                    acc0[m0 + 1] = fmaf(cur_s0, r2d_hcf::fdot2(a1.x, b00, r2d_hcf::fdot2_zero(a1.y, b01)), acc0[m0 + 1]);
+                    acc1[m0 + 1] = fmaf(cur_s1, r2d_hcf::fdot2(a1.x, b10, r2d_hcf::fdot2_zero(a1.y, b11)), acc1[m0 + 1]);
                 }
             }
+            cur_w0 = nxt_w0; cur_w1 = nxt_w1;
+            cur_s0 = nxt_s0; cur_s1 = nxt_s1;
         }
-    };
+    } else {
+        auto step_i = [&](int i) {
+            const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
+            uint32_t b00, b01, b10, b11;
+            r2d_hcf::e4m3x4(cw0[i], b00, b01);
+            r2d_hcf::e4m3x4(cw1[i], b10, b11);
+            constexpr int MB = (MR <= 4) ? MR : 4;
 #pragma unroll
-    for (int i = 0; i < SPS; ++i) step_i(i);
+            for (int m0 = 0; m0 < MR; m0 += MB) {
+                uint2 av[MB];
+#pragma unroll
+                for (int dm = 0; dm < MB && m0 + dm < MR; ++dm) {
+                    const int m = m0 + dm;
+                    const int rm = (EXACT_MR || MR == 1 || m < rows) ? m : 0;
+                    av[dm] = *(const uint2*)(Nf + (long)rm * HN + k);
+                }
+#pragma unroll
+                for (int dm = 0; dm < MB && m0 + dm < MR; ++dm) {
+                    const int m = m0 + dm;
+                    if (EXACT_MR || MR == 1 || m < rows) {
+                        const uint2 a = av[dm];
+                        acc0[m] = fmaf(cs0[i], r2d_hcf::fdot2(a.x, b00, r2d_hcf::fdot2_zero(a.y, b01)), acc0[m]);
+                        acc1[m] = fmaf(cs1[i], r2d_hcf::fdot2(a.x, b10, r2d_hcf::fdot2_zero(a.y, b11)), acc1[m]);
+                    }
+                }
+            }
+        };
+#pragma unroll
+        for (int i = 0; i < SPS; ++i) step_i(i);
+    }
 #pragma unroll
     for (int m = 0; m < MR; ++m) {
         if (EXACT_MR || MR == 1 || m < rows) {
@@ -3577,7 +3624,7 @@ void hcf_up_dec1_kernel(
     constexpr int kDdVecs = (MR * 320) / 8;
     for (int idx = tid; idx < kDdVecs; idx += 128)
         ((uint4*)sDd)[idx] = ((const uint4*)Dd)[idx];
-    /* Overlap first W_up GDDR6 fetch with sDd LDS staging barrier (MR <= 8 stays <= 40 VGPR). */
+    /* Overlap first W_up GDDR6 fetch with sDd LDS staging barrier when MR <= 8 (high occupancy). */
     r2d_u32x4 cur_v{};
     if constexpr (MR <= 8)
         cur_v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + sublane * 16));
