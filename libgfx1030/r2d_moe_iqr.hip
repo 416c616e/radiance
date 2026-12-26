@@ -207,9 +207,13 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
         }
         float s[NR];
         int b0[NR];
+        uint32_t xs[NR][4];
         const float fb = fb_cur;
 #pragma unroll
         for (uint32_t m = 0; m < NR; ++m) {
+#pragma unroll
+            for (uint32_t e = 0; e < 4; ++e)
+                xs[m][e] = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
             s[m] = fb * as_cur[m];
             fsum[m] += s[m];
             b0[m] = kRbBias -
@@ -224,19 +228,15 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
             {
                 const uint32_t h0 = r2d_mad_u24_ss(D::state(cw, mw, q, 0u), A, Bc) & m3f;
 #pragma unroll
-                for (uint32_t m = 0; m < NR; ++m) {
-                    const uint32_t xse = __builtin_amdgcn_perm(0u, xc[m], 0x00000000u);
-                    d[m] = r2d_sdot4_3op((int)h0, (int)xse, b0[m]);
-                }
+                for (uint32_t m = 0; m < NR; ++m)
+                    d[m] = r2d_sdot4_3op((int)h0, (int)xs[m][0], b0[m]);
             }
 #pragma unroll
             for (uint32_t e = 1; e < 4; ++e) {
                 const uint32_t h = r2d_mad_u24_ss(D::state(cw, mw, q, e), A, Bc) & m3f;
 #pragma unroll
-                for (uint32_t m = 0; m < NR; ++m) {
-                    const uint32_t xse = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
-                    d[m] = r2d_sdot4_u7((int)h, (int)xse, d[m]);
-                }
+                for (uint32_t m = 0; m < NR; ++m)
+                    d[m] = r2d_sdot4_u7((int)h, (int)xs[m][e], d[m]);
             }
             /* the stream's position q is tile row 15 - q */
 #pragma unroll
@@ -2110,9 +2110,9 @@ __device__ __forceinline__ uint32_t mig_expert_of_wave(const int32_t* off, uint3
  * Preserves the exact KW=2 FP32 reduction order and gated_quant_fp8_kernel BF16/SiLU/FWHT-128/int8
  * arithmetic (0-byte-diff). Every 8 blocks covering a 128-col group synchronize via a self-resetting
  * arrival counter in `ctr` and wave 0 of the 8th block writes (q_out, s_out). */
-template <class F, class CH>
+template <class F, class CH, int WPE = 4>
 __global__ __launch_bounds__(128)
-__attribute__((amdgpu_waves_per_eu(1, 4)))
+__attribute__((amdgpu_waves_per_eu(1, WPE)))
 void moe_iqr_gated_m1_kernel(
     const int8_t* __restrict__ X, const float* __restrict__ XS,
     IqrCls c_0, IqrCls c_1, IqrCls c_2, IqrCls c_3,
@@ -2153,11 +2153,23 @@ void moe_iqr_gated_m1_kernel(
         c.nkb = C.k / kBlock;
         c.run_tiles = run_tiles;
         const uint32_t fc = C.fc;
-        const bool pad = (tin * 16u) >= fc;
+        if ((tin * 16u) >= fc) {
+            if (wave == 0u && (tin & 7u) == 0u) {
+                *(uint32_t*)(q_out + (size_t)sr * q_ld + g * 128u + lane * 4u) = 0u;
+                if (lane == 0u) s_out[(size_t)sr * s_ld + g] = 1.0f;
+            }
+            if constexpr (CH::on) r2d_chain_done();
+            return;
+        }
         const uint32_t rt = (rtb == 0u) ? tin : ((fc >> 4) + tin);
         const int32_t fr = (int32_t)__builtin_amdgcn_readfirstlane((uint32_t)sorted[sr]);
         const uint32_t tk = a_sorted ? sr : (fr < 0 ? 0u : slot_token((uint32_t)fr, inv_k));
         const bool dok = a_sorted || fr >= 0;
+        const uint32_t q_pre = (wave == 0u && lane < 16u) ? red16_row(lane) : 0u;
+        const float rs_g = (wave == 0u && lane < 16u && dok)
+                         ? row_scale<F>(c, tin * 16u + q_pre) : 0.0f;
+        const float rs_u = (wave == 0u && lane < 16u && dok)
+                         ? row_scale<F>(c, ((fc >> 4) + tin) * 16u + q_pre) : 0.0f;
         const int8_t* bdrow[kDotRows];
         const float*  bdsr[kDotRows];
         bdrow[0] = X + (size_t)tk * x_ld;
@@ -2166,19 +2178,16 @@ void moe_iqr_gated_m1_kernel(
         for (uint32_t r = 1u; r < kDotRows; ++r) { bdrow[r] = bdrow[0]; bdsr[r] = bdsr[0]; }
         float v[kDotRows];
         v[0] = 0.0f;
-        if (!pad) dot_run<F, 2u, 1u>(c, rt, kph, lane, bdrow, bdsr, ash, v);
+        dot_run<F, 2u, 1u>(c, rt, kph, lane, bdrow, bdsr, ash, v);
         if (lane < 16u) s_red[rtb][kph][lane] = v[0];
         __syncthreads();
         if (wave == 0u) {
             const uint32_t ctr_idx = sr * n_groups + g;
             if (lane < 16u) {
-                const uint32_t q = red16_row(lane);
                 uint16_t h = 0u;
-                if (!pad && dok) {
-                    const float og = (s_red[0][0][lane] + s_red[0][1][lane]) *
-                                     row_scale<F>(c, tin * 16u + q);
-                    const float ou = (s_red[1][0][lane] + s_red[1][1][lane]) *
-                                     row_scale<F>(c, ((fc >> 4) + tin) * 16u + q);
+                if (dok) {
+                    const float og = (s_red[0][0][lane] + s_red[0][1][lane]) * rs_g;
+                    const float ou = (s_red[1][0][lane] + s_red[1][1][lane]) * rs_u;
                     const uint16_t gb = f32_to_bf16(og);
                     const uint16_t ub = f32_to_bf16(ou);
                     const float gv = __uint_as_float((uint32_t)gb << 16);
@@ -2186,7 +2195,7 @@ void moe_iqr_gated_m1_kernel(
                     const float a  = gv / (1.0f + __expf(-gv));
                     h = f32_to_bf16(a * uv);
                 }
-                s_h[q] = h;
+                s_h[q_pre] = h;
             }
             __builtin_amdgcn_wave_barrier();
             if (lane < 4u) {
@@ -2194,7 +2203,7 @@ void moe_iqr_gated_m1_kernel(
                     *(const uint2*)(s_h + lane * 4u);
             }
             __builtin_amdgcn_wave_barrier();
-            __threadfence();
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
             uint32_t arr = 0u;
             if (lane == 0u)
                 arr = __hip_atomic_fetch_add(&ctr[ctr_idx], 1u, __ATOMIC_ACQ_REL,
@@ -2373,7 +2382,7 @@ extern "C" int r2d_rad_moe_gemm_iqr_mod4_gated(const RadArgs* a, RadStream strea
     if (fm.bits == b_ && fm.L == l_) {                                                            \
         using FG_ = FormT<kTrellisMad, b_, 0, l_, 0, kRowF32>;                                    \
         rc = chain                                                                                \
-           ? R2D_EMIT(stream, (moe_iqr_gated_m1_kernel<FG_, r4dchain>), grid, block, 0,           \
+           ? R2D_EMIT(stream, (moe_iqr_gated_m1_kernel<FG_, r4dchain, 4>), grid, block, 0,        \
                       (const int8_t*)Aq->data, (const float*)As->data,                            \
                       cls[0], cls[1], cls[2], cls[3],                                             \
                       (const int32_t*)sorted->data, (const int32_t*)off->data,                    \
@@ -2381,7 +2390,7 @@ extern "C" int r2d_rad_moe_gemm_iqr_mod4_gated(const RadArgs* a, RadStream strea
                       (uint32_t)T, (uint32_t)fc_max, (uint32_t)n_expert, inv_k,                   \
                       (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)q_ld, (uint32_t)s_ld,            \
                       mode, (uint32_t)(run / 16))                                                 \
-           : R2D_EMIT(stream, (moe_iqr_gated_m1_kernel<FG_, R2dUnchained>), grid, block, 0,       \
+           : R2D_EMIT(stream, (moe_iqr_gated_m1_kernel<FG_, R2dUnchained, 4>), grid, block, 0,    \
                       (const int8_t*)Aq->data, (const float*)As->data,                            \
                       cls[0], cls[1], cls[2], cls[3],                                             \
                       (const int32_t*)sorted->data, (const int32_t*)off->data,                    \

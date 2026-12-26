@@ -3856,26 +3856,33 @@ void hcf_mix_quant_dec1_kernel(
     if constexpr (CH::on) r2d_chain_done();
 }
 
-/* Rock D1b: 3-in-1 fused dsum + up + mix_quant for MR == 1 (hc == 4, lr == 320, n % 128 == 0,
- * n / 128 <= 160). Same 320 blocks x 128 threads and 32-row coalesced W_up mapping as
- * hcf_up_dec1_kernel; the 16th block finishing group g runs hcf_mix_quant_dec1_group inline. */
+/* Rock D10A: 1280-wave 4-stream-in-block fused dsum + up + mix + quant for MR == 1
+ * (hc == 4, lr == 320, n % 128 == 0, n / 128 <= 160). Launches 160 blocks x 256 threads
+ * (8 waves/block = 1280 waves, 1 row/wave), eliminating the global out_sg round-trip completely,
+ * halving hcf_dsum_dec1_to_sdd L2 traffic and done_ctr atomic contention, and cutting epilogue
+ * global reads 8x (256 B of x vs 2048 B of out_sg + Nf). Bit-identical to the unfused path. */
 template <class CH = R2dUnchained>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(256)
 void hcf_up_mix_quant_dec1_kernel(
     const float* __restrict__ P, long pslice, int pw, int ns,
     const uint8_t* __restrict__ up, long uld,
-    uint16_t* __restrict__ out_sg, const uint16_t* __restrict__ Nf,
+    const uint16_t* __restrict__ Nf,
     unsigned int* __restrict__ done_ctr,
     uint16_t* __restrict__ x, long xrow,
     uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
     uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
     int n, int HN, int i8) {
+    (void)xrow; (void)qrow; (void)srow; (void)rqrow; (void)rsrow; (void)HN;
     if constexpr (CH::on) r2d_chain_wait();
+    constexpr int COLS = 16;
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     const int row_in_wave = lane >> 2, sublane = lane & 3;
-    const int g = blockIdx.x, sub = blockIdx.y;
-    const int c = sub >> 2, tile = sub & 3;
-    const int R = c * n + g * 128 + tile * 32 + wave * 8 + row_in_wave;
+    const int g = blockIdx.x, tile = blockIdx.y;
+    const int col0 = g * 128 + tile * COLS;
+    const int c = wave & 3;
+    const int seg = wave >> 2;
+    const int local_col = seg * 8 + row_in_wave;
+    const int R = c * n + col0 + local_col;
     const uint8_t* wrow = up + (long)R * uld;
     const float my_sc = __builtin_nontemporal_load((const float*)(wrow + 320) + sublane) * 256.0f;
     const float ws0 = hcf_qperm<0x00>(my_sc);
@@ -3885,6 +3892,7 @@ void hcf_up_mix_quant_dec1_kernel(
 
     r2d_u32x4 cur_v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + sublane * 16));
     __shared__ __align__(16) uint16_t sDd[320];
+    __shared__ __align__(16) uint16_t s_sg[4][COLS];
     hcf_dsum_dec1_to_sdd(P, pslice, pw, ns, 0, sDd, tid);
     __syncthreads();
 
@@ -3934,20 +3942,94 @@ void hcf_up_mix_quant_dec1_kernel(
     do_t(4, ws3, ws3, ws3, ws3);
 
     if (sublane == 0)
-        out_sg[R] = f32_to_bf16(hcf_sigmoid(acc));
+        s_sg[c][local_col] = f32_to_bf16(hcf_sigmoid(acc));
+    __syncthreads();
 
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-    __syncthreads();
-    __shared__ int s_last;
-    if (tid == 0) {
-        const unsigned prev = __hip_atomic_fetch_add(done_ctr + g, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-        s_last = (prev == 15u) ? 1 : 0;
-    }
-    __syncthreads();
-    if (s_last && tid < 32) {
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        hcf_mix_quant_dec1_group(g, 0, tid, out_sg, Nf, x, xrow, q, qs, qrow, srow,
-                                 rq, rs, rqrow, rsrow, n, HN, i8);
+    if (wave == 0) {
+        if (lane < COLS) {
+            float ax = 0.0f;
+#pragma unroll
+            for (int cc = 0; cc < 4; ++cc) {
+                const uint16_t nh = Nf[(long)cc * n + col0 + lane];
+                ax += bf16_to_f32(s_sg[cc][lane]) * __half2float(__ushort_as_half(nh));
+            }
+            x[col0 + lane] = f32_to_bf16(ax * 0.25f);
+        }
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        unsigned prev = 0u;
+        if (lane == 0)
+            prev = __hip_atomic_fetch_add(done_ctr + g, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        prev = (unsigned)__builtin_amdgcn_readfirstlane((int)prev);
+        if (prev == 7u) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            const long gc = (long)g * 128 + lane * 4;
+            const uint2 xv = *(const uint2*)(x + gc);
+            const uint32_t xw[2] = { xv.x, xv.y };
+            float xf[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint16_t xb = (uint16_t)((e & 1) ? (xw[e >> 1] >> 16) : (xw[e >> 1] & 0xffffu));
+                xf[e] = bf16_to_f32(xb);
+            }
+            if (q) {
+                float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
+                am = r2d_xor_max<32>(am);
+                uint32_t qw = 0u;
+                if (i8) {
+                    const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
+                    if (lane == 0) qs[g] = s8;
+                    const float inv = 1.0f / s8;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        qw |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf[e] * inv, -127.0f), 127.0f))
+                              << (8 * e);
+                } else {
+                    const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
+                    if (lane == 0) qs[g] = s8;
+                    const float inv = 1.0f / s8;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        qw |= r2d_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
+                }
+                *(uint32_t*)(q + gc) = qw;
+            }
+            if (rq) {
+                float r[4] = { xf[0], xf[1], xf[2], xf[3] };
+                {
+                    const float a0 = r[0], b0 = r[1], a1 = r[2], b1 = r[3];
+                    r[0] = a0 + b0; r[1] = a0 - b0; r[2] = a1 + b1; r[3] = a1 - b1;
+                }
+                {
+                    const float a0 = r[0], b0 = r[2], a1 = r[1], b1 = r[3];
+                    r[0] = a0 + b0; r[2] = a0 - b0; r[1] = a1 + b1; r[3] = a1 - b1;
+                }
+#define HC_HAD32_STEP(M_) do { \
+    const float o0 = r2d_xor_lane<M_>(r[0]); r[0] = (lane & (M_)) ? o0 - r[0] : r[0] + o0; \
+    const float o1 = r2d_xor_lane<M_>(r[1]); r[1] = (lane & (M_)) ? o1 - r[1] : r[1] + o1; \
+    const float o2 = r2d_xor_lane<M_>(r[2]); r[2] = (lane & (M_)) ? o2 - r[2] : r[2] + o2; \
+    const float o3 = r2d_xor_lane<M_>(r[3]); r[3] = (lane & (M_)) ? o3 - r[3] : r[3] + o3; \
+} while (0)
+                HC_HAD32_STEP(1);
+                HC_HAD32_STEP(2);
+                HC_HAD32_STEP(4);
+                HC_HAD32_STEP(8);
+                HC_HAD32_STEP(16);
+#undef HC_HAD32_STEP
+                float ra = fmaxf(fmaxf(fabsf(r[0]), fabsf(r[1])), fmaxf(fabsf(r[2]), fabsf(r[3])));
+                ra = r2d_xor_max<32>(ra);
+                const float rsc = ra > 0.0f ? ra * (1.0f / (i8 ? 127.0f : 448.0f)) : 1.0f;
+                if (lane == 0) rs[g] = rsc;
+                const float rinv = 1.0f / rsc;
+                uint32_t rw = 0u;
+#pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    rw |= (i8 ? (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(r[e] * rinv, -127.0f), 127.0f))
+                              : r2d_fp8::f32_to_e4m3(fminf(fmaxf(r[e] * rinv, -448.0f), 448.0f)))
+                          << (8 * e);
+                *(uint32_t*)(rq + gc) = rw;
+            }
+        }
     }
     if constexpr (CH::on) r2d_chain_done();
 }
@@ -4535,8 +4617,8 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
     if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
     if constexpr (MR_ == 1) {                                                                      \
         if (fuse_mq1) {                                                                            \
-            hcf_up_mix_quant_dec1_kernel<CH><<<dim3((unsigned)(n / 128), 16), 128, 0, st>>>(       \
-                P, pslice, pw, S, upp, uld, Sg, Nf, done_ctr,                                      \
+            hcf_up_mix_quant_dec1_kernel<CH><<<dim3((unsigned)(n / 128), 8), 256, 0, st>>>(        \
+                P, pslice, pw, S, upp, uld, Nf, done_ctr,                                          \
                 xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow,                             \
                 (int)n, (int)HN, i8);                                                              \
             break;                                                                                 \

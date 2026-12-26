@@ -431,6 +431,15 @@ struct RgGeom {
     uint32_t sk, tpb, nrb, skg, m16, mt, cpb;
 };
 
+/* Compact M=1 scatter LDS (~1.2 KiB vs 16.5 KiB ScatterLds<8>): at M=1 all top_k <= 32 selected
+ * experts are distinct (cnt[e] in {0, 1}), eliminating atomics, sl.tk, sl.run, and rank loop. */
+struct ScatterM1Lds {
+    int32_t e[32];
+    int32_t wt[2][8];
+    uint8_t cnt[kMaxExpert + 1];
+    int8_t  slot[kMaxExpert + 1];
+};
+
 /* `lg` is neither const nor __restrict__: every block writes it and the last one reads it back. */
 template <uint32_t MAXOWN, uint32_t NW, bool M16, int MT_FIXED = 0>
 __device__ __forceinline__ void router_gemm_topk_scatter_kernel_body(
@@ -498,7 +507,7 @@ __device__ __forceinline__ void router_gemm_topk_scatter_kernel_body(
     /* ---- the last block ranks. Every store is made visible device-wide before the arrival is
      * published; the block completing the count resets it for the next launch and acquires the
      * other blocks' logits. */
-    __threadfence();
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     __shared__ unsigned int s_arrived;
     if (tid == 0)
@@ -506,7 +515,50 @@ __device__ __forceinline__ void router_gemm_topk_scatter_kernel_body(
     __syncthreads();
     if (s_arrived + 1u != gridDim.x * gridDim.y) return;
     if (tid == 0) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    __threadfence();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+
+    if constexpr (MT_FIXED == 1 && NW == 8) {
+        ScatterM1Lds& sl = *reinterpret_cast<ScatterM1Lds*>(rg_smem);
+        for (uint32_t e = tid; e < g.n_local; e += blockDim.x) sl.cnt[e] = 0u;
+        const r2d_routertopk::SlotSink snk{sl.e, g.base, g.n_local, prot};
+        if (wave == 0u)
+            r2d_routertopk::router_topk_row<MAXOWN>(lg, ids, w, 0u, g.n_expert, g.top_k, g.lg_ld,
+                                                    g.norm, lane, snk);
+        lds_barrier();
+        if (tid < g.top_k) {
+            const int32_t e = sl.e[tid];
+            if (e >= 0) {
+                sl.cnt[e]  = 1u;
+                sl.slot[e] = (int8_t)tid;
+            }
+        }
+        lds_barrier();
+        int32_t carry = 0;
+        for (uint32_t b = 0, t = 0; b < g.n_local; b += NW * kWave, ++t) {
+            const uint32_t e = b + tid;
+            const int32_t  v = (e < g.n_local) ? (int32_t)sl.cnt[e] : 0;
+            const int32_t  x = r2d_moesort::wave_incl_scan_i32(v, lane);
+            if (lane == kWave - 1u) sl.wt[t][wave] = x;
+            lds_barrier();
+            int32_t below = 0, tot = 0;
+#pragma unroll
+            for (uint32_t k = 0; k < NW; ++k) {
+                const int32_t c = sl.wt[t][k];
+                below += (k < wave) ? c : 0;
+                tot   += c;
+            }
+            if (e < g.n_local) {
+                const int32_t o = carry + below + x - v;
+                off[e] = o;
+                cnt[e] = v;
+                if (v) sorted[o] = (int32_t)sl.slot[e];
+            }
+            carry += tot;
+        }
+        if (tid == 0) off[g.n_local] = carry;
+        for (uint32_t i = (uint32_t)carry + tid; i < g.top_k; i += blockDim.x) sorted[i] = -1;
+        return;
+    }
 
     /* router_topk_scatter_kernel, from here to the end. */
     ScatterLds<NW>& sl = *reinterpret_cast<ScatterLds<NW>*>(rg_smem);
@@ -806,7 +858,8 @@ extern "C" int r2d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
         /* One column: the phase's ncol for the gate block. */
         if (wg) lds = std::max(lds, (size_t)skg * (size_t)mt * sizeof(float));
     }
-    const size_t sort_lds = nw == 4  ? sizeof(ScatterLds<4>)
+    const size_t sort_lds = (m16 && mt == 1 && nw == 8) ? sizeof(ScatterM1Lds)
+                          : nw == 4  ? sizeof(ScatterLds<4>)
                           : nw == 8  ? sizeof(ScatterLds<8>)
                           : nw == 16 ? sizeof(ScatterLds<16>) : sizeof(ScatterLds<32>);
     lds = std::max(lds, sort_lds);
