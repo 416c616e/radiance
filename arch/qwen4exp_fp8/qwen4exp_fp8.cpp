@@ -126,6 +126,12 @@ constexpr int64_t kAttnOutPrefetchBytes = (int64_t)8 << 20;
 /* The workgroups of this model's weight reads on a verify step (the `prefetch` op's `blocks`, from
  * kVerifyRows rows): 16 blocks at T >= kVerifyRows (2) and 32 blocks at T >= kVerifyLongRows (8),
  * half the kernel's own 64. A one-row step keeps 64. */
+/* Per-site workgroup budgets for single-token decode prefetches (T < kVerifyRows): keep the total
+ * blocks concurrent with a 1024-thread collective/normdec or recurrent update strictly below 36
+ * WGPs on gfx1030 (1 x 32 = 32 for solo mixer-out prefetches; 3 x 11 = 33 for triple-prefetch AR
+ * shadow windows). Verify steps (T >= kVerifyRows) keep kPrefetchBlocksVerifyShort / Verify. */
+constexpr int64_t kPrefetchBlocksSingle = 32;
+constexpr int64_t kPrefetchBlocksTriple = 11;
 constexpr int64_t kPrefetchBlocksVerifyShort = 16;
 constexpr int64_t kPrefetchBlocksVerify = 32;
 constexpr int64_t kVerifyLongRows = 8;
@@ -159,6 +165,8 @@ struct Layer {
     rad_op       op_pf_router_s = 0;
     /* The same at a verify step's workgroup count (kPrefetchBlocksVerify), from kVerifyLongRows rows. */
     rad_op       op_pf_router_v = 0;
+    /* Next layer's mixer input weight (ssm_inz / attn_qg), read beside the preceding FFN AR at T=1. */
+    rad_op       op_pf_in = 0;
 };
 
 /* A per-layer source name: the checkpoint's Hugging Face spelling under the layer prefix `pre`,
@@ -1961,16 +1969,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (Layer& lay : m.layers) {
             if (lay.full) {
-                lay.attn.op_pf_o = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes);
+                lay.attn.op_pf_o = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes,
+                                                 kPrefetchBlocksSingle);
                 lay.attn.op_pf_o_s = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes,
                                                    kPrefetchBlocksVerifyShort);
                 lay.attn.op_pf_o_v = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes,
                                                    kPrefetchBlocksVerify);
                 lay.attn.pf_o_s_rows = kVerifyRows;
                 lay.attn.pf_o_v_rows = kVerifyLongRows;
+                if (lay.attn.qg.w)
+                    lay.op_pf_in = decl_prefetch(b, lay.attn.qg.w, (int64_t)8 << 20,
+                                                 kPrefetchBlocksTriple);
                 continue;
             }
-            lay.gdn.op_pf_out   = decl_prefetch(b, lay.gdn.out.w, kGdnOutPrefetchBytes);
+            lay.gdn.op_pf_out   = decl_prefetch(b, lay.gdn.out.w, kGdnOutPrefetchBytes,
+                                                kPrefetchBlocksSingle);
             lay.gdn.pf_out_rows = kPrefetchRows;
             lay.gdn.pf_out_seqs = kGdnOutPrefetchSeqs;
             lay.gdn.op_pf_out_s   = decl_prefetch(b, lay.gdn.out.w, kGdnOutPrefetchBytes,
@@ -1979,29 +1992,37 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                   kPrefetchBlocksVerify);
             lay.gdn.pf_out_s_rows = kVerifyRows;
             lay.gdn.pf_out_v_rows = kVerifyLongRows;
+            if (lay.gdn.in.w)
+                lay.op_pf_in = decl_prefetch(b, lay.gdn.in.w, (int64_t)8 << 20,
+                                             kPrefetchBlocksTriple);
         }
         for (Layer& lay : m.layers) {
             if (!lay.mlp.w_router) continue;
-            lay.op_pf_router = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes);
+            lay.op_pf_router = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
+                                             kPrefetchBlocksTriple);
             lay.op_pf_router_s = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
                                                kPrefetchBlocksVerifyShort);
             lay.op_pf_router_v = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
                                                kPrefetchBlocksVerify);
         }
-        /* The next connection's down mixing matrix, read beside the feed-forward write's gather
-         * and all-reduce, which leaves memory idle longest. */
+        /* Connection matrices read beside the mixer and FFN all-reduces: 3 x 11 = 33 blocks
+         * per AR window at T = 1 (strictly below 36 WGPs on gfx1030). */
         for (size_t li = 1; li < m.layers.size(); ++li)
             m.layers[li].hc_mix.op_pf_down = decl_prefetch(b, m.layers[li].hc_mix.w_down,
                                                            (int64_t)8 << 20,
-                                                           kPrefetchBlocksVerifyShort);
+                                                           kPrefetchBlocksTriple);
         for (size_t li = 0; li < m.layers.size(); ++li)
             m.layers[li].hc_ffn.op_pf_down = decl_prefetch(b, m.layers[li].hc_ffn.w_down,
                                                            (int64_t)8 << 20,
-                                                           kPrefetchBlocksVerifyShort);
+                                                           kPrefetchBlocksTriple);
+        for (size_t li = 0; li < m.layers.size(); ++li)
+            m.layers[li].hc_ffn.op_pf_up = decl_prefetch(b, m.layers[li].hc_ffn.w_up,
+                                                         (int64_t)8 << 20,
+                                                         kPrefetchBlocksTriple);
         for (size_t li = 1; li < m.layers.size(); ++li)
             m.layers[li].hc_mix.op_pf_up = decl_prefetch(b, m.layers[li].hc_mix.w_up,
                                                          (int64_t)8 << 20,
-                                                         kPrefetchBlocksVerifyShort);
+                                                         kPrefetchBlocksTriple);
     }
 
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
@@ -3826,6 +3847,8 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
                               : (l.op_pf_router_s && T >= kVerifyRows)     ? l.op_pf_router_s
                                                                            : l.op_pf_router;
             prefetch_beside(c, l.hc_ffn.op_pf_down, l.hc_ffn.w_down, T);
+            if (T < kVerifyRows)
+                prefetch_beside(c, l.hc_ffn.op_pf_up, l.hc_ffn.w_up, T);
             prefetch_beside(c, pf_r, l.mlp.w_router, T);
         }
         wdefer(l.hc_mix);
@@ -3833,10 +3856,13 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         rd(l.hc_ffn);
         l.mlp.step(c, batch);
         if (batch->phase == RAD_PHASE_DECODE && li + 1 < (int64_t)m.layers.size()) {
-            prefetch_beside(c, m.layers[(size_t)(li + 1)].hc_mix.op_pf_down,
-                            m.layers[(size_t)(li + 1)].hc_mix.w_down, T);
-            prefetch_beside(c, m.layers[(size_t)(li + 1)].hc_mix.op_pf_up,
-                            m.layers[(size_t)(li + 1)].hc_mix.w_up, T);
+            Layer& nxt = m.layers[(size_t)(li + 1)];
+            prefetch_beside(c, nxt.hc_mix.op_pf_down, nxt.hc_mix.w_down, T);
+            prefetch_beside(c, nxt.hc_mix.op_pf_up, nxt.hc_mix.w_up, T);
+            if (T < kVerifyRows && nxt.op_pf_in) {
+                const rad_weight w_in = nxt.full ? nxt.attn.qg.w : nxt.gdn.in.w;
+                if (w_in) prefetch_beside(c, nxt.op_pf_in, w_in, T);
+            }
         }
         wdefer(l.hc_ffn);
         /* The request's control vector, on the stream the write just finished. */

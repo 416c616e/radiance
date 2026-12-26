@@ -39,13 +39,13 @@ __global__ __launch_bounds__(256) void prefetch_kernel(const int4* __restrict__ 
  * reads anything it writes, so the next kernel need not wait for its reads. Issued on lane 0
  * between a GEMM and the collective after it (where launches chain), it starts reading as the
  * GEMM's last block ends, with no event between the queues and no barrier bit on the GEMM. */
-__global__ __launch_bounds__(256) void r2d_r4dchain_prefetch(const int4* __restrict__ p, size_t n16) {
+__global__ __launch_bounds__(256) void r2d_r4dchain_prefetch(const int4* __restrict__ p, uint32_t n16) {
     r2d_chain_wait();
     r2d_chain_done();
-    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t nt  = (size_t)gridDim.x * blockDim.x;
-    unsigned acc = 0;
-    for (size_t i = tid; i < n16; i += nt) {
+    const uint32_t tid = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t nt  = gridDim.x * 256u;
+    unsigned acc = 0u;
+    for (uint32_t i = tid; i < n16; i += nt) {
         const int4 v = p[i];
         acc ^= (unsigned)(v.x ^ v.y ^ v.z ^ v.w);
     }
@@ -76,14 +76,18 @@ extern "C" int r2d_rad_prefetch(const RadArgs* a, RadStream stream) {
     int nb = r2d_cfg_prefetch_nb(a);
     if (nb < 1) nb = 64;
     /* The architecture's own count (`blocks`), as libr4d's prefetch takes it. */
-    {
-        const long long blocks = r2d_geti_or(a, "blocks", 0);
-        if (blocks > 0 && blocks <= 1024) nb = (int)blocks;
-    }
+    const long long blocks = r2d_geti_or(a, "blocks", 0);
+    if (blocks > 0 && blocks <= 1024) nb = (int)blocks;
     const bool ch = r2d_geti_or(a, "chain", 0) != 0;
-    /* On gfx1030 (72 CUs) chained decode prefetch overlaps with the collective/normdec behind it:
-     * capping at 13 blocks (vs 16/32/64) avoids stealing CUs and DRAM queues (+2.85 tok/s M=1). */
-    if (ch && nb > 13) nb = 13;
-    return R2D_EMIT(stream, (ch ? r2d_r4dchain_prefetch : prefetch_kernel), dim3((unsigned)nb), dim3(256), 0,
-                    (const int4*)w->data, (size_t)(bytes / 16));
+    /* On gfx1030 (72 CUs / 36 WGPs) chained decode prefetch overlaps with the collective/normdec
+     * behind it: when an architecture omits an explicit `blocks` budget, cap at 13 blocks so two
+     * concurrent prefetches (26 < 36 WGPs) never starve the 1024-thread collective/normdec block.
+     * Explicit per-site `blocks` budgets from the architecture are honored directly. */
+    if (ch && blocks <= 0 && nb > 13) nb = 13;
+    const size_t n16 = (size_t)(bytes / 16);
+    if (ch && n16 <= (size_t)UINT32_MAX)
+        return R2D_EMIT(stream, r2d_r4dchain_prefetch, dim3((unsigned)nb), dim3(256), 0,
+                        (const int4*)w->data, (uint32_t)n16);
+    return R2D_EMIT(stream, prefetch_kernel, dim3((unsigned)nb), dim3(256), 0,
+                    (const int4*)w->data, n16);
 }

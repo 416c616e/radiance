@@ -15688,10 +15688,10 @@ struct ArchCases {
             qwen35_fp8::step, 7, {}, 0x5b4a14eac0380cdeull);
         add("qwen35_w8a8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            qwen35_w8a8::step, 7, {}, 0xbfbaabc079e75e8dull);
+            qwen35_w8a8::step, 7, {}, 0xf75edf5e347c3e95ull);
         add("qwen35_w8a8 + DFlash2, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0xff180668b1a52a7full);
+            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0x3f16eaac5ffb3a23ull);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
             qwen35moe_fp8::step, 3, {}, 0xdeb8983786368468ull);
@@ -15700,7 +15700,7 @@ struct ArchCases {
             qwen4exp_fp8::step, 3, {}, 0x904973e255f28982ull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, {}, 0x8a3b7cc629950669ull);
+            nullptr, 3, {}, 0xbbda1636a7ef42edull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -17750,10 +17750,10 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
         { "qwen4exp_fp8", 1, 0, 0xcc225bca8b74e21bull, 0xc2fb94434806ab12ull },
-        { "qwen4exp_fp8", 2, 0, 0x43e2a2752c28e839ull, 0xf4a6574a1a2bb827ull },
-        { "qwen4exp_fp8", 2, 1, 0x03555fb7e3ad2784ull, 0x86d201f4c4c02b41ull },
-        { "qwen4exp_fp8", 4, 0, 0x82148dc48b60afefull, 0xbc166146db2dcb5full },
-        { "qwen4exp_fp8", 4, 3, 0x75f471c3b8ed6c9full, 0x59344d5c2c598f57ull },
+        { "qwen4exp_fp8", 2, 0, 0x8fe01f4960c32dcbull, 0xafdaf1504fd31f87ull },
+        { "qwen4exp_fp8", 2, 1, 0xd2813fcbd98faf36ull, 0x16040c96ddfcc419ull },
+        { "qwen4exp_fp8", 4, 0, 0xa0f10e19646587ffull, 0x56448b64485f5927ull },
+        { "qwen4exp_fp8", 4, 3, 0xedd1b5f4bb8106a5ull, 0xec10d53869839c87ull },
         { "qwen35_fp8", 1, 0, 0x12f757a21edc7f3aull, 0xdcc3a0892096c121ull },
         { "qwen35_fp8", 2, 1, 0x8b54c809b041ec4bull, 0x24c007eb23168116ull },
         { "qwen35moe_fp8", 1, 0, 0xe1739e0bf227675aull, 0x9e124ecfc9578bbfull },
