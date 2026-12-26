@@ -1218,9 +1218,13 @@ template <int MR, int SPS, class CH = R2dUnchained, bool EXACT_MR = false>
 __global__ __launch_bounds__(256)
 void hcf_down_dec1_kernel(
     const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, long dld,
-    float* __restrict__ P, long pslice, int pw, int rows, int HN) {
+    float* __restrict__ P, long pslice, int pw, int rows, int HN,
+    unsigned int* __restrict__ done_ctr = nullptr, int n_groups = 0) {
     if (CH::on) r2d_chain_wait();
     hcf_down_dec1_kernel_body<MR, SPS, EXACT_MR>(Nf, down, dld, P, pslice, pw, rows, HN);
+    if (done_ctr != nullptr && blockIdx.x == 0 && blockIdx.y == 0) {
+        for (int g = threadIdx.x; g < n_groups; g += 256) done_ctr[g] = 0u;
+    }
     if (CH::on) r2d_chain_done();
 }
 
@@ -3576,6 +3580,38 @@ void hcf_dsum_dec1_kernel(
     if constexpr (CH::on) r2d_chain_done();
 }
 
+/* Rock D1: zero-LDS, zero-barrier reduction of P[ns, MR, 320] -> sDd[m, 320] folded directly into
+ * hcf_up_dec1_kernel / hcf_up_mix_quant_dec1_kernel (eliminates hcf_dsum_dec1_kernel launch and
+ * global Dd round-trip). Accumulates in batches of 4 in exact ascending order s=0..ns-1 for
+ * bit-identical rounding with lower VGPR footprint. */
+__device__ __forceinline__ void hcf_dsum_dec1_to_sdd(
+    const float* __restrict__ P, long pslice, int pw, int ns, int m, uint16_t* sDd, int tid) {
+    if (tid < 80) {
+        const int jj = tid * 4;
+        const float* pp = P + (long)m * pw + jj;
+        float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+        for (int s0 = 0; s0 < kHcfDecS; s0 += 4) {
+            const float4 t0 = (s0 + 0 < ns) ? *(const float4*)(pp + (long)(s0 + 0) * pslice) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 t1 = (s0 + 1 < ns) ? *(const float4*)(pp + (long)(s0 + 1) * pslice) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 t2 = (s0 + 2 < ns) ? *(const float4*)(pp + (long)(s0 + 2) * pslice) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 t3 = (s0 + 3 < ns) ? *(const float4*)(pp + (long)(s0 + 3) * pslice) : make_float4(0.f, 0.f, 0.f, 0.f);
+            if (s0 + 0 < ns) { v[0] += t0.x; v[1] += t0.y; v[2] += t0.z; v[3] += t0.w; }
+            if (s0 + 1 < ns) { v[0] += t1.x; v[1] += t1.y; v[2] += t1.z; v[3] += t1.w; }
+            if (s0 + 2 < ns) { v[0] += t2.x; v[1] += t2.y; v[2] += t2.z; v[3] += t2.w; }
+            if (s0 + 3 < ns) { v[0] += t3.x; v[1] += t3.y; v[2] += t3.z; v[3] += t3.w; }
+        }
+        uint32_t dv[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            float u = v[e] * 0.25f;
+            u = u * hcf_sigmoid(u);
+            dv[e] = hcf_pk16(bf16_to_f32(f32_to_bf16(u)), 0.0f) & 0xffffu;
+        }
+        *(uint2*)(sDd + (long)m * 320 + jj) = make_uint2(dv[0] | (dv[1] << 16), dv[2] | (dv[3] << 16));
+    }
+}
+
 template <int CTRL>
 __device__ __forceinline__ float hcf_qperm(float v) {
     return __builtin_bit_cast(float,
@@ -3585,7 +3621,8 @@ __device__ __forceinline__ float hcf_qperm(float v) {
 template <int MR, class CH = R2dUnchained>
 __global__ __launch_bounds__(128)
 void hcf_up_dec1_kernel(
-    const uint16_t* __restrict__ Dd, const uint8_t* __restrict__ up, long uld,
+    const float* __restrict__ P, long pslice, int pw, int ns,
+    const uint8_t* __restrict__ up, long uld,
     uint16_t* __restrict__ out_sg, int HN) {
     if constexpr (CH::on) r2d_chain_wait();
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
@@ -3598,14 +3635,14 @@ void hcf_up_dec1_kernel(
     const float ws2 = hcf_qperm<0xAA>(my_sc);
     const float ws3 = hcf_qperm<0xFF>(my_sc);
 
-    __shared__ __align__(16) uint16_t sDd[MR * 320];
-    constexpr int kDdVecs = (MR * 320) / 8;
-    for (int idx = tid; idx < kDdVecs; idx += 128)
-        ((uint4*)sDd)[idx] = ((const uint4*)Dd)[idx];
-    /* Overlap first W_up GDDR6 fetch with sDd LDS staging barrier when MR <= 8 (high occupancy). */
+    /* Overlap first W_up GDDR6 fetch with folded dsum reduction + sDd LDS staging barrier. */
     r2d_u32x4 cur_v{};
     if constexpr (MR <= 8)
         cur_v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + sublane * 16));
+    __shared__ __align__(16) uint16_t sDd[MR * 320];
+#pragma unroll 1
+    for (int m = 0; m < MR; ++m)
+        hcf_dsum_dec1_to_sdd(P, pslice, pw, ns, m, sDd, tid);
     __syncthreads();
 
     float acc[MR];
@@ -3712,17 +3749,14 @@ void hcf_up_dec1_kernel(
 }
 
 /* S4C-2: zero-recompute mix+quant reading preserved f16 Nf directly (drops all h, gain, sc reads
- * and hcf_n math), 1 wave/block across (n/128, rows) for full CU spread at small M. */
-template <class CH = R2dUnchained>
-__global__ __launch_bounds__(32)
-void hcf_mix_quant_dec1_kernel(
+ * and hcf_n math), 1 wave/(g,m). Factored into helper so Rock D1b fuses it into up_dec1 at MR=1. */
+__device__ __forceinline__ void hcf_mix_quant_dec1_group(
+    int g, int m, int lane,
     const uint16_t* __restrict__ sg, const uint16_t* __restrict__ Nf,
     uint16_t* __restrict__ x, long xrow,
     uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
     uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
     int n, int HN, int i8) {
-    if constexpr (CH::on) r2d_chain_wait();
-    const int g = blockIdx.x, m = blockIdx.y, lane = threadIdx.x;
     const int i0 = lane * 4;
     const long gc = (long)g * 128 + i0;
     float ax[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -3805,6 +3839,115 @@ void hcf_mix_quant_dec1_kernel(
                       : r2d_fp8::f32_to_e4m3(fminf(fmaxf(r[e] * rinv, -448.0f), 448.0f)))
                   << (8 * e);
         *(uint32_t*)(rq + (long)m * rqrow + gc) = rw;
+    }
+}
+
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(32)
+void hcf_mix_quant_dec1_kernel(
+    const uint16_t* __restrict__ sg, const uint16_t* __restrict__ Nf,
+    uint16_t* __restrict__ x, long xrow,
+    uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
+    uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
+    int n, int HN, int i8) {
+    if constexpr (CH::on) r2d_chain_wait();
+    hcf_mix_quant_dec1_group(blockIdx.x, blockIdx.y, threadIdx.x, sg, Nf, x, xrow,
+                             q, qs, qrow, srow, rq, rs, rqrow, rsrow, n, HN, i8);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+/* Rock D1b: 3-in-1 fused dsum + up + mix_quant for MR == 1 (hc == 4, lr == 320, n % 128 == 0,
+ * n / 128 <= 160). Same 320 blocks x 128 threads and 32-row coalesced W_up mapping as
+ * hcf_up_dec1_kernel; the 16th block finishing group g runs hcf_mix_quant_dec1_group inline. */
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(128)
+void hcf_up_mix_quant_dec1_kernel(
+    const float* __restrict__ P, long pslice, int pw, int ns,
+    const uint8_t* __restrict__ up, long uld,
+    uint16_t* __restrict__ out_sg, const uint16_t* __restrict__ Nf,
+    unsigned int* __restrict__ done_ctr,
+    uint16_t* __restrict__ x, long xrow,
+    uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
+    uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
+    int n, int HN, int i8) {
+    if constexpr (CH::on) r2d_chain_wait();
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int row_in_wave = lane >> 2, sublane = lane & 3;
+    const int g = blockIdx.x, sub = blockIdx.y;
+    const int c = sub >> 2, tile = sub & 3;
+    const int R = c * n + g * 128 + tile * 32 + wave * 8 + row_in_wave;
+    const uint8_t* wrow = up + (long)R * uld;
+    const float my_sc = __builtin_nontemporal_load((const float*)(wrow + 320) + sublane) * 256.0f;
+    const float ws0 = hcf_qperm<0x00>(my_sc);
+    const float ws1 = hcf_qperm<0x55>(my_sc);
+    const float ws2 = hcf_qperm<0xAA>(my_sc);
+    const float ws3 = hcf_qperm<0xFF>(my_sc);
+
+    r2d_u32x4 cur_v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + sublane * 16));
+    __shared__ __align__(16) uint16_t sDd[320];
+    hcf_dsum_dec1_to_sdd(P, pslice, pw, ns, 0, sDd, tid);
+    __syncthreads();
+
+    float acc = 0.0f;
+    auto do_t = [&](int t, const float w0, const float w1, const float w2, const float w3) {
+        const int u0 = t * 4;
+        const int u = u0 + sublane;
+        r2d_u32x4 nxt_v{};
+        if (t < 4)
+            nxt_v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + (u + 4) * 16));
+        const uint4 cv = make_uint4(cur_v[0], cur_v[1], cur_v[2], cur_v[3]);
+        uint32_t bd[8];
+        hcf_codes16(cv, bd);
+        const int k = u * 16;
+        const uint4 d0 = *(const uint4*)(sDd + k);
+        const uint4 d1 = *(const uint4*)(sDd + k + 8);
+        const float dt = r2d_hcf::fdot2(
+            d0.x, bd[0],
+            r2d_hcf::fdot2(
+                d0.y, bd[1],
+                r2d_hcf::fdot2(
+                    d0.z, bd[2],
+                    r2d_hcf::fdot2(
+                        d0.w, bd[3],
+                        r2d_hcf::fdot2(
+                            d1.x, bd[4],
+                            r2d_hcf::fdot2(
+                                d1.y, bd[5],
+                                r2d_hcf::fdot2(d1.z, bd[6],
+                                               r2d_hcf::fdot2_zero(d1.w, bd[7]))))))));
+        const float p0 = dt;
+        const float p1 = hcf_qperm<0x55>(dt);
+        const float p2 = hcf_qperm<0xAA>(dt);
+        const float p3 = hcf_qperm<0xFF>(dt);
+        if (sublane == 0) {
+            acc = fmaf(w0, p0, acc);
+            acc = fmaf(w1, p1, acc);
+            acc = fmaf(w2, p2, acc);
+            acc = fmaf(w3, p3, acc);
+        }
+        cur_v = nxt_v;
+    };
+    do_t(0, ws0, ws0, ws0, ws0);
+    do_t(1, ws0, ws1, ws1, ws1);
+    do_t(2, ws1, ws1, ws2, ws2);
+    do_t(3, ws2, ws2, ws2, ws3);
+    do_t(4, ws3, ws3, ws3, ws3);
+
+    if (sublane == 0)
+        out_sg[R] = f32_to_bf16(hcf_sigmoid(acc));
+
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    __shared__ int s_last;
+    if (tid == 0) {
+        const unsigned prev = __hip_atomic_fetch_add(done_ctr + g, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_last = (prev == 15u) ? 1 : 0;
+    }
+    __syncthreads();
+    if (s_last && tid < 32) {
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        hcf_mix_quant_dec1_group(g, 0, tid, out_sg, Nf, x, xrow, q, qs, qrow, srow,
+                                 rq, rs, rqrow, rsrow, n, HN, i8);
     }
     if constexpr (CH::on) r2d_chain_done();
 }
@@ -4220,6 +4363,9 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                       (ip != nullptr) == (injp != nullptr);
     const bool dec2 = !dec1 && rows <= kHcfDecRows && (sps == 5 || sps == 4) && n / 8 <= 512 &&
                       (ip != nullptr) == (injp != nullptr);
+    const bool fuse_mq1 = dec1 && rows == 1 && hc == 4 && lr == 320 && (n % 128) == 0 && (n / 128) <= 160;
+    unsigned int* done_ctr = fuse_mq1 ? (unsigned int*)Dd : nullptr;
+    const int n_groups_d1 = fuse_mq1 ? (int)(n / 128) : 0;
     uint16_t* Nf = (uint16_t*)Wup;
     /* The decode form's three launches have chained forms (r2d_chain.h), where the row resolved
      * with `chain`. */
@@ -4291,7 +4437,8 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
             if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
 #define HCF_DN1(MR_, SPS_, EX_) \
             hcf_down_dec1_kernel<MR_, SPS_, CH, EX_><<<dim3((unsigned)(lr / 16), (unsigned)S), 256, 0, st>>>( \
-                Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN)
+                Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN, \
+                (MR_ == 1) ? done_ctr : nullptr, (MR_ == 1) ? n_groups_d1 : 0)
 #define HCF_DN1_MR(MR_, EX_) do { if (sps == 5) HCF_DN1(MR_, 5, EX_); else HCF_DN1(MR_, 4, EX_); } while (0)
             if (rows == 1)       HCF_DN1_MR(1, true);
             else if (rows == 2)  HCF_DN1_MR(2, true);
@@ -4386,10 +4533,17 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
 #define HCF_D3F(MR_) do {                                                                          \
     uint16_t* Sg = Nf + (long)kHcfDec1Rows * HN;                                                   \
     if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
-    hcf_dsum_dec1_kernel<MR_, CH><<<dim3((unsigned)rows), 128, 0, st>>>(P, pslice, pw, S, Dd);     \
-    if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
+    if constexpr (MR_ == 1) {                                                                      \
+        if (fuse_mq1) {                                                                            \
+            hcf_up_mix_quant_dec1_kernel<CH><<<dim3((unsigned)(n / 128), 16), 128, 0, st>>>(       \
+                P, pslice, pw, S, upp, uld, Sg, Nf, done_ctr,                                      \
+                xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow,                             \
+                (int)n, (int)HN, i8);                                                              \
+            break;                                                                                 \
+        }                                                                                          \
+    }                                                                                              \
     hcf_up_dec1_kernel<MR_, CH><<<dim3((unsigned)(HN / 32)), 128, 0, st>>>(                        \
-        Dd, upp, uld, Sg, (int)HN);                                                                \
+        P, pslice, pw, S, upp, uld, Sg, (int)HN);                                                  \
     if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
     hcf_mix_quant_dec1_kernel<CH><<<dim3((unsigned)(n / 128), (unsigned)rows), 32, 0, st>>>(       \
         Sg, Nf, xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow,                             \
