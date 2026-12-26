@@ -521,6 +521,8 @@ struct MoeQ {
     rad_op  op_router_fused = 0;
     int64_t router_fused_rows = 0;
     bool    router_fused_gate = false;
+    rad_op  op_route_sp_fused = 0;
+    bool    route_sp_fused_gate = false;
     /* `router_sigmoid[_group]_topk_scatter` (Config::router_fuse), up to `sigmoid_scatter_rows`
      * tokens, writing the shared gate's fill too when `sigmoid_scatter_gate`. */
     rad_op  op_sigmoid_scatter = 0;
@@ -2824,6 +2826,31 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         router_fused_gate = op_router_fused && gate;
     }
 
+    if (op_topk_part && !w_router_bias && !c.shared_ungated && !c.sigmoid_router &&
+        !c.ext_router && c.n_expert_all <= 512 && c.top_k <= 32 && (g.n_embd % 64) == 0 &&
+        rad_op_declared(b, "router_gemm_topk")) {
+        const int64_t rpart = c.rows / g.world;
+        const bool gate = op_sgate != 0 && sgate_concurrent;
+        if (rpart <= 2048 && (!op_sgate || gate)) {
+            const RadParam rp[] = {
+                RAD_RANGE("M", 1, rpart), RAD_INT("K", g.n_embd),
+                RAD_INT("n_expert", c.n_expert_all), RAD_INT("top_k", c.top_k),
+                RAD_INT("norm", c.norm_topk), RAD_STR("dtype", g.dtype),
+            };
+            const rad_weight rw_f[2] = { w_router, w_sgate };
+            op_route_sp_fused = rad_decl_op(b, "router_gemm_topk", rp,
+                                            (int)(sizeof(rp) / sizeof(rp[0])),
+                                            rw_f, gate ? 2 : 1);
+            if (op_route_sp_fused) {
+                const rad_buf rd[1] = { w.h.x };
+                const rad_buf wr[3] = { w.ids_part, w.ew_part, w.sgate };
+                rad_op_reads (b, op_route_sp_fused, rd, 1);
+                rad_op_writes(b, op_route_sp_fused, wr, gate ? 3 : 2);
+            }
+            route_sp_fused_gate = op_route_sp_fused && gate;
+        }
+    }
+
     /* GLM's selection and the sort as one op, plus the ungated shared arm's gate fill. Declared
      * here for the reason the fused router above is: it writes `w.sgate` ahead of `op_sgate`'s
      * declared index, which is safe only with `sgate` out of the sharing pool. Its other outputs
@@ -3026,6 +3053,20 @@ inline void MoeQ::route_sp(RadCtx* c_, rad_buf x_sp, int64_t sp0, int64_t sr,
                            rad_buf ids_sp, rad_buf ew_sp, rad_buf sg_sp) const {
     if (xp_next && xp_next->xp.n_parts > 0)
         (void)rad_expert_prefetch(c_, &xp_next->xp, x_sp, sp0, sr, g.n_embd);
+    if (op_route_sp_fused && sr > 64 && (!op_sgate || route_sp_fused_gate)) {
+        if (route_sp_fused_gate)
+            RAD_ISSUE_N(c_, op_route_sp_fused, sr, brow_slice(x_sp, sp0, sr, g.n_embd),
+                        RAD_W(w_router), RAD_W(w_sgate),
+                        brow_slice(ids_sp, sp0, sr, c.top_k),
+                        brow_slice(ew_sp, sp0, sr, c.top_k),
+                        brow_slice(sg_sp, sp0, sr, 1));
+        else
+            RAD_ISSUE_N(c_, op_route_sp_fused, sr, brow_slice(x_sp, sp0, sr, g.n_embd),
+                        RAD_W(w_router),
+                        brow_slice(ids_sp, sp0, sr, c.top_k),
+                        brow_slice(ew_sp, sp0, sr, c.top_k));
+        return;
+    }
     RAD_ISSUE_N(c_, op_router, sr, brow_slice(x_sp, sp0, sr, g.n_embd), RAD_W(w_router),
                 brow_slice(w.logits, 0, sr, c.n_expert_all));
     RAD_ISSUE_N(c_, op_topk_part, sr, brow_slice(w.logits, 0, sr, c.n_expert_all),

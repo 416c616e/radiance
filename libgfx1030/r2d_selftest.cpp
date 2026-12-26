@@ -3472,6 +3472,94 @@ static void qsa_qprep_case(const Plugin& pl) {
 static void topk_scatter_at(const RadKernelInfo* rf, const RadKernelInfo* rt,
                             const RadKernelInfo* rs, int64_t M, const char* prot = nullptr);
 
+static void router_gemm_topk_at(const RadKernelInfo* rf, const RadKernelInfo* rg,
+                                const RadKernelInfo* rt, const RadKernelInfo* rs,
+                                int64_t M, int64_t ne, int64_t K, int64_t k, bool with_gate) {
+    const std::string lbl = "router_gemm_topk_bf16 M=" + std::to_string(M) +
+                            " N=" + std::to_string(ne) + " K=" + std::to_string(K) +
+                            (with_gate ? " +sgate" : "");
+    std::vector<uint16_t> ha((size_t)M * K), hb((size_t)ne * K), hgb((size_t)K);
+    uint32_t rng = 0x51a7c3u ^ (uint32_t)(M * 17 + ne * 3 + (with_gate ? 99 : 0));
+    auto rbf = [&]() -> uint16_t {
+        rng = rng * 1664525u + 1013904223u;
+        return h_to_bf16(((int32_t)(rng >> 8) / 8388608.0f - 1.0f) * 0.25f);
+    };
+    for (auto& x : ha) x = rbf();
+    for (auto& x : hb) x = rbf();
+    for (auto& x : hgb) x = rbf();
+
+    Guarded g_a = galloc(ha.size() * 2), g_b = galloc(hb.size() * 2), g_gb = galloc(hgb.size() * 2);
+    Guarded g_lg = galloc((size_t)M * ne * 2);
+    Guarded g_id0 = galloc((size_t)M * k * 4), g_id1 = galloc((size_t)M * k * 4);
+    Guarded g_w0  = galloc((size_t)M * k * 2), g_w1  = galloc((size_t)M * k * 2);
+    Guarded g_sg0 = galloc((size_t)M * 2),     g_sg1 = galloc((size_t)M * 2);
+    st_memcpy(g_a.p, ha.data(), ha.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(g_b.p, hb.data(), hb.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(g_gb.p, hgb.data(), hgb.size() * 2, hipMemcpyHostToDevice);
+    st_memset(g_id0.p, 0xFF, (size_t)M * k * 4); st_memset(g_id1.p, 0xFF, (size_t)M * k * 4);
+    st_memset(g_w0.p, 0, (size_t)M * k * 2);     st_memset(g_w1.p, 0, (size_t)M * k * 2);
+    st_memset(g_sg0.p, 0, (size_t)M * 2);        st_memset(g_sg1.p, 0, (size_t)M * 2);
+
+    /* Separate reference: gemm_bf16_nt_tiled + router_topk_bf16 [+ gemm_bf16_nt_m64 N=1]. */
+    {
+        std::vector<RadTensor> ts = { T(g_a.p, RAD_BF16, { M, K }), T(g_b.p, RAD_BF16, { ne, K }),
+                                      T(g_lg.p, RAD_BF16, { M, ne }) };
+        std::vector<RadParam> ps = { PI("M", M), PI("N", ne), PI("K", K), PS("dtype", "bf16") };
+        run_case(rg, ts, ps);
+    }
+    {
+        std::vector<RadTensor> ts = { T(g_lg.p, RAD_BF16, { M, ne }), T(g_id0.p, RAD_I32, { M, k }),
+                                      T(g_w0.p, RAD_BF16, { M, k }) };
+        std::vector<RadParam> ps = { PI("M", M), PI("n_expert", ne), PI("top_k", k), PI("norm", 1),
+                                     PS("dtype", "bf16") };
+        run_case(rt, ts, ps);
+    }
+    if (with_gate) {
+        std::vector<RadTensor> ts = { T(g_a.p, RAD_BF16, { M, K }), T(g_gb.p, RAD_BF16, { 1, K }),
+                                      T(g_sg0.p, RAD_BF16, { M, 1 }) };
+        std::vector<RadParam> ps = { PI("M", M), PI("N", 1), PI("K", K), PS("dtype", "bf16") };
+        run_case(rs, ts, ps);
+    }
+
+    /* Fused op. */
+    {
+        std::vector<RadTensor> fts = {
+            T(g_a.p, RAD_BF16, { M, K }), T(g_b.p, RAD_BF16, { ne, K }),
+            with_gate ? T(g_gb.p, RAD_BF16, { 1, K }) : RadTensor{},
+            T(g_id1.p, RAD_I32, { M, k }), T(g_w1.p, RAD_BF16, { M, k }),
+            with_gate ? T(g_sg1.p, RAD_BF16, { M, 1 }) : RadTensor{},
+        };
+        std::vector<RadParam> fps = { PI("M", M == 448 ? 1024 : M), PI("K", K),
+                                      PI("n_expert", ne), PI("top_k", k),
+                                      PI("norm", 1), PS("dtype", "bf16") };
+        run_case(rf, fts, fps);
+    }
+
+    std::vector<int32_t> i0((size_t)M * k), i1((size_t)M * k);
+    std::vector<uint16_t> w0((size_t)M * k), w1((size_t)M * k), s0((size_t)M), s1((size_t)M);
+    st_memcpy(i0.data(), g_id0.p, i0.size() * 4, hipMemcpyDeviceToHost);
+    st_memcpy(i1.data(), g_id1.p, i1.size() * 4, hipMemcpyDeviceToHost);
+    st_memcpy(w0.data(), g_w0.p, w0.size() * 2, hipMemcpyDeviceToHost);
+    st_memcpy(w1.data(), g_w1.p, w1.size() * 2, hipMemcpyDeviceToHost);
+    st_memcpy(s0.data(), g_sg0.p, s0.size() * 2, hipMemcpyDeviceToHost);
+    st_memcpy(s1.data(), g_sg1.p, s1.size() * 2, hipMemcpyDeviceToHost);
+    const bool good = (i0 == i1) && (w0 == w1) && (!with_gate || s0 == s1);
+    ok(lbl.c_str(), good, good ? "" : "byte diff vs separate ops");
+}
+
+static void router_gemm_topk_case(const Plugin& pl) {
+    if (!sel("router_gemm_topk_bf16")) return;
+    const RadKernelInfo* rf = find(pl, "router_gemm_topk_bf16");
+    const RadKernelInfo* rg = find(pl, "gemm_bf16_nt_tiled");
+    const RadKernelInfo* rt = find(pl, "router_topk_bf16");
+    const RadKernelInfo* rs = find(pl, "gemm_bf16_nt_m64");
+    if (!rf || !rg || !rt || !rs) { ok("router_gemm_topk_bf16", false, "row absent"); return; }
+    router_gemm_topk_at(rf, rg, rt, rs, 512, 512, 2560, 10, true);
+    router_gemm_topk_at(rf, rg, rt, rs, 512, 512, 2560, 10, false);
+    router_gemm_topk_at(rf, rg, rt, rs, 448, 512, 2560, 10, true);
+    router_gemm_topk_at(rf, rg, rt, rs, 300, 256, 2560, 10, true);
+}
+
 static void topk_scatter_case(const Plugin& pl) {
     /* Row names, not op names: `sel` matches the row the sweep names. Guarding on an op name
      * whose row carries a suffix would never run the case. (qk_prologue_case's row is spelled
@@ -43261,6 +43349,7 @@ static void device_phase(const Plugin& pl) {
         }
         qsa_qprep_case(pl);
         topk_scatter_case(pl);
+        router_gemm_topk_case(pl);
         router_gemm_fused_case(pl);
         scatter_protect_case(pl);
         moe_gather_case(pl);

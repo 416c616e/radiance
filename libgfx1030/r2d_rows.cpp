@@ -1369,6 +1369,10 @@ static const RadConstraint cRouterSigmoidScatter[] = { C_GE("M", 1),        C_LE
                                                        C_GE("top_k", 1),    C_LE("top_k", 32),
                                                        C_IN("dtype", "f32") };
 /* The selection's bounds and the skinny GEMM's decode band: four 16-row tiles. */
+static const RadConstraint cRouterGemmTopk[] = {
+    C_GE("M", 1), C_LE("M", 2048), C_DIV("K", 64), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cRouterGemmTopkScatter[] = {
     C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
     C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
@@ -5387,7 +5391,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "a tile and the same split count, the slices summed in the same order from 0.f",
   RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_BF16_TILED,
   ROW(cGemmNtTiled), ROW(tGemmBf16Tiled), nullptr,
-  nullptr, nullptr, r2d_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr,
+  nullptr, nullptr, r2d_rad_gemm_bf16_tiled, r2d_rad_gemm_bf16_tiled_scratch, nullptr, nullptr,
   r2d_shape_gemm_nt },
 
 { "gemm_w4a16_nt_m64", "gemm_nt_q", "gemm",
@@ -5896,6 +5900,16 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cRouterTopK), NOTUNE,
   nullptr, nullptr, r2d_rad_router_topk_scatter, nullptr, nullptr, nullptr,
   r2d_shape_router_topk_scatter },
+
+{ "router_gemm_topk_bf16", "router_gemm_topk", "moe",
+  "parallel split-K router GEMM (optionally piggybacking shared gate N=1) plus fused split-K "
+  "reduce and exact top-k selection",
+  "1 <= M <= 2048; K a multiple of 64; n_expert <= 512, top_k <= min(n_expert, 32)",
+  "bf16 activation and weights, fp32 split partials in scratch, byte-identical to separate ops",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cRouterGemmTopk), NOTUNE,
+  nullptr, nullptr, r2d_rad_router_gemm_topk, r2d_rad_router_gemm_topk_scratch, nullptr, nullptr,
+  r2d_shape_router_gemm_topk },
 
 { "router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
   "the router GEMM, its top-k and the stable counting sort in one launch -- the last workgroup "

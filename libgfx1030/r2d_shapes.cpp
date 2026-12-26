@@ -1309,6 +1309,25 @@ extern "C" int r2d_shape_router_topk_scatter(const RadParam* p, int n_p, int ope
 }
 /* The router's gemm_nt before router_topk_scatter, plus the shared gate's gemm_nt at N = 1: the
  * three lists, with `logits` named once as the GEMM's output. */
+extern "C" int r2d_shape_router_gemm_topk(const RadParam* p, int n_p, int operand,
+                                          RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t K  = pi(p, n_p, "K");
+    const int64_t ne = pi(p, n_p, "n_expert");
+    const int64_t k  = pi(p, n_p, "top_k");
+    if (M <= 0 || ne <= 0 || ne > 512 || k <= 0 || k > ne || k > 32 || K <= 0 || (K % 64) != 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, K),
+        opd(D, ne, K),
+        opd(D, 1, K),
+        opd((uint32_t)RAD_I32, M, k),
+        opd(D, M, k),
+        opd(D, M, 1),
+    };
+    R2D_PICK(l);
+}
 extern "C" int r2d_shape_router_gemm_topk_scatter(const RadParam* p, int n_p, int operand,
                                                   RadOpdDesc* out) {
     const int64_t M  = pi(p, n_p, "M");
