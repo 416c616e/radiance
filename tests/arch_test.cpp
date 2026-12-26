@@ -17920,7 +17920,7 @@ TEST(gemma3_eight_ranks_prefill_serially) { n_rank_serial_case(8, true); }
 
 /* Under a span a Flash-Next prefill of two intervals runs a pass at a time. At every world its
  * connection reads take a pass each and the indexer scores its pass-tall plane in windows, the MTP
- * head's pass included. At four ranks the step is pipelined (step_pipelined): every layer's
+ * head's pass included. At three and four ranks the step is pipelined (step_pipelined): every layer's
  * all-reduce carries one pass's rows on the second lane at `overlap` 1 and the delta net runs each
  * piece over its own bounds, while the embedding's collective stays whole, on the second lane at
  * no overlap. At two ranks the gated residual's fused write takes the layers' all-reduces and the
@@ -17928,7 +17928,7 @@ TEST(gemma3_eight_ranks_prefill_serially) { n_rank_serial_case(8, true); }
 TEST(flashnext_a_spanned_prefill_runs_a_pass_at_a_time_with_its_all_reduces_beside_it) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
-    for (int world : { 1, 2, 4 })
+    for (int world : { 1, 2, 3, 4 })
         for (int rank = 0; rank < world; ++rank) {
             RadBuilder b;
             b.encs = { { "draft_head", u2_head() } };
@@ -17977,12 +17977,14 @@ TEST(flashnext_a_spanned_prefill_runs_a_pass_at_a_time_with_its_all_reduces_besi
             rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
             m.pipe_cu_h = nullptr;
             m.pipe_cu_tried = false;
-            if (world < 4) {
+            if (world < 3) {
                 CHECK_EQ(ar, world > 1 ? 1 : 0);
                 CHECK_EQ(ar_lane0, ar);
                 CHECK(c.joins.empty());
                 continue;
             }
+            /* The three-rank step joins the four-rank pipeline: same 2048-row pieces,
+             * same lane-1 overlap all-reduces, same joins. */
             CHECK_EQ(wide_conv, 0);
             CHECK(ar > 2);
             CHECK_EQ(ar_lane0, 0);

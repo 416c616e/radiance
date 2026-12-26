@@ -37569,7 +37569,17 @@ static void test_ar_gather_pack_4rank(const Plugin& pl, const std::vector<int>& 
 static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const char* name) {
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
-    if ((int)devs.size() < 4) { skip(name, "needs 4 gfx103x cards"); return; }
+    /* The world from the row name, the rule the width-parameterized harnesses use (the
+     * AR base list below), so the three-rank lane rows run on three cards. The coded push
+     * form is a four-rank form (r2d_ar_twoshot_Nrank_exact.hip), so a three-rank run
+     * checks only the plain form. */
+    const int world = std::strstr(name, "8rank") ? 8
+                    : std::strstr(name, "4rank") ? 4
+                    : std::strstr(name, "3rank") ? 3 : 2;
+    if ((int)devs.size() < world) {
+        skip(name, (std::string("needs ") + std::to_string(world) + " gfx103x cards").c_str());
+        return;
+    }
     struct Run { bool coded; int pat; const char* dtype; std::vector<int64_t> sizes; int oop; };
     /* 1024: one wave a shard; 1055744: 1031 waves, an odd split over the blocks; 524352: bf16
      * outside the coded form; 46137344: the feed-forward reduce at an 8192-token chunk. */
@@ -37580,11 +37590,12 @@ static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const 
         { true,  0, "fp32", { 524352 }, 0 },
     };
     for (const Run& run : runs) {
-        std::vector<ArPattern> t(4);
+        if (run.coded && world != 4) continue;  /* no coded push form at three ranks */
+        std::vector<ArPattern> t((size_t)world);
         std::vector<std::thread> th;
-        for (int r = 0; r < 4; ++r) {
+        for (int r = 0; r < world; ++r) {
             t[(size_t)r].row = row; t[(size_t)r].rank = r; t[(size_t)r].dev = devs[(size_t)r];
-            t[(size_t)r].world = 4;
+            t[(size_t)r].world = world;
             t[(size_t)r].dtype = run.dtype; t[(size_t)r].sizes = run.sizes;
             t[(size_t)r].out_of_place = run.oop;
             t[(size_t)r].overlap = 1;
@@ -37614,12 +37625,12 @@ static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const 
                 int64_t bad = 0, first = -1;
                 for (int64_t i = 0; i < n; ++i) {
                     float acc = 0.0f;
-                    for (int r = 0; r < 4; ++r) {
+                    for (int r = 0; r < world; ++r) {
                         const float v = ar_value(run.pat, r, i);
                         acc += bf ? h_bf16(h_to_bf16(v)) : v;
                     }
                     const float want = bf ? h_bf16(h_to_bf16(acc)) : acc;
-                    for (int r = 0; r < 4; ++r)
+                    for (int r = 0; r < world; ++r)
                         if (t[(size_t)r].out.size() <= k || t[(size_t)r].out[k][(size_t)i] != want) {
                             if (first < 0) first = i;
                             ++bad;
@@ -44407,7 +44418,10 @@ static void device_phase(const Plugin& pl) {
      * the first card (ar_pattern_run); the rest still need eight cards. */
     const std::vector<int> devs8 = st_world_devs(devs, 8);
     for (const char* base : { "ar_oneshot_2rank_exact", "ar_gather_2rank", "ar_oneshot_3rank_exact",
-                              "ar_twoshot_3rank_exact", "ar_twoshot_3rank_ti8", "ar_gather_3rank",
+                              "ar_twoshot_3rank_exact", "ar_twoshot_3rank_exact_lane",
+                              "ar_twoshot_3rank_ti8", "ar_twoshot_3rank_ti8_lane",
+                              "ar_oneshot_3rank_exact_lane",
+                              "ar_gather_3rank",
                               "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
                               "ar_twoshot_4rank_ti8", "ar_gather_4rank", "ar_gather_4rank_lane",
                               "ar_oneshot_8rank_exact",
@@ -44458,7 +44472,11 @@ static void device_phase(const Plugin& pl) {
         std::printf("  %s\n", n);
         test_ar_gather_pack_4rank(pl, devs, n);
     }
-    for (const char* n : { "ar_twoshot_4rank_exact_lane", "ar_twoshot_4rank_exact_lane_host" }) {
+    /* The two-shots' lane rows and their host twins, plain and coded (ar_lane_forms). The
+     * world is derived from the row name, so the three-rank exact lane row runs its plain
+     * form on three cards; the coded push form is a four-rank form and is skipped at three. */
+    for (const char* n : { "ar_twoshot_4rank_exact_lane", "ar_twoshot_4rank_exact_lane_host",
+                           "ar_twoshot_3rank_exact_lane", "ar_twoshot_3rank_exact_lane_host" }) {
         if (!sel(n)) continue;
         if (!g_case) std::printf("\ncross-rank, beside compute (overlap 1)\n");
         std::printf("  %s\n", n);

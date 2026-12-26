@@ -1424,6 +1424,12 @@ extern "C" int r2d_rad_ar_twoshot_3rank_exact(const RadArgs* a, RadStream s) {
     const long sh_max = (words16 + c.in->world - 1) / c.in->world;
     if (2 * sh_max * 16 > c.in->slot_bytes) return RAD_E_SCRATCH;
     const ArInst* in = c.in;
+    /* The lane row (overlap 1) shares this entry point: the resolved point is 4 blocks of
+     * 1024 and nothing here runs a wider grid than 16 blocks, so a stale tune cache that
+     * names the wide ws3 rule's count (24 blocks) cannot re-widen this launch beside the
+     * other piece's work. */
+    if (r2d_geti_or(a, "overlap", 0) == 1 && c.nblocks > 4)
+        c.nblocks = 4;
     R2D_TRY("ar_twoshot_3rank_exact",
         r2d_ar_twoshot_3rank_exact(in->peer_scratch[0], in->peer_scratch[1],
                                    in->peer_flags[0], in->peer_flags[1],
@@ -1557,6 +1563,12 @@ extern "C" int r2d_rad_ar_twoshot_3rank_ti8(const RadArgs* a, RadStream s) {
     if (c.nthreads % 32) return RAD_E_INVAL;
 
     const ArInst* in = c.in;
+    /* The lane row (overlap 1) shares this entry point: the resolved point is 4 blocks of
+     * 1024 and nothing here runs a wider grid than 16 blocks, so a stale tune cache that
+     * names the wide ws3 rule's count cannot re-widen this launch beside the other piece's
+     * work. */
+    if (r2d_geti_or(a, "overlap", 0) == 1 && c.nblocks > 4)
+        c.nblocks = 4;
     R2D_TRY("ar_twoshot_3rank_ti8",
         r2d_ar_twoshot_3rank_ti8(in->peer_scratch[0], in->peer_scratch[1],
                                  in->peer_flags[0], in->peer_flags[1],
