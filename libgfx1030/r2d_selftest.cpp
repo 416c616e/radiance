@@ -42576,6 +42576,177 @@ static void device_phase(const Plugin& pl) {
             }
         }
         gdn_gated_norm_sliced_gate(pl);
+        if (sel("gdn_chunk_scan_gnorm_had_i8g_k128_v128_c64_bf16") ||
+            sel("gdn_chunk_scan_gnorm_had_i8g")) {
+            const char* cname = "gdn_chunk_scan_gnorm_had_i8g_k128_v128_c64_bf16";
+            const RadKernelInfo* r_fus  = find(pl, cname);
+            const RadKernelInfo* r_scan = find(pl, "gdn_chunk_scan_k128_v128_c64_bf16");
+            const RadKernelInfo* r_gn   = find(pl, "gdn_gated_rmsnorm_had_quant_i8g_h128");
+            if (!r_fus || !r_scan || !r_gn) {
+                ok(cname, false, "row absent");
+            } else {
+                auto test_one = [&](const char* tag, int64_t TT, const std::vector<int32_t>& hcu,
+                                    const char* act, bool fp16_st) {
+                    const int64_t NN = (int64_t)hcu.size() - 1;
+                    const int64_t z_stride = 4096, z_off = 2560;
+                    const uint32_t st_dt = fp16_st ? RAD_F16 : RAD_F32;
+                    const size_t st_es = fp16_st ? 2u : 4u;
+                    const float q_scale = 1.0f / std::sqrt((float)K);
+                    const double eps = 1e-6;
+
+                    uint32_t rng = 0x9e3779b9u ^ (uint32_t)(TT * 13 + NN * 7 + fp16_st * 31);
+                    auto rf = [&]() -> float {
+                        rng = rng * 1664525u + 1013904223u;
+                        return ((int32_t)(rng >> 8) / 8388608.0f - 1.0f);
+                    };
+                    std::vector<uint16_t> hq((size_t)TT * Hg * K), hk((size_t)TT * Hg * K);
+                    std::vector<uint16_t> hv((size_t)TT * H * V), hA((size_t)TT * H * chunk);
+                    std::vector<float> hg((size_t)TT * H), hbt((size_t)TT * H), hw((size_t)V);
+                    std::vector<uint16_t> hin((size_t)TT * z_stride, 0x1234);
+                    for (auto& x : hq)  x = h_to_bf16(rf() * 0.25f);
+                    for (auto& x : hk)  x = h_to_bf16(rf() * 0.25f);
+                    for (auto& x : hv)  x = h_to_bf16(rf() * 0.5f);
+                    for (auto& x : hA)  x = h_to_bf16(rf() * 0.25f);
+                    for (auto& x : hg)  x = -0.05f - 0.15f * std::fabs(rf());
+                    for (auto& x : hbt) x = 0.1f + 0.4f * std::fabs(rf());
+                    for (auto& x : hw)  x = 0.5f + std::fabs(rf());
+                    for (int64_t t = 0; t < TT; ++t)
+                        for (int64_t d = 0; d < H * V; ++d)
+                            hin[(size_t)t * z_stride + z_off + d] = h_to_bf16(rf() * 1.5f);
+
+                    const size_t st_elems = (size_t)NN * H * V * K;
+                    std::vector<uint8_t> hh0(st_elems * st_es, 0);
+                    for (size_t i = 0; i < st_elems; ++i) {
+                        const float val = rf() * 0.1f;
+                        if (fp16_st) {
+                            _Float16 f16 = (_Float16)val;
+                            std::memcpy(hh0.data() + i * 2, &f16, 2);
+                        } else {
+                            std::memcpy(hh0.data() + i * 4, &val, 4);
+                        }
+                    }
+
+                    Guarded gq = galloc(hq.size() * 2), gk = galloc(hk.size() * 2);
+                    Guarded gv = galloc(hv.size() * 2), gA = galloc(hA.size() * 2);
+                    Guarded gg = galloc(hg.size() * 4), gbt = galloc(hbt.size() * 4);
+                    Guarded gh0 = galloc(hh0.size()), gin = galloc(hin.size() * 2), gw = galloc(hw.size() * 4);
+                    Guarded gcu = galloc(hcu.size() * 4);
+                    Guarded go = galloc((size_t)TT * H * V * 2);
+                    Guarded ght0 = galloc(hh0.size()), ght1 = galloc(hh0.size());
+                    Guarded goq0 = galloc((size_t)TT * H * V), goq1 = galloc((size_t)TT * H * V);
+                    Guarded gos0 = galloc((size_t)TT * H * 4), gos1 = galloc((size_t)TT * H * 4);
+                    st_memcpy(gq.p, hq.data(), hq.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(gk.p, hk.data(), hk.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(gv.p, hv.data(), hv.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(gA.p, hA.data(), hA.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(gg.p, hg.data(), hg.size() * 4, hipMemcpyHostToDevice);
+                    st_memcpy(gbt.p, hbt.data(), hbt.size() * 4, hipMemcpyHostToDevice);
+                    st_memcpy(gh0.p, hh0.data(), hh0.size(), hipMemcpyHostToDevice);
+                    st_memcpy(gin.p, hin.data(), hin.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(gw.p, hw.data(), hw.size() * 4, hipMemcpyHostToDevice);
+                    st_memcpy(gcu.p, hcu.data(), hcu.size() * 4, hipMemcpyHostToDevice);
+                    st_memset(go.p, 0x00, (size_t)TT * H * V * 2);
+                    st_memset(ght0.p, 0x33, hh0.size());
+                    st_memset(ght1.p, 0x44, hh0.size());
+                    st_memset(goq0.p, 0xA5, (size_t)TT * H * V);
+                    st_memset(goq1.p, 0xA5, (size_t)TT * H * V);
+                    st_memset(gos0.p, 0x5A, (size_t)TT * H * 4);
+                    st_memset(gos1.p, 0x5A, (size_t)TT * H * 4);
+
+                    /* Unfused reference: scan over full cu, then gnorm_had on each sequence range. */
+                    {
+                        std::vector<RadTensor> sts = {
+                            T(gq.p, RAD_BF16, { TT, Hg, K }), T(gk.p, RAD_BF16, { TT, Hg, K }),
+                            T(gv.p, RAD_BF16, { TT, H, V }),  T(gA.p, RAD_BF16, { TT, H, chunk }),
+                            T(gg.p, RAD_F32,  { TT, H }),     T(gbt.p, RAD_F32, { TT, H }),
+                            T(gh0.p, st_dt,   { NN, H, V, K }), T(gcu.p, RAD_I32, { NN + 1 }),
+                            T(go.p, RAD_BF16, { TT, H, V }),  T(ght0.p, st_dt, { NN, H, V, K }),
+                        };
+                        std::vector<RadParam> sps = {
+                            PI("M", TT), PI("head_k", K), PI("head_v", V), PI("chunk", chunk),
+                            PF("scale", q_scale), PI("state_fp16", fp16_st ? 1 : 0),
+                        };
+                        run_case(r_scan, sts, sps);
+                        for (int64_t si = 0; si < NN; ++si) {
+                            const int64_t b = hcu[(size_t)si], e = hcu[(size_t)si + 1], len = e - b;
+                            RadTensor tz = T((uint16_t*)gin.p + (size_t)b * z_stride + z_off,
+                                             RAD_BF16, { len, H * V });
+                            tz.stride[0] = z_stride;
+                            std::vector<RadTensor> gts = {
+                                T((uint16_t*)go.p + (size_t)b * H * V, RAD_BF16, { len, H, V }),
+                                tz,
+                                T(gw.p, RAD_F32, { V }),
+                                T((uint8_t*)goq0.p + (size_t)b * H * V, RAD_I8, { len, H * V }),
+                                T((float*)gos0.p + (size_t)b * H, RAD_F32, { len, H }),
+                            };
+                            std::vector<RadParam> gps = {
+                                PI("M", len), PI("channels", V), PF("eps", eps),
+                                PS("act", act), PI("group", V),
+                            };
+                            run_case(r_gn, gts, gps);
+                        }
+                    }
+
+                    /* Fused op. */
+                    {
+                        RadTensor tz = T((uint16_t*)gin.p + z_off, RAD_BF16, { TT, H * V });
+                        tz.stride[0] = z_stride;
+                        std::vector<RadTensor> fts = {
+                            T(gq.p, RAD_BF16, { TT, Hg, K }), T(gk.p, RAD_BF16, { TT, Hg, K }),
+                            T(gv.p, RAD_BF16, { TT, H, V }),  T(gA.p, RAD_BF16, { TT, H, chunk }),
+                            T(gg.p, RAD_F32,  { TT, H }),     T(gbt.p, RAD_F32, { TT, H }),
+                            T(gh0.p, st_dt,   { NN, H, V, K }), T(gcu.p, RAD_I32, { NN + 1 }),
+                            tz, T(gw.p, RAD_F32, { V }),
+                            T(goq1.p, RAD_I8, { TT, H * V }), T(gos1.p, RAD_F32, { TT, H }),
+                            T(ght1.p, st_dt,  { NN, H, V, K }),
+                        };
+                        std::vector<RadParam> fps = {
+                            PI("M", TT), PI("head_k", K), PI("head_v", V), PI("chunk", chunk),
+                            PF("scale", q_scale), PI("state_fp16", fp16_st ? 1 : 0),
+                            PF("eps", eps), PS("act", act), PI("group", V),
+                        };
+                        run_case(r_fus, fts, fps);
+                    }
+
+                    std::vector<uint8_t> q0((size_t)TT * H * V), q1(q0.size());
+                    std::vector<uint8_t> s0((size_t)TT * H * 4), s1(s0.size());
+                    std::vector<uint8_t> t0(hh0.size()), t1(hh0.size());
+                    st_memcpy(q0.data(), goq0.p, q0.size(), hipMemcpyDeviceToHost);
+                    st_memcpy(q1.data(), goq1.p, q1.size(), hipMemcpyDeviceToHost);
+                    st_memcpy(s0.data(), gos0.p, s0.size(), hipMemcpyDeviceToHost);
+                    st_memcpy(s1.data(), gos1.p, s1.size(), hipMemcpyDeviceToHost);
+                    st_memcpy(t0.data(), ght0.p, t0.size(), hipMemcpyDeviceToHost);
+                    st_memcpy(t1.data(), ght1.p, t1.size(), hipMemcpyDeviceToHost);
+
+                    size_t dq = 0, ds = 0, dt = 0, sent_bad = 0;
+                    for (size_t i = 0; i < q0.size(); ++i) if (q0[i] != q1[i]) dq++;
+                    for (size_t i = 0; i < s0.size(); ++i) if (s0[i] != s1[i]) ds++;
+                    for (size_t i = 0; i < t0.size(); ++i) if (t0[i] != t1[i]) dt++;
+                    /* Verify bytes outside cu ranges stayed sentinel 0xA5 / 0x5A. */
+                    const int64_t b0 = hcu.front(), eN = hcu.back();
+                    for (int64_t t = 0; t < b0; ++t) {
+                        for (int64_t d = 0; d < H * V; ++d)
+                            if (q1[(size_t)t * H * V + d] != 0xA5) sent_bad++;
+                        for (int64_t d = 0; d < H * 4; ++d)
+                            if (s1[(size_t)t * H * 4 + d] != 0x5A) sent_bad++;
+                    }
+                    for (int64_t t = eN; t < TT; ++t) {
+                        for (int64_t d = 0; d < H * V; ++d)
+                            if (q1[(size_t)t * H * V + d] != 0xA5) sent_bad++;
+                        for (int64_t d = 0; d < H * 4; ++d)
+                            if (s1[(size_t)t * H * 4 + d] != 0x5A) sent_bad++;
+                    }
+                    const std::string lbl = std::string(cname) + " " + tag;
+                    const bool good = (dq == 0 && ds == 0 && dt == 0 && sent_bad == 0);
+                    ok(lbl.c_str(), good,
+                       "diff oq=" + std::to_string(dq) + " os=" + std::to_string(ds) +
+                       " ht=" + std::to_string(dt) + " sent=" + std::to_string(sent_bad));
+                };
+                test_one("T=2048 N=1 sigmoid fp32", 2048, { 0, 2048 }, "sigmoid", false);
+                test_one("T=2003 N=2 silu fp16",    2003, { 0, 997, 2003 }, "silu", true);
+                test_one("T=256 cu={13,141} sigmoid fp32", 256, { 13, 141 }, "sigmoid", false);
+            }
+        }
     }
 
     /* --- dflash conv --- */

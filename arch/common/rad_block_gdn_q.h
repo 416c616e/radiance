@@ -141,7 +141,7 @@ struct GdnQ {
     QuantAct   q_o{};
 
     rad_op op_ab = 0;
-    rad_op op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_gnorm = 0, op_gnorm_had = 0;   /* prefill */
+    rad_op op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_scan_gnorm_had = 0, op_gnorm = 0, op_gnorm_had = 0;   /* prefill */
     rad_op op_conv_update = 0, op_recur = 0;                          /* decode */
     /* `gdn_conv_recurrent_update`, if it resolves: the pair above in one launch, with the
      * convolution in the recurrent update's prologue. The pair is declared either way; cr_rows is
@@ -481,6 +481,19 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
             RAD_WEIGHTS(w_out_norm));
         if (h_gh) op_gnorm_had = rw(b, h_gh, {w.o.x, w.in.x}, {w.o.cq(), w.o.cs()});
     }
+    if (op_gnorm_had && cfg.head_k == 128 && cfg.head_v == 128 && cfg.chunk == 64 &&
+        rad_op_declared(b, "gdn_chunk_scan_gnorm_had_i8g")) {
+        rad_op h_sgh = RAD_OP_OPT(b, "gdn_chunk_scan_gnorm_had_i8g",
+            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                       RAD_INT("head_v", cfg.head_v), RAD_INT("chunk", cfg.chunk),
+                       RAD_F64("scale", q_scale), RAD_F64("eps", g.eps),
+                       RAD_STR("act", cfg.act), RAD_INT("group", w.o.cg())),
+            RAD_WEIGHTS(w_out_norm));
+        if (h_sgh)
+            op_scan_gnorm_had = rw(b, h_sgh,
+                                   {w.q, w.k, w.v, w.kkt, w.gdec, w.beta, w.in.x},
+                                   {w.o.cq(), w.o.cs()});
+    }
 
     /* ---- the recurrent path. */
     op_conv_update = rw(b, RAD_OP(b, "gdn_conv_update",
@@ -663,12 +676,21 @@ inline void GdnQ::step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64
             RAD_ISSUE_N(c, op_kkt, sn,
                         brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
                         praw(cu_ck + s, RAD_I32, 2), brows(w.kkt, T));
-            RAD_ISSUE_N(c, op_scan, sn,
-                        brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
-                        brows(w.gdec, T), brows(w.beta, T),
-                        kv_cache(kv_state, layer), praw(cu_ck + s, RAD_I32, 2),
-                        brows(w.o.x, T), kv_cache(kv_state, layer),
-                        praw2(st_idx, RAD_I32, 1, st_w));
+            if (op_scan_gnorm_had)
+                RAD_ISSUE_N(c, op_scan_gnorm_had, sn,
+                            brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                            brows(w.gdec, T), brows(w.beta, T),
+                            kv_cache(kv_state, layer), praw(cu_ck + s, RAD_I32, 2),
+                            bcol(w.in.x, conv_dim, v_dim, T), RAD_W(w_out_norm),
+                            brows(w.o.cq(), T), brows(w.o.cs(), T),
+                            kv_cache(kv_state, layer), praw2(st_idx, RAD_I32, 1, st_w));
+            else
+                RAD_ISSUE_N(c, op_scan, sn,
+                            brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                            brows(w.gdec, T), brows(w.beta, T),
+                            kv_cache(kv_state, layer), praw(cu_ck + s, RAD_I32, 2),
+                            brows(w.o.x, T), kv_cache(kv_state, layer),
+                            praw2(st_idx, RAD_I32, 1, st_w));
             if (s == 0) {
                 rad_ckpt_snap(c, kv_state, layer);
                 rad_ckpt_snap(c, kv_conv, layer);
@@ -685,30 +707,41 @@ inline void GdnQ::step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64
         RAD_ISSUE_N(c, op_kkt, n,
                     brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
                     praw(cu, RAD_I32, 2), brows(w.kkt, T));
-        RAD_ISSUE_N(c, op_scan, n,
-                    brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
-                    brows(w.gdec, T), brows(w.beta, T),
-                    kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
-                    brows(w.o.x, T), kv_cache(kv_state, layer),
-                    praw2(st_idx, RAD_I32, 1, st_w));
+        if (op_scan_gnorm_had)
+            RAD_ISSUE_N(c, op_scan_gnorm_had, n,
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                        brows(w.gdec, T), brows(w.beta, T),
+                        kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+                        bcol(w.in.x, conv_dim, v_dim, T), RAD_W(w_out_norm),
+                        brows(w.o.cq(), T), brows(w.o.cs(), T),
+                        kv_cache(kv_state, layer), praw2(st_idx, RAD_I32, 1, st_w));
+        else
+            RAD_ISSUE_N(c, op_scan, n,
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                        brows(w.gdec, T), brows(w.beta, T),
+                        kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+                        brows(w.o.x, T), kv_cache(kv_state, layer),
+                        praw2(st_idx, RAD_I32, 1, st_w));
         if (ck > 0 && ck == r0 + n) {
             rad_ckpt_snap(c, kv_state, layer);
             rad_ckpt_snap(c, kv_conv, layer);
         }
     }
-    if (op_gnorm_had) {
-        RAD_ISSUE_N(c, op_gnorm_had, n,
-                    brow_slice(w.o.x, r0, n, v_dim),
-                    bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
-                    RAD_W(w_out_norm),
-                    brow_slice(w.o.cq(), r0, n, v_dim),
-                    brow_slice(w.o.cs(), r0, n, v_dim / w.o.cg()));
-    } else {
-        RAD_ISSUE_N(c, op_gnorm, n,
-                    brow_slice(w.o.x, r0, n, v_dim),
-                    bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
-                    RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
-        q_o.step(c, T, r0, n);
+    if (!op_scan_gnorm_had) {
+        if (op_gnorm_had) {
+            RAD_ISSUE_N(c, op_gnorm_had, n,
+                        brow_slice(w.o.x, r0, n, v_dim),
+                        bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
+                        RAD_W(w_out_norm),
+                        brow_slice(w.o.cq(), r0, n, v_dim),
+                        brow_slice(w.o.cs(), r0, n, v_dim / w.o.cg()));
+        } else {
+            RAD_ISSUE_N(c, op_gnorm, n,
+                        brow_slice(w.o.x, r0, n, v_dim),
+                        bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
+                        RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
+            q_o.step(c, T, r0, n);
+        }
     }
     out.step(c, w.o, w.h.x, T, r0, n);
 }
@@ -958,12 +991,21 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             RAD_ISSUE_N(c, op_kkt, n,
                         brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
                         praw(cu, RAD_I32, 2), brows(w.kkt, T));
-            RAD_ISSUE_N(c, op_scan, n,
-                        brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
-                        brows(w.gdec, T), brows(w.beta, T),
-                        kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
-                        brows(w.o.x, T), kv_cache(kv_state, layer),
-                        praw2(st_idx, RAD_I32, 1, st_w));
+            if (op_scan_gnorm_had)
+                RAD_ISSUE_N(c, op_scan_gnorm_had, n,
+                            brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                            brows(w.gdec, T), brows(w.beta, T),
+                            kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+                            bcol(w.in.x, conv_dim, v_dim, T), RAD_W(w_out_norm),
+                            brows(w.o.cq(), T), brows(w.o.cs(), T),
+                            kv_cache(kv_state, layer), praw2(st_idx, RAD_I32, 1, st_w));
+            else
+                RAD_ISSUE_N(c, op_scan, n,
+                            brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                            brows(w.gdec, T), brows(w.beta, T),
+                            kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+                            brows(w.o.x, T), kv_cache(kv_state, layer),
+                            praw2(st_idx, RAD_I32, 1, st_w));
             if (p == 0) {
                 rad_ckpt_snap(c, kv_state, layer);
                 rad_ckpt_snap(c, kv_conv, layer);
@@ -983,30 +1025,43 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE(c, op_kkt,
                   brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
                   praw(batch->cu_seqlens + D, RAD_I32, P + 1), brows(w.kkt, T));
-        RAD_ISSUE(c, op_scan,
-                  brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
-                  brows(w.gdec, T), brows(w.beta, T),
-                  fresh_state ? RAD_NONE : kv_cache(kv_state, layer),
-                  praw(batch->cu_seqlens + D, RAD_I32, P + 1),
-                  brows(w.o.x, T), kv_cache(kv_state, layer),
-                  praw2(st_idx ? st_idx + D * st_w : nullptr, RAD_I32, P, st_w));
+        if (op_scan_gnorm_had)
+            RAD_ISSUE(c, op_scan_gnorm_had,
+                      brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                      brows(w.gdec, T), brows(w.beta, T),
+                      fresh_state ? RAD_NONE : kv_cache(kv_state, layer),
+                      praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                      bcol(w.in.x, conv_dim, v_dim, T), RAD_W(w_out_norm),
+                      brows(w.o.cq(), T), brows(w.o.cs(), T),
+                      kv_cache(kv_state, layer),
+                      praw2(st_idx ? st_idx + D * st_w : nullptr, RAD_I32, P, st_w));
+        else
+            RAD_ISSUE(c, op_scan,
+                      brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                      brows(w.gdec, T), brows(w.beta, T),
+                      fresh_state ? RAD_NONE : kv_cache(kv_state, layer),
+                      praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                      brows(w.o.x, T), kv_cache(kv_state, layer),
+                      praw2(st_idx ? st_idx + D * st_w : nullptr, RAD_I32, P, st_w));
         }
         if (cut) {
             for (int64_t r0 = 0; r0 < T; r0 += pieces->rows) {
                 const int64_t n = T - r0 < pieces->rows ? T - r0 : pieces->rows;
-                if (op_gnorm_had) {
-                    RAD_ISSUE_N(c, op_gnorm_had, n,
-                                brow_slice(w.o.x, r0, n, v_dim),
-                                bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
-                                RAD_W(w_out_norm),
-                                brow_slice(w.o.cq(), r0, n, v_dim),
-                                brow_slice(w.o.cs(), r0, n, v_dim / w.o.cg()));
-                } else {
-                    RAD_ISSUE_N(c, op_gnorm, n,
-                                brow_slice(w.o.x, r0, n, v_dim),
-                                bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
-                                RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
-                    q_o.step(c, T, r0, n);
+                if (!op_scan_gnorm_had) {
+                    if (op_gnorm_had) {
+                        RAD_ISSUE_N(c, op_gnorm_had, n,
+                                    brow_slice(w.o.x, r0, n, v_dim),
+                                    bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
+                                    RAD_W(w_out_norm),
+                                    brow_slice(w.o.cq(), r0, n, v_dim),
+                                    brow_slice(w.o.cs(), r0, n, v_dim / w.o.cg()));
+                    } else {
+                        RAD_ISSUE_N(c, op_gnorm, n,
+                                    brow_slice(w.o.x, r0, n, v_dim),
+                                    bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
+                                    RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
+                        q_o.step(c, T, r0, n);
+                    }
                 }
                 out.step(c, w.o, w.h.x, T, r0, n);
                 if (r0 + n < T) pieces->hand(r0, n);
@@ -1015,22 +1070,24 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         }
         /* Per token, so a row slice over the prefill rows only; the recurrent kernel already
          * gated the decode rows. */
-        if (op_gnorm_had) {
-            RAD_ISSUE_N(c, op_gnorm_had, PT,
-                        brow_slice(w.o.x, DT, PT, v_dim),
-                        bcol_at(w.in.x, DT, in_w, conv_dim, v_dim, PT),
-                        RAD_W(w_out_norm),
-                        brow_slice(w.o.cq(), DT, PT, v_dim),
-                        brow_slice(w.o.cs(), DT, PT, v_dim / w.o.cg()));
-        } else {
-            RAD_ISSUE_N(c, op_gnorm, PT,
-                        brow_slice(w.o.x, DT, PT, v_dim),
-                        bcol_at(w.in.x, DT, in_w, conv_dim, v_dim, PT),
-                        RAD_W(w_out_norm), brow_slice(w.o.x, DT, PT, v_dim));
-            /* Only the prefill rows are quantised here; the decode kernel quantises in its epilogue.
-             * The chunked scan cannot: its workgroup is a chunk, not a row, so it cannot reduce a
-             * row group's amax. */
-            q_o.step(c, T, DT, PT);
+        if (!op_scan_gnorm_had) {
+            if (op_gnorm_had) {
+                RAD_ISSUE_N(c, op_gnorm_had, PT,
+                            brow_slice(w.o.x, DT, PT, v_dim),
+                            bcol_at(w.in.x, DT, in_w, conv_dim, v_dim, PT),
+                            RAD_W(w_out_norm),
+                            brow_slice(w.o.cq(), DT, PT, v_dim),
+                            brow_slice(w.o.cs(), DT, PT, v_dim / w.o.cg()));
+            } else {
+                RAD_ISSUE_N(c, op_gnorm, PT,
+                            brow_slice(w.o.x, DT, PT, v_dim),
+                            bcol_at(w.in.x, DT, in_w, conv_dim, v_dim, PT),
+                            RAD_W(w_out_norm), brow_slice(w.o.x, DT, PT, v_dim));
+                /* Only the prefill rows are quantised here; the decode kernel quantises in its epilogue.
+                 * The chunked scan cannot: its workgroup is a chunk, not a row, so it cannot reduce a
+                 * row group's amax. */
+                q_o.step(c, T, DT, PT);
+            }
         }
     }
 

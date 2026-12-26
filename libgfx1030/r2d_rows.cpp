@@ -1016,6 +1016,10 @@ static const RadConstraint cAttnDenseH512G8[] = {
 static const RadConstraint cGdnChunkScan[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
 };
+static const RadConstraint cGdnChunkScanGnormHad[] = {
+    C_GE("M", 1), C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
+    C_EQ("group", 128), C_IN("act", "silu sigmoid"),
+};
 static const RadConstraint cGdnConvPrep[] = {
     C_EQ("conv_width", 4), C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
 };
@@ -4901,6 +4905,14 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cGdnChunkScan), NOTUNE,
   nullptr, nullptr, r2d_rad_gdn_chunk_scan, r2d_rad_gdn_chunk_scan_scratch },
+
+{ "gdn_chunk_scan_gnorm_had_i8g_k128_v128_c64_bf16", "gdn_chunk_scan_gnorm_had_i8g", "gdn",
+  "gated delta net chunked scan with gated rmsnorm + fwht128 + per-group int8 quant fused in output epilogue",
+  "head_k 128, head_v 128, chunk 64, group 128, silu/sigmoid, varlen",
+  "bf16 q/k/v/A/z, fp32 gate/beta/w, i8 oq + fp32 os; state cache f32 or f16",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGdnChunkScanGnormHad), NOTUNE,
+  nullptr, nullptr, r2d_rad_gdn_chunk_scan_gnorm_had_i8g, r2d_rad_gdn_chunk_scan_scratch },
 
 /* Unvalidated: the DPP row_xmask exchanges in this translation unit (r2d_common.h r2d_xor_lane,
  * used by the conv) are compile-verified only, not measured or correctness-gated. */

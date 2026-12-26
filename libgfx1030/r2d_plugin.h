@@ -558,6 +558,7 @@ int64_t r2d_rad_attn_decode_h256_gqa6_k6v4_scratch(const RadArgs*);
 /* -- gated delta net (r2d_gdn_*.hip) -- */
 int     r2d_rad_gdn_chunk_scan  (const RadArgs*, RadStream);
 int64_t r2d_rad_gdn_chunk_scan_scratch(const RadArgs*);
+int     r2d_rad_gdn_chunk_scan_gnorm_had_i8g(const RadArgs*, RadStream);
 int r2d_rad_gdn_conv_prep       (const RadArgs*, RadStream);
 int r2d_rad_gdn_conv_update     (const RadArgs*, RadStream);
 int r2d_rad_gdn_kkt_solve       (const RadArgs*, RadStream);
