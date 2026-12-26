@@ -4110,6 +4110,12 @@ int Engine::start() {
                      r->device, humanb(got).c_str(), asked.c_str());
     }
     seal_base_weights();
+    if (cfg_.tp > 1) {
+        std::vector<int> devs;
+        devs.reserve(ranks_.size());
+        for (const auto& r : ranks_) devs.push_back(r->device);
+        (void)dev_code_preload(devs.data(), (int)devs.size());
+    }
     /* Bringup done: everything this engine loads is loaded. From here the stuck-exit watchdog
      * treats a device that advances nothing as a hang; before here it treats it as a slow load
      * (device.h's dev_engine_ready). */

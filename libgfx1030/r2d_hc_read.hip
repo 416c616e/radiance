@@ -4010,11 +4010,20 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                 std::unique_lock<std::mutex> cache_lk(cache_inst->mu);
                 auto it = cache_inst->map.find(cache_key);
                 if (it != cache_inst->map.end()) {
-                    pf_Wup_q  = it->second.wup_q;
-                    pf_Wup_s  = it->second.wup_s;
-                    pf_Wdn_q  = it->second.wdn_q;
-                    pf_Wdn_s  = it->second.wdn_s;
-                    cache_hit = true;
+                    bool sync_ok = true;
+                    if (!it->second.host_synced && it->second.first_stream != (void*)st) {
+                        if (hipStreamSynchronize((hipStream_t)it->second.first_stream) == hipSuccess)
+                            it->second.host_synced = true;
+                        else
+                            sync_ok = false;
+                    }
+                    if (sync_ok) {
+                        pf_Wup_q  = it->second.wup_q;
+                        pf_Wup_s  = it->second.wup_s;
+                        pf_Wdn_q  = it->second.wdn_q;
+                        pf_Wdn_s  = it->second.wdn_s;
+                        cache_hit = true;
+                    }
                 } else {
                     size_t woff = 0;
                     const size_t o_wup_q = woff; woff = up256(woff + (size_t)HN * lr);
@@ -4033,14 +4042,14 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                                 float*  wup_s = (float*)(ptr + o_wup_s);
                                 int8_t* wdn_q = (int8_t*)(ptr + o_wdn_q);
                                 float*  wdn_s = (float*)(ptr + o_wdn_s);
-                                /* Decode once on the null stream + sync so all subsequent calls
-                                 * (and any stream / AQL tape) skip launching plane_pair entirely. */
-                                hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, 0>>>(
+                                /* Decode once on `st` (never HIP's null stream 0, which would make ROClr create
+                                 * extra HSA + SDMA queues on gfx1030 and fill all 8/8 HQDs). Same-stream callers
+                                 * are ordered by stream order; cross-stream callers sync `first_stream` once. */
+                                hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
                                     upp, uld, wup_q, wup_s, (int)r2d_hc8::up_group(lr),
                                     dp, dld, wdn_q, wdn_s, (int)r2d_hc8::down_group(HN),
                                     (int)HN, (int)lr, pd, nup_blk, nullptr);
-                                if (hipGetLastError() == hipSuccess &&
-                                    hipDeviceSynchronize() == hipSuccess) {
+                                if (hipGetLastError() == hipSuccess) {
                                     HcWCacheEntry ent{};
                                     ent.dev          = cur_dev;
                                     ent.base         = ptr;
@@ -4051,7 +4060,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                                     ent.done_flag    = nullptr;
                                     ent.bytes        = alloc_bytes;
                                     ent.first_stream = (void*)st;
-                                    ent.host_synced  = true;
+                                    ent.host_synced  = false;
                                     cache_inst->map.emplace(cache_key, ent);
                                     pf_Wup_q  = wup_q;
                                     pf_Wup_s  = wup_s;
