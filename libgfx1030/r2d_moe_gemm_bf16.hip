@@ -104,7 +104,7 @@ __device__ __forceinline__ void mg_gemm_kernel_body(
     uint16_t* __restrict__ Y,
     uint32_t T, uint32_t N, uint32_t K, uint32_t n_expert, uint32_t top_k, uint32_t a_sorted,
     uint32_t a_ld, uint32_t w_ld, uint32_t y_ld,
-    const uint32_t* __restrict__ map) {
+    const uint32_t* __restrict__ map, uint32_t col_off = 0) {
     constexpr uint32_t FM = MT * 16, FN = NTL * 16;
     constexpr uint32_t NTHR = WGM * WGN * kMgWave;
     constexpr uint32_t WM = MT / WGM, WN = NTL / WGN;
@@ -253,7 +253,7 @@ __device__ __forceinline__ void mg_gemm_kernel_body(
                 if (c >= FN * kCPR) continue;
                 const uint32_t r = c / kCPR, kk = (c % kCPR) * 8;
                 bok[p] = (n0 + r) < N;
-                bpre[p] = *(const r2d_u32x4*)(Wp + (size_t)(bok[p] ? n0 + r : N - 1) * w_ld +
+                bpre[p] = *(const r2d_u32x4*)(Wp + (size_t)(col_off + (bok[p] ? n0 + r : N - 1)) * w_ld +
                                                k0 + kk);
             }
         };
@@ -333,10 +333,11 @@ __global__ __launch_bounds__(WGM * WGN * kMgWave) void mg_gemm_kernel(
     uint16_t* __restrict__ Y,
     uint32_t T, uint32_t N, uint32_t K, uint32_t n_expert, uint32_t top_k, uint32_t a_sorted,
     uint32_t a_ld, uint32_t w_ld, uint32_t y_ld,
-    const uint32_t* __restrict__ map) {
+    const uint32_t* __restrict__ map, uint32_t col_off = 0) {
     if (CH::on) r2d_chain_wait();
     mg_gemm_kernel_body<MT, NTL, WGM, WGN, ES, AL, SK>(
-        A, Wt, w_s0, sorted, off, Y, T, N, K, n_expert, top_k, a_sorted, a_ld, w_ld, y_ld, map);
+        A, Wt, w_s0, sorted, off, Y, T, N, K, n_expert, top_k, a_sorted, a_ld, w_ld, y_ld, map,
+        col_off);
     if (CH::on) r2d_chain_done();
 }
 
@@ -346,7 +347,7 @@ __device__ __forceinline__ void mg_dec_small_exp_body(
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
     uint16_t* __restrict__ Y,
     uint32_t T, uint32_t N, uint32_t K, uint32_t n_expert, uint32_t top_k, uint32_t a_sorted,
-    uint32_t a_ld, uint32_t w_ld, uint32_t y_ld) {
+    uint32_t a_ld, uint32_t w_ld, uint32_t y_ld, uint32_t col_off = 0) {
     (void)N;
     const uint32_t tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
     const uint32_t col = blockIdx.x * WPB + wave;
@@ -362,7 +363,7 @@ __device__ __forceinline__ void mg_dec_small_exp_body(
     uint32_t r1 = (uint32_t)off[e + 1];
     if (r1 > live) r1 = live;
     if (r0 >= r1) return;
-    const uint16_t* wrow = (const uint16_t*)mg_wtab_at(Wt, w_s0, e) + (size_t)col * w_ld;
+    const uint16_t* wrow = (const uint16_t*)mg_wtab_at(Wt, w_s0, e) + (size_t)(col_off + col) * w_ld;
     for (uint32_t rb = r0; rb < r1; rb += RBLK) {
         const uint32_t rlim = (r1 - rb < RBLK) ? (r1 - rb) : RBLK;
         int32_t tok[RBLK];
@@ -409,10 +410,10 @@ __global__ __launch_bounds__(WPB * kMgWave) void mg_dec_small_exp_kernel(
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
     uint16_t* __restrict__ Y,
     uint32_t T, uint32_t N, uint32_t K, uint32_t n_expert, uint32_t top_k, uint32_t a_sorted,
-    uint32_t a_ld, uint32_t w_ld, uint32_t y_ld) {
+    uint32_t a_ld, uint32_t w_ld, uint32_t y_ld, uint32_t col_off = 0) {
     if (CH::on) r2d_chain_wait();
     mg_dec_small_exp_body<WPB, RBLK>(
-        A, Wt, w_s0, sorted, off, Y, T, N, K, n_expert, top_k, a_sorted, a_ld, w_ld, y_ld);
+        A, Wt, w_s0, sorted, off, Y, T, N, K, n_expert, top_k, a_sorted, a_ld, w_ld, y_ld, col_off);
     if (CH::on) r2d_chain_done();
 }
 
@@ -592,13 +593,21 @@ extern "C" int r2d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
     const long long n_expert = r2d_geti_or(a, "n_expert", 0);
     const long long top_k = r2d_geti_or(a, "top_k", 0);
     if (N <= 0 || K <= 0 || n_expert <= 0 || top_k <= 0) return R2D_NO(RAD_E_SHAPE);
+    const long long col_off = r2d_geti_or(a, "col_off", 0);
+    const long long col_n   = r2d_geti_or(a, "col_n", 0);
+    if (col_off < 0 || col_n < 0) return R2D_NO(RAD_E_SHAPE);
+    const bool stripped = (col_n > 0 || col_off != 0);
+    if (stripped && (col_n <= 0 || col_off % 64 != 0 || col_n % 64 != 0 ||
+                     col_n > N || col_off > N - col_n))
+        return R2D_NO(RAD_E_SHAPE);
+    const long long N_out = stripped ? col_n : N;
     /* Column tiles are 64 wide and all weight; a K pass is 64 deep. */
     if (N % 64 || K % (long long)kMgBK) return R2D_NO(RAD_E_SHAPE);
     if (A->dtype != RAD_BF16 || Y->dtype != RAD_BF16) return R2D_NO(RAD_E_DTYPE);
     if (sorted->dtype != RAD_I32 || off->dtype != RAD_I32) return R2D_NO(RAD_E_DTYPE);
 
     long long T = 0;
-    const long long y_ld = r2d_rows_pitch(Y, N, &T);
+    const long long y_ld = r2d_rows_pitch(Y, N_out, &T);
     if (y_ld < 0 || T <= 0) return R2D_NO(RAD_E_STRIDE);
     long long M = 0;
     const long long a_ld = r2d_rows_pitch(A, K, &M);
@@ -618,23 +627,23 @@ extern "C" int r2d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
     if (rc != RAD_OK) return rc;
     if (w_ld % 8 || w_s0 % 16) return R2D_NO(RAD_E_STRIDE);
 
-    const uint32_t ny = (uint32_t)(N / 64);
+    const uint32_t ny = (uint32_t)(N_out / 64);
     const bool chain = r2d_geti_or(a, "chain", 0) != 0 && (T <= 256 || mg_decode_band(T, n_expert));
     if (n_expert <= 8 && T <= 256) {
-        const dim3 g((unsigned)(N / 4), (unsigned)(n_expert + 1));
+        const dim3 g((unsigned)(N_out / 4), (unsigned)(n_expert + 1));
         emit_rc = chain
             ? R2D_EMIT(stream, (mg_dec_small_exp_kernel<4, 4, r4dchain>), g, dim3(4 * kMgWave), 0,
                        (const uint16_t*)A->data, tab, w_s0,
                        (const int32_t*)sorted->data, (const int32_t*)off->data,
-                       (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N, (uint32_t)K,
+                       (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N_out, (uint32_t)K,
                        (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)(a_sorted ? 1 : 0),
-                       (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld)
+                       (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld, (uint32_t)col_off)
             : R2D_EMIT(stream, (mg_dec_small_exp_kernel<4, 4, R2dUnchained>), g, dim3(4 * kMgWave), 0,
                        (const uint16_t*)A->data, tab, w_s0,
                        (const int32_t*)sorted->data, (const int32_t*)off->data,
-                       (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N, (uint32_t)K,
+                       (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N_out, (uint32_t)K,
                        (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)(a_sorted ? 1 : 0),
-                       (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld);
+                       (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld, (uint32_t)col_off);
     } else if (mg_decode_band(T, n_expert)) {
         const unsigned tiles = (unsigned)((T + 15) / 16);
         emit_rc = chain
@@ -642,24 +651,24 @@ extern "C" int r2d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
                        dim3(tiles * 16u, ny), dim3(4 * kMgWave), 0,
                        (const uint16_t*)A->data, tab, w_s0,
                        (const int32_t*)sorted->data, (const int32_t*)off->data,
-                       (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N, (uint32_t)K,
+                       (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N_out, (uint32_t)K,
                        (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)(a_sorted ? 1 : 0),
-                       (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld, nullptr)
+                       (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld, nullptr, (uint32_t)col_off)
             : R2D_EMIT(stream, (mg_gemm_kernel<1, 4, 1, 4, true>),
                        dim3(tiles * 16u, ny), dim3(4 * kMgWave), 0,
                        (const uint16_t*)A->data, tab, w_s0,
                        (const int32_t*)sorted->data, (const int32_t*)off->data,
-                       (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N, (uint32_t)K,
+                       (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N_out, (uint32_t)K,
                        (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)(a_sorted ? 1 : 0),
-                       (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld, nullptr);
+                       (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld, nullptr, (uint32_t)col_off);
     } else {
         const long long cap = mg_blockmap_cap(T, n_expert, kMgPrefillRows);
         uint32_t* map = (g_form != 3 && n_expert <= (long long)kMgMaxExpert && a->scratch &&
                          a->scratch_bytes >= mg_blockmap_bytes(cap))
                             ? (uint32_t*)a->scratch : nullptr;
         /* The 128-column, eight-wave tile wherever the width allows. */
-        const bool wide_n = N % kMgPrefillCols == 0;
-        const unsigned nyw = (unsigned)(N / kMgPrefillCols);
+        const bool wide_n = N_out % kMgPrefillCols == 0;
+        const unsigned nyw = (unsigned)(N_out / kMgPrefillCols);
         const unsigned gx = map ? (unsigned)cap : (unsigned)((T + kMgPrefillRows - 1) / kMgPrefillRows);
         /* Prefill path stays unchained so blocks never spin resident on r2d_chain_wait(). */
         if (map) {
@@ -674,9 +683,10 @@ extern "C" int r2d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
                  dim3(gx, NYG_), dim3(2 * WGN_ * kMgWave), 0,                                    \
                  (const uint16_t*)A->data, tab, w_s0,                                            \
                  (const int32_t*)sorted->data, (const int32_t*)off->data,                        \
-                 (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N, (uint32_t)K,                      \
+                 (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N_out, (uint32_t)K,                  \
                  (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)(a_sorted ? 1 : 0),              \
-                 (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld, (const uint32_t*)map)
+                 (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld, (const uint32_t*)map,           \
+                 (uint32_t)col_off)
         if (map)  emit_rc = wide_n ? R2D_MOE16(true, kMgPrefillCols / 16, 4, nyw, R2dUnchained)
                                    : R2D_MOE16(true, 4, 2, ny, R2dUnchained);
         else      emit_rc = wide_n ? R2D_MOE16(false, kMgPrefillCols / 16, 4, nyw, R2dUnchained)

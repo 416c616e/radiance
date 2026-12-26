@@ -335,7 +335,7 @@ struct Model {
     rad_buf  b_sp_x = 0, b_sp_q8 = 0, b_sp_s8 = 0, b_sp_sg = 0;
     rad_buf  b_sp_ab = 0, b_sp_eids = 0, b_sp_ew = 0, b_sp_k = 0;
     rad_op   op_rs_ov = 0, op_rs_fast = 0;
-    rad_op   op_ag_moe = 0, op_ag_moe_prot = 0, op_ag_gdn = 0;
+    rad_op   op_ag_moe = 0, op_ag_moe_prot = 0, op_ag_x = 0, op_ag_gdn = 0;
     rad_op   op_ag_qsa = 0, op_ag_qsa_fast = 0;
     rad_op   op_ag_qsa_sel = 0, op_ag_qsa_sel_fast = 0, op_ag_h = 0;
     rad_buf  b_ple_halo = 0;
@@ -2327,6 +2327,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               {m.b_sp_q8, m.b_sp_s8, m.b_sp_eids, m.b_sp_ew, m.b_sp_sg, m.b_sp_x},
                               {m.a_x.q8, m.a_x.s8, m.b_eids, m.b_ew, m.b_sgate, m.a_x.x});
 
+        m.op_ag_x = rw(b, RAD_OP_OPT(b, "all_gather_pack",
+                                     RAD_PARAMS(RAD_INT("world_size", 4),
+                                                RAD_RANGE("numel", 16, ag_hi),
+                                                RAD_STR("dtype", "bf16"),
+                                                RAD_INT("n_seg", 1),
+                                                RAD_INT("overlap", 1),
+                                                RAD_INT("n0", g.n_embd), RAD_STR("d0", "bf16")),
+                                     nullptr, 0),
+                       {m.b_sp_x}, {m.a_x.x});
+
         m.op_ag_gdn = rw(b, RAD_OP_OPT(b, "all_gather_pack",
                                        RAD_PARAMS(RAD_INT("world_size", 4),
                                                   RAD_RANGE("numel", 16, ag_hi),
@@ -2962,6 +2972,12 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                         brow_slice(m.b_sp_sg,   q, s, 1),  brow_slice(m.b_sgate, r, nn, 1));
         }
     };
+    auto issue_ag_x = [&](int64_t p) {
+        const int64_t s = sr(p), q = sp0(p), r = r0(p), nn = rn_pad(p);
+        const int64_t ne = g.n_embd;
+        RAD_ISSUE_N(c, m.op_ag_x, s * ne,
+                    brow_slice(m.b_sp_x, q, s, ne), brow_slice(m.a_x.x, r, nn, ne));
+    };
     auto issue_ag_h = [&](int64_t p) {
         const int64_t HN = m.hccfg.hc * g.n_embd;
         const int64_t s = sr(p), r = r0(p), nn = rn_pad(p), r_h = rp(p);
@@ -2972,7 +2988,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         return m.full_moe_pipe && T <= m.moecfg.rows && R > 0 && R < T &&
                ly.mlp.gfold && ly.mlp.op_scale_rows &&
                !ly.mlp.sh_gate_up.reads_x &&
-               ly.mlp.prot.empty() && ly.mlp.dn_strip_ok &&
+               (ly.mlp.dn_strip_ok || (ly.mlp.op_scatter_strip && ly.mlp.op_gather_inv_full)) &&
+               !ly.mlp.op_gu_gated && !ly.mlp.op_gu_relu2_fp8 &&
                !ly.mlp.op_combine && !ly.mlp.op_moe_ar && !ly.mlp.op_shared_ar &&
                !ly.mlp.op_add && !ly.mlp.op_dn_bias && !ly.mlp.op_gu_bias &&
                !ly.mlp.op_hq && !ly.mlp.act_bf16() && !ly.mlp.c.cyclic6 &&
@@ -3370,18 +3387,30 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     wait1();
                     on1(true, [&] { issue_rs(1); });
                 }
+                const bool full_m = can_full_moe(l);
+                const bool defer_x = full_m && need_x && l.mlp.op_pgu != 0 && m.op_ag_x != 0;
+                const bool ag_x_now = need_x && !defer_x;
                 l.hc_ffn.wread_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
                 l.mlp.route_sp(c, m.b_sp_x, sp0(0), sr(0), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
                 wait1();
-                on1(true, [&] { issue_ag_moe(0, need_x); });
+                on1(true, [&] { issue_ag_moe(0, ag_x_now); });
                 l.hc_ffn.wread_sp(c, rp(1), sr(1), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(1));
                 l.mlp.route_sp(c, m.b_sp_x, sp0(1), sr(1), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
                 wait1();
-                on1(true, [&] { issue_ag_moe(1, need_x); });
-                if (can_full_moe(l)) {
+                on1(true, [&] { issue_ag_moe(1, ag_x_now); });
+                if (full_m) {
                     l.mlp.shared_pass(c, T, r0(0), rn(0), /*gate_done=*/true, /*add_to_x=*/false);
                     wait1();
-                    l.mlp.pass_routed_split(c, T, R);
+                    if (defer_x) {
+                        on1(false, [&] {
+                            issue_ag_x(0);
+                            issue_ag_x(1);
+                        });
+                    }
+                    void (*wait_x_fn)(void*) = [](void* u) { rad_lane_join((RadCtx*)u, 1, 0); };
+                    l.mlp.pass_routed_split(c, T, R,
+                                            defer_x ? wait_x_fn : nullptr,
+                                            defer_x ? (void*)c : nullptr);
                     l.mlp.route_report(c);
                     on1(true, [&] { issue_rs(0); });
                     l.mlp.shared_pass(c, T, r0(1), rn(1), /*gate_done=*/true, /*add_to_x=*/true);
