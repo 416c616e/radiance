@@ -985,6 +985,20 @@ extern "C" int r2d_shape_gdn_gated_rmsnorm(const RadParam* p, int n_p, int opera
     R2D_PICK(l);
 }
 
+extern "C" int r2d_shape_gdn_gated_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                         RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t ch = pi(p, n_p, "channels");
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M, ch),
+        opd((uint32_t)RAD_BF16, M, ch),
+        opd((uint32_t)RAD_F32,  ch),
+        opd((uint32_t)RAD_I8,   M, ch),
+        opd((uint32_t)RAD_F32,  M, 1),
+    };
+    R2D_PICK(l);
+}
+
 /* ==========================================================================================
  * Collectives (shims in r2d_ar_entry.hip).
  *
@@ -1214,16 +1228,19 @@ extern "C" int r2d_shape_gemm_nt_q_gated(const RadParam* p, int n_p, int operand
     const int64_t K = pi(p, n_p, "K");
     const int64_t g = pi(p, n_p, "group", R2D_FP8_BLOCK);
     const char* q = r2d_pgets(p, n_p, "dtype");
-    if (!q || std::strcmp(q, "fp8a8") || g != R2D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
+    if (!q || (std::strcmp(q, "fp8a8") && std::strcmp(q, "i8a8h")) || g != R2D_FP8_BLOCK)
+        return RAD_E_UNSUPPORTED;
     if (N <= 0 || N % 2 || K <= 0) return RAD_E_UNSUPPORTED;
+    const bool i8h = std::strcmp(q, "i8a8h") == 0;
+    const uint32_t dt_q = i8h ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3;
     const int64_t nout = N / 2;
     const int64_t kb = (K + g - 1) / g;
     const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_F8E4M3, M, K),
+        opd(dt_q, M, K),
         opd((uint32_t)RAD_F32, M, kb),
-        opd((uint32_t)RAD_F8E4M3, N, K),
-        opd((uint32_t)RAD_BF16, (N + g - 1) / g, kb),
-        opd((uint32_t)RAD_F8E4M3, M, nout),
+        opd(dt_q, N, K),
+        opd((uint32_t)RAD_BF16, i8h ? N : (N + g - 1) / g, kb),
+        opd(dt_q, M, nout),
         opd((uint32_t)RAD_F32, M, (nout + g - 1) / g),
         opd((uint32_t)RAD_BF16, M, nout),
     };
@@ -1295,6 +1312,25 @@ extern "C" int r2d_shape_router_topk_scatter(const RadParam* p, int n_p, int ope
 }
 /* The router's gemm_nt before router_topk_scatter, plus the shared gate's gemm_nt at N = 1: the
  * three lists, with `logits` named once as the GEMM's output. */
+extern "C" int r2d_shape_router_gemm_topk(const RadParam* p, int n_p, int operand,
+                                          RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t K  = pi(p, n_p, "K");
+    const int64_t ne = pi(p, n_p, "n_expert");
+    const int64_t k  = pi(p, n_p, "top_k");
+    if (M <= 0 || ne <= 0 || ne > 512 || k <= 0 || k > ne || k > 32 || K <= 0 || (K % 64) != 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, K),
+        opd(D, ne, K),
+        opd(D, 1, K),
+        opd((uint32_t)RAD_I32, M, k),
+        opd(D, M, k),
+        opd(D, M, 1),
+    };
+    R2D_PICK(l);
+}
 extern "C" int r2d_shape_router_gemm_topk_scatter(const RadParam* p, int n_p, int operand,
                                                   RadOpdDesc* out) {
     const int64_t M  = pi(p, n_p, "M");

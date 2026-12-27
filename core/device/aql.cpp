@@ -212,6 +212,7 @@ struct Module {
     hsa_executable_t exec[kMaxDevices] = {};              /* guarded by dev_mu[ord] */
     hsa_code_object_reader_t reader[kMaxDevices] = {};    /* must outlive its executable */
     bool        loaded[kMaxDevices] = {};
+    bool        mapped = true;                            /* guarded by reg().mu */
     std::string load_err[kMaxDevices];
 };
 
@@ -6189,6 +6190,46 @@ int a_code_runs(size_t from, size_t to, int device, char* why, int cap) {
     return 1;
 }
 
+/* Eagerly load and freeze every registered code module onto `cards[0..n)` while idle so a live
+ * multi-GPU collective never stalls waiting for another rank's lazy hsa_executable_freeze(). */
+int a_code_preload(const int* cards, int n) {
+    if (!cards || n <= 0) return RAD_OK;
+    std::vector<Module*> mods;
+    {
+        Registry& r = reg();
+        std::lock_guard<std::mutex> lk(r.mu);
+        for (Module* m : r.order)
+            if (m && m->mapped) mods.push_back(m);
+    }
+    const uint64_t t0 = rad_mono_ns();
+    int loaded = 0;
+    for (int i = 0; i < n; ++i) {
+        const int ord = cards[i];
+        if (ord < 0 || (size_t)ord >= G().dev.size()) continue;
+        const Dev& d = G().dev[(size_t)ord];
+        for (Module* m : mods) {
+            std::lock_guard<std::mutex> lk(m->dev_mu[ord]);
+            if (m->loaded[ord]) continue;
+            const void* co = nullptr;
+            size_t size = 0;
+            std::string err;
+            if (!bundle_code_object(m->bundle, d.isas, &co, &size, &err)) continue;
+            if (!module_load(m, ord, co, size, &err)) {
+                RAD_WARN("device %d: eager code preload stopped (%zu B): %s", ord, size,
+                         err.c_str());
+                m->loaded[ord] = false;
+                m->load_err[ord].clear();
+                break;
+            }
+            ++loaded;
+        }
+    }
+    if (loaded > 0)
+        RAD_INFO("device: preloaded %d code module(s) across %d card(s) in %.1f ms", loaded, n,
+                 (double)(rad_mono_ns() - t0) / 1e6);
+    return RAD_OK;
+}
+
 DeviceBackend g_aql;
 
 }  // namespace
@@ -6457,6 +6498,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.tape_record = a_tape_record;
         g_aql.code_mark = a_code_mark;
         g_aql.code_runs = a_code_runs;
+        g_aql.code_preload = a_code_preload;
         g_aql.tape_set_overlap = a_tape_set_overlap;
         g_aql.tape_destroy = a_tape_destroy;
         g_aql.stream_gate = a_stream_gate;
@@ -6522,7 +6564,10 @@ void** __hipRegisterFatBinary(const void* data) {
          * then names a new fat binary, and the old record's code object points into an unmapped
          * image. Records are never freed (see __hipUnregisterFatBinary), so the old one is
          * abandoned. */
-        if (!m || m->bundle != w->binary) m = new Module();
+        if (!m || m->bundle != w->binary) {
+            if (m) m->mapped = false;
+            m = new Module();
+        }
         m->bundle = w->binary;
         r.order.push_back(m);
     }
@@ -6596,7 +6641,17 @@ void __hipRegisterTexture(void** modules, void* var, char* host_var, char* devic
 void __hipUnregisterFatBinary(void** modules) {
     /* Unregistration cannot prove that launches have drained. Only idle-card cleanup can
      * release executables and kernel records. Never forward a synthetic handle to HIP. */
-    if (!is_synthetic_handle(modules) && real().unreg_fat) real().unreg_fat(modules);
+    bool synthetic = false;
+    {
+        Registry& r = reg();
+        std::lock_guard<std::mutex> lk(r.mu);
+        auto it = r.by_handle.find(modules);
+        if (it != r.by_handle.end()) {
+            it->second->mapped = false;
+            synthetic = it->second->synthetic;
+        }
+    }
+    if (!synthetic && real().unreg_fat) real().unreg_fat(modules);
 }
 
 hipError_t hipLaunchKernel(const void* f, dim3 g, dim3 b, void** args, size_t shm, hipStream_t st) {
