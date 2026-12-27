@@ -29052,8 +29052,10 @@ static void bf16_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int ite
 /* gemm_w2a8_nt against the planes' meaning, mostly its GEMV form (M <= 8,
  * r2d_gemm_w2a8_gemv_kernel; M 16 takes the tiled WMMA form): 2-bit codes with an f16 scale and a
  * u8 zero per 128 of K (asym_planes), placed by the row's own w2a8 hooks, and int8 activations
- * with a per-row scale and per-group sums, in quant_act_i8's step order. K 128, 640 and 2048 give
- * one group, a part-filled batch of the GEMV's eight-group loads and two whole batches; N 400
+ * with a per-row scale and per-group sums, in quant_act_i8's step order. The GEMV loads K in
+ * batches of 8 groups (M 1-4) or 2 (M 5-8): K 128 (one group), 640 (5 groups) and 2816 (22 groups,
+ * Gemma 4's draft head) end on a part-filled batch at M 1-4, 128 and 640 also at M 5-8, and 2048
+ * (16 groups) is whole batches at every M; N 400
  * leaves idle threads in the GEMV's last workgroup; M 5 and 8 (the MT 8 form) stage the
  * activations in LDS. Checked as a whole (rel_l2) and per output. */
 static void w2a8_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K) {
@@ -29147,7 +29149,8 @@ static void w2a8_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K) {
             const double d = (double)h_bf16(hy[(size_t)(i * N + n)]) - acc;
             num += d * d;
             den += acc * acc;
-            /* bf16 output: 2^-8 relative, plus a small floor for outputs near zero. */
+            /* bf16 output: 8e-3 relative (about 2^-7, four bf16 half-ulps), plus a small floor for
+             * outputs near zero. */
             if (std::fabs(d) > 8e-3 * std::fabs(acc) + 1e-3) ++bad;
         }
     const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
@@ -44633,7 +44636,7 @@ static void device_phase(const Plugin& pl) {
         w4a8_w8a8_e2e_rmsnorm_quant_i8(pl, "gemm_w8a8_tiled",   "w8a8", 137, 256, 512);
         gemm_case(pl, "gemm_w2a8_nt",        "w2a8",    M, N, K, RAD_I8,  1, 1, 0, N*K/4, N*(K/128)*4);
         for (const int64_t gm : { 1, 2, 3, 4, 5, 8, 16 })
-            for (const int64_t gk : { 128, 640, 2048 }) w2a8_numeric(pl, gm, 400, gk);
+            for (const int64_t gk : { 128, 640, 2048, 2816 }) w2a8_numeric(pl, gm, 400, gk);
         gemm_case(pl, "gemm_mxfp4a8_nt_m64", "mxfp4a8", M, N, K, RAD_F8E4M3, 1, 0, 1, N*K/2, (K/32)*N);
         gemm_case(pl, "gemm_mxfp4a8_tiled",  "mxfp4a8", 256, 256, K, RAD_F8E4M3, 1, 0, 1, 256*K/2, (K/32)*256);
         /* The skinny row first (validating the check), then the tiled row at both widths, ragged
