@@ -39,27 +39,19 @@ constexpr int kThreads = 256;
 template <typename E>
 __device__ __forceinline__ void qsa_tail_store_body(QSA_TAIL_STORE_PARAMS) {
 
-    const int t = (int)blockIdx.x;
-    if (t >= T) return;
-
-    /* This token's sequence, by a linear scan in every thread (cheaper than LDS plus a barrier). */
-    int s = -1;
-    for (int i = 0; i < seqs; ++i)
-        if (t >= cu[i] && t < cu[i + 1]) { s = i; break; }
-    if (s < 0) return;
-
-    /* Only the last `ring` tokens of this sequence's chunk -- see the header. */
-    if (t < cu[s + 1] - ring) return;
-
-    /* Column 0 is the committed slot; -1 marks a sequence with no state. A slot past the
-     * state plane's would write past its allocation. */
-    const int si = sidx[(size_t)s * sidx_ld];
-    if (si < 0 || si >= slots) return;
-
-    const int row = pos[t] % ring;
-    const size_t src = (size_t)t * k_ld;
-    const size_t dst = (size_t)si * s_slot + (size_t)row * s_row;
-    for (int d = (int)threadIdx.x; d < n; d += kThreads) state[dst + d] = k[src + d];
+    for (int s = (int)blockIdx.y; s < seqs; s += (int)gridDim.y) {
+        const int t0 = cu[s], t1 = cu[s + 1];
+        const int si = sidx[(size_t)s * sidx_ld];
+        if (si < 0 || si >= slots) continue;
+        for (int r = (int)blockIdx.x; r < ring; r += (int)gridDim.x) {
+            const int t = t1 - 1 - r;
+            if (t < t0 || t >= T) continue;
+            const int row = pos[t] % ring;
+            const size_t src = (size_t)t * k_ld;
+            const size_t dst = (size_t)si * s_slot + (size_t)row * s_row;
+            for (int d = (int)threadIdx.x; d < n; d += (int)blockDim.x) state[dst + d] = k[src + d];
+        }
+    }
 }
 
 /* The kernel around the body, whose blocks and threads return where their work ends: CH `r4dchain`
@@ -91,9 +83,12 @@ static int gen_qsa_tail_store_bf16_emit(long k, long pos, long cu, long sidx, lo
     if (!k_ld) k_ld = n;
     if (!s_row) s_row = n;
     if (!sidx_ld) sidx_ld = 1;
+    const unsigned gx = (unsigned)(ring < 65535 ? ring : 65535);
+    const unsigned gy = (unsigned)(seqs < 65535 ? seqs : 65535);
+    const unsigned thr = (unsigned)(n <= 128 ? 128 : kThreads);
     /* Each form named at its own launch: a test reads the kernel a launch site names. */
 #define GEN_QTAIL(CH_, E_)                                                                      \
-    GEN_EMIT(stream, (qsa_tail_store_kernel<CH_, E_>), dim3((unsigned)T), dim3(kThreads), 0,    \
+    GEN_EMIT(stream, (qsa_tail_store_kernel<CH_, E_>), dim3(gx, gy), dim3(thr), 0,              \
              (const E_*)k, (const int32_t*)pos, (const int32_t*)cu, (const int32_t*)sidx,       \
              (E_*)state, T, n, ring, seqs, slots, k_ld, s_slot, s_row, sidx_ld)
     const int rc = wide ? (chain ? GEN_QTAIL(r4dchain, uint32_t) : GEN_QTAIL(GenUnchained, uint32_t))
