@@ -6930,10 +6930,43 @@ TEST(the_hybrid_takes_a_long_lookup_match_over_the_heads_proposal) {
     CHECK_EQ(n.sch.set_draft_hybrid(1), 0);
 }
 
+namespace {
+/* After the prefill of a prompt ending "A, 2000..2003" where A = 11..18 and 2000.. followed A
+ * earlier: two lookup proposals (the long match continues 2000..) are verified and come true,
+ * then a unique bonus 5000 ends the match, and a head step leaves the text ending 11, 12, 13. The
+ * sequence's lookup now has a record on this text (lookup.h), which a hold for a match the commit
+ * might create asks for. */
+void earn_lookup_record(Fixture& f, uint64_t id) {
+    CHECK_OK(f.commit(2004));
+    /* The head proposes too (wrong), so these are the hybrid's choice, not lookup alone. */
+    CHECK_OK(f.set_draft(id, { 9, 9, 9, 9 }));
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE(f.sch.plan().e.front().ngram);
+    REQUIRE(f.sch.plan().e.front().draft[0] == 2005);
+    CHECK_OK(f.commit(2009, 0, [](const StepEntry& e) { return e.n_spec; }));
+    CHECK_OK(f.set_draft(id, { 9, 9, 9, 9 }));
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE(f.sch.plan().e.front().ngram);
+    CHECK_OK(f.commit(5000, 0, [](const StepEntry& e) { return e.n_spec; }));
+    CHECK_OK(f.set_draft(id, { 11, 12, 90, 91 }));
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE(!f.sch.plan().e.front().ngram);
+    CHECK_OK(f.commit(13, 0, [](const StepEntry&) { return 2; }));
+}
+std::vector<int32_t> prompt_with_record() {
+    std::vector<int32_t> p = { 11, 12, 13, 14, 15, 16, 17, 18 };
+    for (int i = 0; i < 24; ++i) p.push_back(2000 + i);
+    for (int i = 0; i < 8; ++i) p.push_back(11 + i);
+    for (int i = 0; i < 4; ++i) p.push_back(2000 + i);
+    return p;
+}
+}  /* namespace */
+
 /* A long lookup match that only appears after the step in flight commits: its last tokens are
  * a prefix of the current draft plus the target's bonus token. A step issued ahead cannot know
  * which proposal (the head's drafts or the lookup's whole window) the next plan will verify, and
- * the verify width changes the step's logits; so ahead is held back until that commit. */
+ * the verify width changes the step's logits; so ahead is held back until that commit, once the
+ * lookup has a record on this text that beats the head's. Without a record it issues ahead. */
 TEST(the_hybrid_holds_ahead_when_the_step_in_flight_can_create_the_match) {
     auto setup = [](Fixture& f) {
         adaptive_fixture(f, 4);
@@ -6960,11 +6993,28 @@ TEST(the_hybrid_holds_ahead_when_the_step_in_flight_can_create_the_match) {
     };
 
     {
+        /* No record yet: the lookup's prior alone does not hold the step back. */
         Fixture f;
         setup(f);
         const uint64_t id = add_prompt(f);
+        f.step_req();
+        f.commit(13);
+        CHECK_OK(f.set_draft(id, { 14, 15, 16, 17 }));
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK(f.sch.step_next() != nullptr);
+    }
+    {
+        Fixture f;
+        setup(f);
+        auto r = std::make_unique<Request>();
+        const uint64_t id = r->id = f.next_id++;
+        r->max_tokens = 64;
+        r->ignore_eos = true;
+        r->speculation_fixed = true;
+        r->prompt = prompt_with_record();
+        CHECK_OK(f.sch.add(std::move(r)));
         f.step_req();                       /* prefill */
-        f.commit(13);                       /* history now ends 11,12,13 */
+        earn_lookup_record(f, id);          /* history now ends 5000,11,12,13 */
         CHECK_OK(f.set_draft(id, { 14, 15, 16, 17 }));
         REQUIRE(f.sch.step() != nullptr);  /* decode step, the head's four drafts */
         const StepEntry& e = f.sch.plan().e.front();
@@ -6983,15 +7033,194 @@ TEST(the_hybrid_holds_ahead_when_the_step_in_flight_can_create_the_match) {
         CHECK_EQ(n.draft[0], 2000);
     }
     {
-        /* A draft that cannot complete the earlier pattern leaves ahead free to issue. */
+        /* A draft that cannot complete the earlier pattern leaves ahead free to issue (with a
+         * lookup record, so may_repeat is what decides). */
         Fixture f;
         setup(f);
-        const uint64_t id = add_prompt(f);
+        auto r = std::make_unique<Request>();
+        const uint64_t id = r->id = f.next_id++;
+        r->max_tokens = 64;
+        r->ignore_eos = true;
+        r->speculation_fixed = true;
+        r->prompt = prompt_with_record();
+        CHECK_OK(f.sch.add(std::move(r)));
         f.step_req();
-        f.commit(13);
+        earn_lookup_record(f, id);
         CHECK_OK(f.set_draft(id, { 99, 98, 97, 96 }));
         REQUIRE(f.sch.step() != nullptr);
         CHECK(f.sch.step_next() != nullptr);
+    }
+}
+
+/* The hybrid against a head that predicts the text well. One sequence whose prompt starts "11..18":
+ * `train` verifies of four unique drafts, each accepting `acc` of them, set the head's own
+ * estimate; then the text repeats the prompt's start. A head whose drafts keep coming true keeps
+ * its proposal over a long lookup match (verifying the lookup's would expect fewer tokens), and a
+ * step that could create such a match still issues ahead. An untrained head (its prior expects
+ * fewer than the lookup's) gives way, and ahead is held, as before. With `record`, the lookup
+ * first earns a record on the text (earn_lookup_record). Under the adaptive window and
+ * under a fixed one (where --draft-depth, not the window, chooses the chain), as served. */
+namespace {
+void hybrid_after_training(Fixture& f, int train, int acc, uint64_t* out, bool adaptive,
+                           bool record = false, int match = 8) {
+    adaptive_fixture(f, 4);
+    if (!adaptive) f.cfg.draft_window = DraftWindow::Fixed;   /* serving's: --draft-depth chooses */
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    CHECK_OK(f.start());
+    CHECK_EQ(f.sch.set_draft_hybrid(1), 1);
+    CHECK_EQ(f.sch.set_draft_hybrid_match(match), match);
+    auto r = std::make_unique<Request>();
+    const uint64_t id = *out = r->id = f.next_id++;
+    r->max_tokens = 512;
+    r->ignore_eos = true;
+    r->speculation_fixed = true;
+    if (record) {
+        r->prompt = prompt_with_record();
+        CHECK_OK(f.sch.add(std::move(r)));
+        f.step_req();                                   /* prefill */
+        earn_lookup_record(f, id);                      /* ends 11, 12, 13 */
+        if (train == 0) return;
+    } else {
+        r->prompt = { 11, 12, 13, 14, 15, 16, 17, 18 };
+        for (int i = 0; i < 24; ++i) r->prompt.push_back(2000 + i);
+        CHECK_OK(f.sch.add(std::move(r)));
+        f.step_req();                                   /* prefill */
+        CHECK_OK(f.commit(3000));
+    }
+    int32_t u = 3001;
+    for (int t = 0; t < train; ++t) {                   /* unique text: no lookup match */
+        CHECK_OK(f.set_draft(id, { u, u + 1, u + 2, u + 3 }));
+        REQUIRE(f.sch.step() != nullptr);
+        REQUIRE(!f.sch.plan().e.front().ngram);
+        CHECK_OK(f.commit(u + 4, 0, [acc](const StepEntry&) { return acc; }));
+        u += 5;
+    }
+    /* The text now ends 11, 12, 13: a short match (three tokens back), the head's step. */
+    CHECK_OK(f.set_draft(id, { 11, 12, 90, 91 }));
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE(!f.sch.plan().e.front().ngram);
+    CHECK_OK(f.commit(13, 0, [](const StepEntry&) { return 2; }));
+}
+}  /* namespace */
+
+TEST(the_hybrid_keeps_a_head_that_predicts_better_than_the_lookup) {
+    for (const int c : { 0, 1, 2, 3 }) {
+        const bool good = c & 1, adaptive = c & 2;
+        Fixture f;
+        uint64_t id = 0;
+        hybrid_after_training(f, good ? 20 : 0, 4, &id, adaptive);
+        REQUIRE(id != 0);
+        /* Accepting 14..17 and the bonus 18 makes the text end 11..18: a long match, which
+         * proposes 2000.. next. */
+        CHECK_OK(f.set_draft(id, { 14, 15, 16, 17 }));
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK(!f.sch.plan().e.front().ngram);
+        CHECK_OK(f.commit(18, 0, [](const StepEntry&) { return 4; }));
+        const int64_t lookups = f.sch.hybrid_lookups();
+        CHECK_OK(f.set_draft(id, { 21, 22, 23, 24 }));
+        REQUIRE(f.sch.step() != nullptr);
+        const StepEntry& e = f.sch.plan().e.front();
+        const int64_t held = f.sch.hybrid_unahead();
+        if (good) {
+            CHECK(!e.ngram);                            /* the head's proposal */
+            CHECK_EQ(e.draft[0], 21);
+            CHECK_EQ(f.sch.hybrid_lookups(), lookups);
+            /* The match is long now, but the head keeps the next proposal too: ahead issues. */
+            CHECK(f.sch.step_next() != nullptr);
+            CHECK_EQ(f.sch.hybrid_unahead(), held);
+        } else {
+            CHECK(e.ngram);                             /* the lookup's */
+            CHECK_EQ(e.draft[0], 2000);
+            CHECK_EQ(f.sch.hybrid_lookups(), lookups + 1);
+            CHECK(f.sch.step_next() == nullptr);
+            CHECK_EQ(f.sch.hybrid_unahead(), held + 1);
+        }
+    }
+}
+
+/* A --draft-hybrid-match below LookupGate's kLongMatch (8): a 4-token match is long to the
+ * hybrid, so its lookup record starts at the long prior and takes the window from an untrained
+ * head, as at 8. */
+TEST(the_hybrid_treats_its_own_threshold_as_a_long_match) {
+    Fixture f;
+    uint64_t id = 0;
+    hybrid_after_training(f, 0, 4, &id, /*adaptive=*/false, /*record=*/false, /*match=*/4);
+    REQUIRE(id != 0);
+    /* Accepting 14 and the bonus 15 makes the text end 11..15: a match five back, past 4. */
+    CHECK_OK(f.set_draft(id, { 14, 90, 91, 92 }));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_OK(f.commit(15, 0, [](const StepEntry&) { return 1; }));
+    CHECK_OK(f.set_draft(id, { 21, 22, 23, 24 }));
+    REQUIRE(f.sch.step() != nullptr);
+    const StepEntry& e = f.sch.plan().e.front();
+    CHECK(e.ngram);
+    CHECK_EQ(e.draft[0], 16);
+}
+
+/* The head's record is a survival curve: positions it has never drafted to cannot expect more
+ * than the last one it has. A head that drafts two and gets only the first accepted (P(both)
+ * near 0) later proposes four at a long match; a lookup whose one proposal missed (about 0.53 a
+ * position, 2.1 over four) beats it (about 1.0 + 0 + 0 + 0), where positions 3 and 4 left at the
+ * 0.8 prior would have kept the head (about 2.6). */
+TEST(the_hybrid_head_record_never_expects_more_at_deeper_positions) {
+    Fixture f;
+    adaptive_fixture(f, 4);
+    f.cfg.draft_window = DraftWindow::Fixed;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    CHECK_OK(f.start());
+    CHECK_EQ(f.sch.set_draft_hybrid(1), 1);
+    CHECK_EQ(f.sch.set_draft_hybrid_match(8), 8);
+    auto r = std::make_unique<Request>();
+    const uint64_t id = r->id = f.next_id++;
+    r->max_tokens = 512;
+    r->ignore_eos = true;
+    r->speculation_fixed = true;
+    r->prompt = prompt_with_record();
+    CHECK_OK(f.sch.add(std::move(r)));
+    f.step_req();
+    CHECK_OK(f.commit(2004));                       /* a long match proposes 2005.. */
+    CHECK_OK(f.set_draft(id, { 9, 9, 9, 9 }));
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE(f.sch.plan().e.front().ngram);
+    CHECK_OK(f.commit(7000));                       /* none accepted: the lookup's one miss */
+    int32_t u = 7001;
+    for (int t = 0; t < 20; ++t) {                  /* two drafts, the first accepted */
+        CHECK_OK(f.set_draft(id, { u, u + 1 }));
+        REQUIRE(f.sch.step() != nullptr);
+        REQUIRE(!f.sch.plan().e.front().ngram);
+        CHECK_OK(f.commit(u + 2, 0, [](const StepEntry&) { return 1; }));
+        u += 3;
+    }
+    for (int32_t t = 11; t <= 18; ++t) {            /* one token a step, no head drafts */
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_OK(f.commit(t));
+    }
+    CHECK_OK(f.set_draft(id, { 21, 22, 23, 24 }));
+    REQUIRE(f.sch.step() != nullptr);
+    const StepEntry& e = f.sch.plan().e.front();
+    CHECK(e.ngram);
+    CHECK_EQ(e.draft[0], 2000);
+}
+
+TEST(the_hybrid_issues_ahead_beside_a_head_that_predicts_better) {
+    for (const int c : { 0, 1, 2, 3 }) {
+        const bool good = c & 1, adaptive = c & 2;
+        Fixture f;
+        uint64_t id = 0;
+        /* Both beside a lookup whose two proposals came true: the head decides. */
+        hybrid_after_training(f, good ? 20 : 0, 4, &id, adaptive, /*record=*/true);
+        REQUIRE(id != 0);
+        /* 14..17 plus the bonus 18 could create the long match at this step's commit. */
+        CHECK_OK(f.set_draft(id, { 14, 15, 16, 17 }));
+        REQUIRE(f.sch.step() != nullptr);
+        const int64_t held = f.sch.hybrid_unahead();
+        if (good) {
+            CHECK(f.sch.step_next() != nullptr);
+            CHECK_EQ(f.sch.hybrid_unahead(), held);
+        } else {
+            CHECK(f.sch.step_next() == nullptr);
+            CHECK_EQ(f.sch.hybrid_unahead(), held + 1);  /* this hold is counted too */
+        }
     }
 }
 
