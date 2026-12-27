@@ -27,6 +27,7 @@ jobs:
       !github.event.pull_request.draft
     runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
+    continue-on-error: true
     permissions:
       contents: read
       pull-requests: write
@@ -34,17 +35,22 @@ jobs:
     steps:
       - name: Sign in to OpenCode
         id: signin
+        shell: bash
         env:
           AUDIENCE: https://opencode.ai/console
         run: |
           set -euo pipefail
-          oidc=$(curl -sSf --oauth2-bearer "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          oidc=$(curl -sSf --max-time 60 --retry 3 --oauth2-bearer "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -r .value)
-          token=$(curl -sSf https://opencode.ai/console/auth/oauth/token \
+          token=$(curl -sSf --max-time 60 --retry 3 https://opencode.ai/console/auth/oauth/token \
             -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
             -d subject_token_type=urn:ietf:params:oauth:token-type:jwt \
             -d client_id=sk_61a865b7-10f8-4e9e-bcdb-56f0b2ebfa47 \
             -d subject_token="$oidc" | jq -r .access_token)
+          if [ -z "$token" ] || [ "$token" = "null" ]; then
+            echo "::error::OpenCode token exchange returned no access_token" >&2
+            exit 1
+          fi
           echo "::add-mask::$token"
           echo "token=$token" >> "$GITHUB_OUTPUT"
 
@@ -52,6 +58,7 @@ jobs:
       # `npm install -g` (done by the OCR action) hits EACCES on /usr/lib.
       # Give npm a runner-owned prefix and put it on PATH for later steps.
       - name: Prepare npm global prefix
+        shell: bash
         run: |
           echo "NPM_CONFIG_PREFIX=$HOME/.npm-global" >> "$GITHUB_ENV"
           echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
