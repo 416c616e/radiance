@@ -9,6 +9,7 @@
 #include "rad_plugin.h"   /* rad_f16_to_f32, for f16 direction rows */
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <cmath>
@@ -145,9 +146,9 @@ namespace {
 struct PackageJson {
     int      first = 0, last = -1;   /* -1: not stated */
     float    scale = 1.0f;
+    bool     has_scale = false;      /* a GLP file's alpha is its own unless this is set */
     CvecMode mode  = CvecMode::Project;
     bool     has_mode  = false;
-    bool     has_scale = false;
     bool     has_range = false;
 };
 
@@ -640,11 +641,12 @@ bool parse_sha256_hex(const GgufFile& f, std::string_view key, std::string* out,
  * package's JSON, or its defaults, and `pj_why` why it was refused ("" when it was not). `upload`
  * adds the checks for bytes an admin request brought: plain-decimal tensor names, and lengths
  * that stay finite in f32. A file the deployment found for itself is read as it always was.
- * Also supports weightle.ss GLP (GGUF Layer Projection) v1..v4 containers (`glp.*` keys). */
+ * Also supports weightle.ss GLP (GGUF Layer Projection) v1..v4 containers (`glp.*` keys). `glp`
+ * is the plugin's RadArchProbe::control_vector_glp: non-null, only GLP fold-site files load. */
 int read_vector(const GgufFile& f, const std::string& path, const PackageJson& pj,
                 const std::string& pj_why, bool upload, const std::string& arch, int64_t n_embd,
                 int64_t n_model_layers, const CvecTune& tune, ControlVector* out,
-                std::string* err) {
+                std::string* err, const char* glp = nullptr, const char* model = nullptr) {
     const auto fail = [err](const std::string& why, int code = RAD_E_INVAL) {
         if (err) *err = why;
         return code;
@@ -656,10 +658,13 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
 
     /* The hint is optional in llama.cpp's generator, but when a file states one it must be this
      * model's architecture: a direction is a basis vector inferred from that architecture's
-     * residual stream, and nothing else. */
+     * residual stream, and nothing else. A GLP file may name it in GLP's words instead: the
+     * plugin's GLP name, alone or followed by a release ("dsv41-flash-1214"). */
     std::string hint;
-    if (f.get_str("controlvector.model_hint", &hint) && !hint.empty() && !arch.empty() &&
-        !arch_hint_compatible(hint, arch))
+    const bool glp_named = glp && f.get_str("controlvector.model_hint", &hint) &&
+                           (hint == glp || hint.rfind(std::string(glp) + "-", 0) == 0);
+    if (!glp_named && f.get_str("controlvector.model_hint", &hint) && !hint.empty() &&
+        !arch.empty() && !arch_hint_compatible(hint, arch))
         return fail("control vector " + path + ": the vector is for architecture '" + hint +
                     "', this container is '" + arch + "' -- a direction from another model's "
                     "residual basis would move hidden states along a meaningless axis");
@@ -1010,6 +1015,29 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
      * carries at scale 1. For GLP files, glp.* keys are authoritative (GLP.md: readers must not
      * treat keys from other namespaces as aliases; absent glp.mode means add). */
     if (!pj_why.empty()) return fail(pj_why);
+    if (glp) {
+        if (!is_glp || glp_hook_point != RAD_GLP_HOOK_HC_FOLD)
+            return fail("control vector " + path +
+                        ": this model applies GLP files at hc_fold_pre_engram only");
+        if (!glp_base_model.empty() && model && *model && arch != model) {
+            const auto key = [](const std::string& s) {
+                std::string k;
+                const size_t sl = s.rfind('/');
+                for (unsigned char ch : s.substr(sl == std::string::npos ? 0 : sl + 1))
+                    if (std::isalnum(ch)) k += (char) std::tolower(ch);
+                return k;
+            };
+            const std::string fk = key(glp_base_model), mk = key(model);
+            if (!fk.empty() && !mk.empty() && fk.find(mk) == std::string::npos &&
+                mk.find(fk) == std::string::npos) {
+                std::string rev;
+                f.get_str("glp.base_revision", &rev);
+                RAD_WARN("control vector: %s: derived on %s%s%s, and this model is '%s' -- applied "
+                         "to another checkpoint, its directions are undefined", path.c_str(),
+                         glp_base_model.c_str(), rev.empty() ? "" : " at ", rev.c_str(), model);
+            }
+        }
+    }
     int first = is_glp ? (int) dir_first : pj.first;
     int last = is_glp ? (int) dir_last : pj.last;
     float scale = is_glp ? (has_glp_alpha ? glp_alpha : 1.0f) : pj.scale;
@@ -1037,6 +1065,8 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
     if (mode == CvecMode::Cast)
         return fail("control vector " + path + ": mode 'cast' is not supported for direction files");
     if (is_glp) {
+        if (glp && mode != CvecMode::Project)
+            return fail("control vector " + path + ": a GLP fold-site file only projects");
         if (!std::isfinite(scale) || (mode == CvecMode::Project && scale < 0.0f))
             return fail("control vector " + path + ": its scale is invalid");
     } else if (mode == CvecMode::Project) {
@@ -2707,7 +2737,7 @@ bool gguf_or_json_needs_cast_loader(const GgufFile& f, const std::string& path) 
 
 int control_vector_load(const std::string& path, const std::string& arch, int64_t n_embd,
                         int64_t n_model_layers, ControlVector* out, std::string* err,
-                        const CvecTune& tune) {
+                        const CvecTune& tune, const char* glp, const char* model) {
     if (!out) return RAD_E_INVAL;
     *out = ControlVector{};
     GgufFile f;
@@ -2715,7 +2745,7 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
         if (err) *err = "control vector " + path + ": cannot read it as a GGUF container";
         return RAD_E_INVAL;
     }
-    if (gguf_or_json_needs_cast_loader(f, path)) {
+    if (!glp && gguf_or_json_needs_cast_loader(f, path)) {
         if (!tune.empty()) {
             if (err) *err = "control vector " + path +
                             ": tune overrides are not supported for CAST, per-stream, or multi-rank packages";
@@ -2726,7 +2756,8 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
     PackageJson pj;
     std::string why;
     if (read_package_json(path, &pj, &why) == RAD_OK) why.clear();
-    return read_vector(f, path, pj, why, false, arch, n_embd, n_model_layers, tune, out, err);
+    return read_vector(f, path, pj, why, false, arch, n_embd, n_model_layers, tune, out, err,
+                       glp, model);
 }
 
 namespace {
@@ -2781,9 +2812,9 @@ int control_vector_load_upload(const std::string& path, const std::string& arch,
         if (err) *err = "control vector " + path + ": " + why;
         return RAD_E_INVAL;
     };
-    /* Non-blocking, so a FIFO is refused below rather than waited on. */
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return fail(std::string("cannot open it: ") + std::strerror(errno));
+    /* Non-blocking and O_NOFOLLOW, so a FIFO or symlink is refused below rather than waited on or followed. */
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return fail("cannot open file");
     struct stat st{};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         ::close(fd);

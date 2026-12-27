@@ -160,7 +160,10 @@ static inline long long r2d_rows_pitch(const RadTensor* t, long long n, long lon
     if (t->rank == 1) return n;
     if (t->shape[t->rank - 1] == n) {
         if (t->stride[t->rank - 1] != 1) return -1;
-        return t->rank >= 2 ? t->stride[t->rank - 2] : n;
+        if (t->rank < 2) return n;
+        int ax = (int)t->rank - 2;
+        while (ax > 0 && t->shape[ax] == 1) --ax;
+        return t->stride[ax] >= n ? t->stride[ax] : -1;
     }
     if (rad_tensor_is_contiguous(t)) return n;
     long long trail = 1;
@@ -209,16 +212,17 @@ static inline int r2d_refused(int code, const char* file, int line) {
  * (seven explicit peers). */
 enum { R2D_MAX_RANKS = 8, R2D_MAX_PEERS = 7 };
 
-/* libr2d's all-reduce dtype code: 0 bf16, 1 fp16, 2 fp32. Returns -1 for anything else. */
+/* libr2d's all-reduce dtype code: 0 bf16, 1 fp16, 2 fp32, 3 i8. Returns -1 for anything else. */
 static inline int r2d_ar_dtype_code(const char* s) {
     if (!s) return -1;
     if (!std::strcmp(s, "bf16")) return 0;
     if (!std::strcmp(s, "fp16") || !std::strcmp(s, "f16")) return 1;
     if (!std::strcmp(s, "fp32") || !std::strcmp(s, "f32")) return 2;
+    if (!std::strcmp(s, "i8")) return 3;
     return -1;
 }
 
-static inline int r2d_ar_esize(int code) { return code == 2 ? 4 : 2; }
+static inline int r2d_ar_esize(int code) { return code == 2 ? 4 : code == 3 ? 1 : 2; }
 
 
 /* ================================================================== weight layout constants
@@ -379,5 +383,23 @@ void r2d_cfg_mv     (const RadArgs*, struct R2dMvCfg*);
 int  r2d_cfg_rmsq8_reg(const RadArgs*);
 
 }  /* extern "C" */
+
+
+static inline bool r2d_i32_ok(long long v) {
+    return v >= (long long)INT32_MIN && v <= (long long)INT32_MAX;
+}
+static inline bool r2d_mul_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_mul_overflow(a, b, out);
+}
+static inline bool r2d_u32_ok(long long v) {
+    return v >= 0 && v <= (long long)UINT32_MAX;
+}
+static inline bool r2d_add_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_add_overflow(a, b, out);
+}
+static inline bool r2d_mul3_ok(long long a, long long b, long long c, long long* out) {
+    long long ab = 0;
+    return r2d_mul_ok(a, b, &ab) && r2d_mul_ok(ab, c, out);
+}
 
 #endif  /* R2D_ARGS_H */

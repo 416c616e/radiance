@@ -14,6 +14,8 @@
 #pragma once
 #include "iface.h"
 #include "mem/kvtier.h"
+#include "mm/align.h"
+#include "text/tokenizer.h"
 #include "sink.h"
 
 #if !defined(RAD_SERVER_NO_ENGINE_BRIDGE) && \
@@ -404,6 +406,7 @@ public:
         if (id < 0 || id >= vocab_->n_tokens()) return std::string();
         return utf8_sanitize(vocab_->text(id));
     }
+    int32_t find(std::string_view text) const override { return vocab_->find(text); }
     std::string token_bytes(int32_t id) const override {
         if (id < 0 || id >= vocab_->n_tokens()) return std::string();
         return tok_.decode({ id }, /*render_special=*/true);
@@ -442,9 +445,14 @@ private:
  */
 class ReplyReaderBridge final : public IReplyReader {
 public:
-    ReplyReaderBridge(std::unique_ptr<ReplyStream> s, const std::string* format_name)
+    /* `one_call`: the request set parallel_tool_calls false. A format whose grammar is on stops
+     * the reply at its first call; one that runs unconstrained (Muse Glimmer: no grammar triggers)
+     * can write several, and the client asked for at most one, so only the first is passed on,
+     * in the stream and in the message, as vLLM does. */
+    ReplyReaderBridge(std::unique_ptr<ReplyStream> s, const std::string* format_name,
+                      bool one_call = false)
         : s_(std::move(s)), name_(format_name),
-          keep_(log_level() >= Log::Trace) {}
+          keep_(log_level() >= Log::Trace), one_call_(one_call) {}
 
     void feed(std::string_view text, std::vector<ReplyDelta>* out) override {
         if (keep_) raw_.append(text);
@@ -472,8 +480,10 @@ public:
         m.content   = r.content;
         m.reasoning = r.reasoning;
         m.tool_calls.reserve(r.calls.size());
-        for (const ReplyCall& c : r.calls) m.tool_calls.push_back({ std::string(), c.name, c.arguments });
-        m.open_call = !r.calls.empty() && !r.calls.back().closed;
+        const size_t n = one_call_ ? std::min<size_t>(r.calls.size(), 1) : r.calls.size();
+        for (size_t i = 0; i < n; ++i)
+            m.tool_calls.push_back({ std::string(), r.calls[i].name, r.calls[i].arguments });
+        m.open_call = n > 0 && !r.calls[n - 1].closed;
         return m;
     }
 
@@ -485,6 +495,10 @@ private:
     void move_out(std::vector<ReplyDelta>* out) {
         if (!out) return;
         for (ReplyEvent& e : ev_) {
+            if (one_call_ && e.call > 0 &&
+                (e.kind == ReplyEvent::CallBegin || e.kind == ReplyEvent::CallArgs ||
+                 e.kind == ReplyEvent::CallEnd))
+                continue;
             ReplyDelta d;
             switch (e.kind) {
             case ReplyEvent::Reasoning: d.kind = ReplyDelta::Reasoning; break;
@@ -504,17 +518,21 @@ private:
     const std::string*           name_;
     std::vector<ReplyEvent>      ev_;
     bool                         keep_ = false, warned_ = false;
+    bool                         one_call_ = false;
     std::string                  raw_;   /* the reply, kept only when trace logging is on */
 };
 
 class ReplyParserBridge final : public IReplyParser {
 public:
-    explicit ReplyParserBridge(std::shared_ptr<const ReplyParser> p) : p_(std::move(p)) {}
+    explicit ReplyParserBridge(std::shared_ptr<const ReplyParser> p, bool one_call = false)
+        : p_(std::move(p)), one_call_(one_call) {}
     std::unique_ptr<IReplyReader> open() const override {
-        return std::unique_ptr<IReplyReader>(new ReplyReaderBridge(p_->open(), &p_->format().name));
+        return std::unique_ptr<IReplyReader>(
+            new ReplyReaderBridge(p_->open(), &p_->format().name, one_call_));
     }
 private:
     std::shared_ptr<const ReplyParser> p_;
+    bool                               one_call_ = false;
 };
 
 class ChatTemplateBridge final : public IChatTemplate {
@@ -786,7 +804,8 @@ public:
         out->think_frame       = rm.frame;
         out->think_starts_open = rm.starts_open;
         out->grammar_after_reasoning = rp->holds_calls_in_reasoning();
-        out->parser = std::make_shared<ReplyParserBridge>(std::move(rp));
+        out->parser = std::make_shared<ReplyParserBridge>(std::move(rp),
+                                                          calls && !opt.parallel_tool_calls);
         if (!built_key.empty()) {
             BuiltCall b;
             b.grammar           = out->grammar;
@@ -910,12 +929,41 @@ private:
     const VocabView* v_;
 };
 
+/* Single-grid picture families whose Processor::image output is a pure function of the
+ * compressed bytes, max_pixels, and (for Gemma 4) image_tokens. Kept explicit so a future
+ * family with another input or multi-view mode cannot silently share a pre-decode cache key. */
+inline bool vision_file_cache_family(mm::Family family) {
+    switch (family) {
+    case mm::Family::QwenVL:
+    case mm::Family::DeepSeek41:
+    case mm::Family::Gemma4:
+    case mm::Family::Pixtral:
+    case mm::Family::Glm5Next:
+    case mm::Family::Radio:
+    case mm::Family::MuseGlimmer:
+    case mm::Family::HyV4Flash:
+    case mm::Family::Inkling2:
+        return true;
+    case mm::Family::Lfm2:
+    case mm::Family::UnlimitedOcr:
+        return false;
+    }
+    return false;
+}
+
 /* Media, through the container's processor (core/mm). Present only when the program declares an
  * encoder; `accepts` follows the modalities that encoder serves, so e.g. video against an
  * image-only tower is refused with a reason instead of processed into unencodable patches. */
 class MultimodalBridge final : public IMultimodal {
 public:
-    MultimodalBridge(const mm::Processor* p, uint32_t modalities) : p_(p), mod_(modalities) {}
+    /* `at` is a tokeniser over the container's SECOND vocabulary, which spells the alignment
+     * labels, and `tok` the text model's, whose pieces are the words of a language written without
+     * spaces. Both are optional: a model whose encoder declares no alignment readback needs
+     * neither. `cache` enables pre-decode vision-cache lookup when non-null. */
+    MultimodalBridge(const mm::Processor* p, uint32_t modalities,
+                     mm::AudioConfig ac = mm::AudioConfig{}, const rad::Tokenizer* at = nullptr,
+                     const rad::Tokenizer* tok = nullptr, Scheduler* cache = nullptr)
+        : p_(p), mod_(modalities), ac_(ac), at_(at), tok_(tok), cache_(cache) {}
 
     bool accepts(MediaKind k) const override {
         if (!p_ || !mm::decoder_available()) return false;
@@ -929,17 +977,40 @@ public:
                 std::shared_ptr<mm::Item>* out, std::string* why) override {
         if (!accepts(k)) { if (why) *why = "this kind of media is not served"; return RAD_E_UNSUPPORTED; }
         if (k == MediaKind::Audio) return p_->audio(bytes.data(), bytes.size(), out, why);
-        if (k == MediaKind::Video) return p_->video(bytes.data(), bytes.size(), out, why);
+        if (k == MediaKind::Video) return p_->video(bytes.data(), bytes.size(), out, why,
+                                                    opts.max_pixels);
         mm::ImageMode mode;
         mode.kind = (int32_t)opts.image_mode;
         mode.base_size = opts.image_base_size;
         mode.image_size = opts.image_size;
         mode.several = opts.several_pictures;
+        /* Single-grid picture families whose output is determined by the compressed bytes,
+         * max_pixels, and (for Gemma 4) image_tokens. Non-default picture modes, UnlimitedOcr's
+         * multi-view modes, and unsupported token budgets fall through to Processor::image()'s
+         * validation and rejection paths. */
+        const auto family = p_->config().family;
+        const bool early = cache_ && !bytes.empty() && vision_file_cache_family(family) &&
+                           mode.kind == mm::ImageMode::Default &&
+                           (!opts.image_tokens || family == mm::Family::Gemma4);
+        const int32_t eff_tokens =
+            family == mm::Family::Gemma4
+                ? (opts.image_tokens ? opts.image_tokens : p_->config().image_soft_tokens)
+                : 0;
+        const size_t hash = early ? mm::Item::ImageFile::digest(bytes) : 0;
+        if (early) {
+            if (auto hit = cache_->find_image(bytes, hash, opts.max_pixels, eff_tokens)) {
+                *out = std::move(hit);
+                return RAD_OK;
+            }
+        }
         /* The host share of a picture (decode, resample, patch staging), apart from the tower
          * pass engine_mm.cpp times. */
         const auto t0 = std::chrono::steady_clock::now();
         const int rc = p_->image(bytes.data(), bytes.size(), opts.image_tokens, out, why,
                                  opts.max_pixels, mode);
+        if (early && rc == RAD_OK && *out && (*out)->n_seg == 1 && (*out)->segments.empty())
+            (*out)->source = std::make_shared<const mm::Item::ImageFile>(
+                mm::Item::ImageFile{bytes, hash, opts.max_pixels, eff_tokens});
         RAD_DEBUG("mm: host processor %lld bytes -> %.1f ms (rc %d)", (long long)bytes.size(),
                   std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - t0).count(), rc);
@@ -1017,9 +1088,35 @@ public:
         return p_->audio_from(samples, out, why);
     }
 
+    /* A model times words when it declares an alignment vocabulary and the container carries that
+     * vocabulary's tokenizer. Naming the family here would make a second CTC-head model a core
+     * edit; `align_word` and the tokenizer are what the declaration amounts to. */
+    bool aligns_words() const override {
+        return accepts(MediaKind::Audio) && !ac_.align_word.empty() && at_ != nullptr;
+    }
+
+    int align_words(const std::shared_ptr<mm::Item>& item, const std::string& text,
+                    int split, int64_t frames,
+                    std::vector<mm::AlignWord>* out, std::string* why) override {
+        if (!accepts(MediaKind::Audio)) { if (why) *why = "audio is not served"; return RAD_E_UNSUPPORTED; }
+        mm::AlignConfig cfg;
+        cfg.hop          = ac_.hop;
+        cfg.rate         = ac_.rate;
+        cfg.merge        = ac_.merge;
+        cfg.window       = ac_.align_window;
+        cfg.penalty      = ac_.align_penalty;
+        cfg.min_duration = ac_.align_min_duration;
+        cfg.blank        = at_ ? at_->vocab().find(ac_.align_word) : -1;
+        return mm::align_words(*item, text, split, frames, cfg, at_, tok_, out, why);
+    }
+
 private:
     const mm::Processor* p_;
     uint32_t             mod_;
+    mm::AudioConfig      ac_;
+    const rad::Tokenizer* at_  = nullptr;
+    const rad::Tokenizer* tok_ = nullptr;
+    Scheduler*           cache_;
 };
 
 }  /* namespace server */

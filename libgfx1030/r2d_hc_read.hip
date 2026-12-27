@@ -26,12 +26,21 @@
 #include "r2d_fp8_wmma.h"
 #include "r2d_hc_fp8.h"
 #include "r2d_hc_f16.h"
+#include "r2d_ar_wide.h"
+#include "r2d_ar_hc.h"
+extern "C" int r2d_ar_hc_wide_info(void*, R2dArHcWideInfo*);
+extern "C" int r2d_rad_ar_hc_wide_init(const RadParam*, int, int, int, void**);
+extern "C" void r2d_rad_ar_fini(void*);
 #include "r2d_wmma.h"
 #include <hip/hip_bf16.h>
 #include <algorithm>
 #include <cstdint>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -52,8 +61,7 @@ __global__ __launch_bounds__(256) void hc_norm_kernel(const uint16_t* __restrict
         ss += v * v;
     }
     const int lane = tid & 31, wave = tid >> 5;
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) ss += __shfl_xor(ss, mask);
+    ss = r2d_wave_sum(ss);
     if (lane == 0) red[wave] = ss;
     __syncthreads();
     if (tid == 0) {
@@ -103,8 +111,7 @@ __global__ __launch_bounds__(128) void hc_inj_kernel(const uint16_t* __restrict_
     float acc = 0.0f;
     for (long i = lane; i < HN; i += 32)
         acc += bf16_to_f32(Nr[i]) * bf16_to_f32(wr[i]);
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) acc += __shfl_xor(acc, mask);
+    acc = r2d_wave_sum(acc);
     if (lane == 0)
         inj[m * irow + c] = f32_to_bf16(2.0f * hc_sigmoid(acc * (1.0f / (float)hc)));
 }
@@ -362,8 +369,7 @@ __global__ __launch_bounds__(256) void hcf_stats_kernel(const uint16_t* __restri
         }
     }
     const int lane = tid & 31, wave = tid >> 5;
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) ss += __shfl_xor(ss, mask);
+    ss = r2d_wave_sum(ss);
     if (lane == 0) red[wave] = ss;
     __syncthreads();
     if (tid == 0) {
@@ -484,10 +490,10 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
         for (int p = 0; p < RT; ++p)
             for (int cc = 0; cc < hc; ++cc) {
                 float v = ip[p][cc];
-                v += __shfl_xor(v, 8);
-                v += __shfl_xor(v, 4);
-                v += __shfl_xor(v, 2);
-                v += __shfl_xor(v, 1);
+                v = r2d_dpp_xor_add<0x168>(v);
+                v = r2d_dpp_xor_add<0x164>(v);
+                v = r2d_dpp_xor_add<0x162>(v);
+                v = r2d_dpp_xor_add<0x161>(v);
                 const int m = sr + 16 * p;
                 if ((tid & 15) == 0 && m < rows) Ps[(long)m * pw + lr + cc] = v;
             }
@@ -580,10 +586,9 @@ __device__ __forceinline__ void hcf_normdec_kernel_body(
             ss += b * b;
         }
     }
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) ss += __shfl_xor(ss, mask);
+    ss = r2d_wave_sum(ss);
     if (lane == 0) red[c][wv] = ss;
-    __syncthreads();
+    lds_barrier();
     float t = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) t += red[c][i];
@@ -631,11 +636,10 @@ __device__ __forceinline__ void hcf_normdec_kernel_body(
 #pragma unroll
     for (int cc = 0; cc < HC; ++cc) {
         float u = ip[cc];
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) u += __shfl_xor(u, mask);
+        u = r2d_wave_sum(u);
         if (lane == 0) ired[cc][c][wv] = u;
     }
-    __syncthreads();
+    lds_barrier();
     if (tid < HC) {
         float u = 0.0f;
         for (int cs = 0; cs < HC; ++cs)
@@ -660,6 +664,422 @@ void hcf_normdec_kernel(
     if (CH::on) r2d_chain_done();
 }
 
+/* A four-rank decode step's connection write (exact all-reduce of the previous block's output
+ * plus its hc_write) followed by this connection's normdec in one launch. Grid `rows` blocks of
+ * 1024 threads (rows = 1..16): block b owns row b's 16B words, which is the same row this block's
+ * normdec reads after a block barrier. The bytes are those of the separate ar_hc_write_4rank and
+ * hcf_normdec_kernel launches, over either the shared host mailbox or the device peer slots. */
+__device__ __forceinline__ int4 hcf_ar_vsum4(const int4* const* src, int k) {
+    float acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int4 v = src[r][k];
+        const __hip_bfloat16* pv = reinterpret_cast<const __hip_bfloat16*>(&v);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] += r2d_ar_to_f(pv[j]);
+    }
+    int4 o;
+    __hip_bfloat16* po = reinterpret_cast<__hip_bfloat16*>(&o);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) r2d_ar_from_f(acc[j], po[j]);
+    return o;
+}
+
+__device__ __forceinline__ int4 hcf_ar_vsum4_vals(const int4& v0, const int4& v1,
+                                                  const int4& v2, const int4& v3) {
+    float acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+    const int4 vs[4] = { v0, v1, v2, v3 };
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const __hip_bfloat16* pv = reinterpret_cast<const __hip_bfloat16*>(&vs[r]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] += r2d_ar_to_f(pv[j]);
+    }
+    int4 o;
+    __hip_bfloat16* po = reinterpret_cast<__hip_bfloat16*>(&o);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) r2d_ar_from_f(acc[j], po[j]);
+    return o;
+}
+
+/* Preload normdec inputs (overlapped with peer PCIe flight after r2d_ar_publish). */
+template <int HC>
+__device__ __forceinline__ void hcf_normdec_preload(
+    const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain,
+    const uint16_t* __restrict__ injw, int n, int m, int tid,
+    uint4 (&hv)[2], float4 (&g0)[2], float4 (&g1)[2], uint4 (&iv)[2][HC]) {
+    const int c = tid >> 8, v = tid & 255;
+    const int HN = HC * n, nch = n / 8;
+    const uint16_t* hr = h + (long)m * hrow + (long)c * n;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = v + 256 * j;
+        if (i < nch) {
+            const long k0 = (long)c * n + i * 8;
+            hv[j] = *(const uint4*)(hr + i * 8);
+            g0[j] = *(const float4*)(gain + k0);
+            g1[j] = *(const float4*)(gain + k0 + 4);
+            if (injw)
+#pragma unroll
+                for (int cc = 0; cc < HC; ++cc) iv[j][cc] = *(const uint4*)(injw + (long)cc * HN + k0);
+        }
+    }
+}
+
+/* Fuse hc_write (using exact r2d_ar_hc_write_word f2bf round-half-away!) from LDS s_y into the
+ * preloaded hv[], write h once, and complete hcf_normdec_kernel_body<4, false, false>. */
+template <int HC>
+__device__ __forceinline__ void hcf_normdec_finish_from_sy(
+    uint16_t* __restrict__ h, long hrow, float wadd,
+    const uint16_t* __restrict__ injw, float* __restrict__ sc, uint16_t* __restrict__ Nf,
+    uint16_t* __restrict__ inj_out, long irow_out,
+    const uint16_t* __restrict__ inj_prev, long iprow,
+    const int4* s_y, int n, float eps, int m, int tid,
+    uint4 (&hv)[2], const float4 (&g0)[2], const float4 (&g1)[2], const uint4 (&iv)[2][HC]) {
+    constexpr int HN_CH = 2;
+    __shared__ float red[HC][8];
+    __shared__ float ired[HC][HC][8];
+    const int c = tid >> 8, v = tid & 255;
+    const int lane = tid & 31, wv = v >> 5;
+    const int HN = HC * n, nch = n / 8;
+    uint16_t* hr = h + (long)m * hrow + (long)c * n;
+    const float g_injp = bf2f(inj_prev[(long)m * iprow + c]);
+#pragma unroll
+    for (int j = 0; j < HN_CH; ++j) {
+        const int i = v + 256 * j;
+        if (i < nch) {
+            const int4 yv = s_y[i];
+            auto upd = [&](uint32_t hw, uint32_t yw) -> uint32_t {
+                const uint16_t h0 = f2bf(bf2f((uint16_t)hw) + g_injp * bf2f((uint16_t)yw));
+                const uint16_t h1 = f2bf(bf2f((uint16_t)(hw >> 16)) + g_injp * bf2f((uint16_t)(yw >> 16)));
+                return (uint32_t)h0 | ((uint32_t)h1 << 16);
+            };
+            hv[j] = make_uint4(upd(hv[j].x, (uint32_t)yv.x), upd(hv[j].y, (uint32_t)yv.y),
+                               upd(hv[j].z, (uint32_t)yv.z), upd(hv[j].w, (uint32_t)yv.w));
+            *(uint4*)(hr + i * 8) = hv[j];
+        }
+    }
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < HN_CH; ++j) {
+        if (v + 256 * j >= nch) break;
+        const uint32_t d[4] = { hv[j].x, hv[j].y, hv[j].z, hv[j].w };
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float a = bf16_to_f32((uint16_t)d[e]), b = bf16_to_f32((uint16_t)(d[e] >> 16));
+            ss += a * a;
+            ss += b * b;
+        }
+    }
+    ss = r2d_wave_sum(ss);
+    if (lane == 0) red[c][wv] = ss;
+    lds_barrier();
+    float t = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) t += red[c][i];
+    const float sm = 1.0f / sqrtf(t / (float)n + eps);
+    if (v == 0) sc[m * kHcfMaxHc + c] = sm;
+    float ip[HC];
+#pragma unroll
+    for (int cc = 0; cc < HC; ++cc) ip[cc] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < HN_CH; ++j) {
+        const int i = v + 256 * j;
+        if (i >= nch) break;
+        const long k0 = (long)c * n + i * 8;
+        const uint32_t hw[4] = { hv[j].x, hv[j].y, hv[j].z, hv[j].w };
+        const float gg[8] = { g0[j].x + wadd, g0[j].y + wadd, g0[j].z + wadd, g0[j].w + wadd,
+                              g1[j].x + wadd, g1[j].y + wadd, g1[j].z + wadd, g1[j].w + wadd };
+        float nv[8];
+        uint32_t ad[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint16_t nb0 = f32_to_bf16(bf16_to_f32((uint16_t)(hw[e] & 0xffffu)) * sm * gg[2 * e]);
+            const uint16_t nb1 = f32_to_bf16(bf16_to_f32((uint16_t)(hw[e] >> 16)) * sm * gg[2 * e + 1]);
+            nv[2 * e]     = bf16_to_f32(nb0);
+            nv[2 * e + 1] = bf16_to_f32(nb1);
+            ad[e] = hcf_pk16(nv[2 * e], nv[2 * e + 1]);
+        }
+        *(uint4*)(Nf + (long)m * HN + k0) = make_uint4(ad[0], ad[1], ad[2], ad[3]);
+        if (injw)
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                const uint32_t iw[4] = { iv[j][cc].x, iv[j][cc].y, iv[j][cc].z, iv[j][cc].w };
+                float u = ip[cc];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    u += nv[2 * e] * bf16_to_f32((uint16_t)iw[e]);
+                    u += nv[2 * e + 1] * bf16_to_f32((uint16_t)(iw[e] >> 16));
+                }
+                ip[cc] = u;
+            }
+    }
+    if (!inj_out) return;
+#pragma unroll
+    for (int cc = 0; cc < HC; ++cc) {
+        float u = ip[cc];
+        u = r2d_wave_sum(u);
+        if (lane == 0) ired[cc][c][wv] = u;
+    }
+    lds_barrier();
+    if (tid < HC) {
+        float u = 0.0f;
+        for (int cs = 0; cs < HC; ++cs)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) u += ired[tid][cs][i];
+        inj_out[(long)m * irow_out + tid] = f32_to_bf16(2.0f * hcf_sigmoid(u * (1.0f / (float)HC)));
+    }
+}
+
+template <class CH>
+__global__ __launch_bounds__(1024)
+void hcf_ar_normdec_kernel(
+    int4* __restrict__ y4, R2dArWidePeers<int4, 3> peers, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
+    const uint16_t* __restrict__ inj_prev, long iprow,
+    uint16_t* __restrict__ h, long hrow,
+    const float* __restrict__ gain, float wadd,
+    const uint16_t* __restrict__ injw,
+    float* __restrict__ sc, uint16_t* __restrict__ Nf,
+    uint16_t* __restrict__ inj_out, long irow_out,
+    int n, float eps, int slot_stride16, int rank,
+    int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
+    if (CH::on) r2d_chain_wait();
+    constexpr int NPEERS = 3;
+    const int b = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
+    __shared__ unsigned int s_seq, s_slot;
+    __shared__ int4 s_y[512];
+    const long long gate_word = r2d_ar_link_word(gate, (unsigned int)tid);
+    r2d_ar_seq_take(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+    const unsigned int s = s_seq;
+    const int parity = (int)s_slot;
+
+    const int wpr = n >> 3;
+    const int start = b * wpr, end = start + wpr;
+    int4* ps[NPEERS];
+#pragma unroll
+    for (int step = 0; step < NPEERS; ++step) {
+        const int target = rank ^ (step + 1);
+        const int p = target < rank ? target : target - 1;
+        ps[step] = peers.scratch[p] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
+    }
+    const bool shared_mb = (peers.scratch[0] == my_base);
+    if (wpr <= 512) {
+        int4 my_val{};
+        if (tid < wpr) {
+            const int k = start + tid;
+            my_val = y4[k];
+            if (shared_mb) {
+                int4* dst = peers.scratch[0] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
+                dst[k] = my_val;
+            } else {
+#pragma unroll
+                for (int p = 0; p < NPEERS; ++p) ps[p][k] = my_val;
+            }
+        }
+        r2d_ar_publish<4>(peers, b, rank, 2u * s, drain, pub);
+
+        uint4 hv[2];
+        float4 g0[2], g1[2];
+        uint4 iv[2][4];
+        hcf_normdec_preload<4>(h, hrow, gain, injw, n, b, tid, hv, g0, g1, iv);
+
+        r2d_ar_await<4>(peers, my_flags, b, 2u * s, acq);
+        r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, (unsigned int)tid);
+
+        if (tid < wpr) {
+            const int k = start + tid;
+            const int pr0 = (0 < rank) ? 0 : 1;
+            const int pr1 = (1 < rank) ? 1 : 2;
+            const int pr2 = (2 < rank) ? 2 : 3;
+            const int4 p0 = my_base[((size_t)parity * 4 + pr0) * (size_t)slot_stride16 + k];
+            const int4 p1 = my_base[((size_t)parity * 4 + pr1) * (size_t)slot_stride16 + k];
+            const int4 p2 = my_base[((size_t)parity * 4 + pr2) * (size_t)slot_stride16 + k];
+            const int4 v0 = (rank == 0) ? my_val : p0;
+            const int4 v1 = (rank == 1) ? my_val : ((rank < 1) ? p0 : p1);
+            const int4 v2 = (rank == 2) ? my_val : ((rank < 2) ? p1 : p2);
+            const int4 v3 = (rank == 3) ? my_val : p2;
+            const int4 v = hcf_ar_vsum4_vals(v0, v1, v2, v3);
+            y4[k] = v;
+            s_y[tid] = v;
+        }
+        lds_barrier();
+        hcf_normdec_finish_from_sy<4>(h, hrow, wadd, injw, sc, Nf, inj_out, irow_out,
+                                      inj_prev, iprow, s_y, n, eps, b, tid, hv, g0, g1, iv);
+    } else {
+        /* Fallback for wpr > 512 (currently unreachable from hcf_launch, which enforces n / 8 <= 512). */
+        if (shared_mb) {
+            int4* dst = peers.scratch[0] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
+            for (int k = start + tid; k < end; k += nt) dst[k] = y4[k];
+        } else {
+            for (int k = start + tid; k < end; k += nt) {
+                const int4 v = y4[k];
+#pragma unroll
+                for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+            }
+        }
+
+        r2d_ar_handshake<4>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+        r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, (unsigned int)tid);
+
+        const int4* src[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            src[r] = (r == rank) ? (const int4*)y4
+                                 : (my_base + ((size_t)parity * 4 + r) * (size_t)slot_stride16);
+        for (int k = start + tid; k < end; k += nt) {
+            const int4 v = hcf_ar_vsum4(src, k);
+            y4[k] = v;
+            const int row = k / wpr, i0 = (k - row * wpr) * 8;
+            r2d_ar_hc_write_word(inj_prev, h, row, i0, n, 4, iprow, hrow,
+                                 reinterpret_cast<const unsigned short*>(&v));
+        }
+        __threadfence_block();
+        __syncthreads();
+        hcf_normdec_kernel_body<4, false, false>(h, hrow, gain, wadd, injw, sc, Nf, inj_out, irow_out,
+                                                 n, eps);
+    }
+    if (CH::on) r2d_chain_done();
+}
+
+/* Four-rank decode MoE gather + exact all-reduce + hc_write + this connection's normdec in one
+ * launch. Grid `rows` blocks of 1024 threads (rows = 1..16): block b builds the 1-row slot table
+ * in LDS, gathers row b, exchanges via shared host mailbox (or peer slots), reduces + writes h,
+ * and runs hcf_normdec_kernel_body for row b. */
+template <class CH>
+__global__ __launch_bounds__(1024)
+void hcf_ar_gather_normdec_kernel(
+    int4* __restrict__ y4, R2dArWidePeers<int4, 3> peers, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
+    const uint16_t* __restrict__ inj_prev, long iprow,
+    uint16_t* __restrict__ h, long hrow,
+    const float* __restrict__ gain, float wadd,
+    const uint16_t* __restrict__ injw,
+    float* __restrict__ sc, uint16_t* __restrict__ Nf,
+    uint16_t* __restrict__ inj_out, long irow_out,
+    int n, float eps, int slot_stride16, int rank,
+    int drain, int acq, int pub, R2dArGather G, long long* gate, unsigned int* gate_ctr) {
+    if (CH::on) r2d_chain_wait();
+    constexpr int NPEERS = 3;
+    const int b = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
+    __shared__ unsigned int s_seq, s_slot;
+    __shared__ int   s_i[R2D_ARG_SLOTS];
+    __shared__ float s_w[R2D_ARG_SLOTS];
+    __shared__ float s_g[1];
+    __shared__ int4  s_y[512];
+    const int K = G.top_k;
+    for (int x = tid; x < K; x += nt) s_i[x] = -1;
+    const long long gate_word = r2d_ar_link_word(gate, (unsigned int)tid);
+    r2d_ar_seq_take(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+    const unsigned int s = s_seq;
+    const int parity = (int)s_slot;
+    const int lo = b * K, hi = lo + K;
+    for (int i = tid; i < G.T; i += nt) {
+        const int f = G.sorted[i];
+        if (f >= lo && f < hi) s_i[f - lo] = i;
+    }
+    for (int x = tid; x < K; x += nt)
+        s_w[x] = bf2f(G.ew[(long)b * G.ew_ld + x]);
+    if (G.sh && tid == 0) {
+        const float v0 = bf2f(G.sg[(long)b * G.sg_ld]);
+        s_g[0] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+    }
+    lds_barrier();
+
+    const int wpr = n >> 3;
+    const int start = b * wpr, end = start + wpr;
+    int4* ps[NPEERS];
+#pragma unroll
+    for (int step = 0; step < NPEERS; ++step) {
+        const int target = rank ^ (step + 1);
+        const int p = target < rank ? target : target - 1;
+        ps[step] = peers.scratch[p] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
+    }
+    const bool shared_mb = (peers.scratch[0] == my_base);
+    int4* dst_mb = peers.scratch[0] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
+    if (wpr <= 512) {
+        int4 my_val{};
+        if (tid < wpr) {
+            const int k = start + tid;
+            const int i0 = tid * 8;
+            my_val = r2d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, b, 0, i0);
+            if (shared_mb) {
+                dst_mb[k] = my_val;
+            } else {
+#pragma unroll
+                for (int p = 0; p < NPEERS; ++p) ps[p][k] = my_val;
+            }
+        }
+        r2d_ar_publish<4>(peers, b, rank, 2u * s, drain, pub);
+
+        uint4 hv[2];
+        float4 g0[2], g1[2];
+        uint4 iv[2][4];
+        hcf_normdec_preload<4>(h, hrow, gain, injw, n, b, tid, hv, g0, g1, iv);
+
+        r2d_ar_await<4>(peers, my_flags, b, 2u * s, acq);
+        r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, (unsigned int)tid);
+
+        if (tid < wpr) {
+            const int k = start + tid;
+            const int pr0 = (0 < rank) ? 0 : 1;
+            const int pr1 = (1 < rank) ? 1 : 2;
+            const int pr2 = (2 < rank) ? 2 : 3;
+            const int4 p0 = my_base[((size_t)parity * 4 + pr0) * (size_t)slot_stride16 + k];
+            const int4 p1 = my_base[((size_t)parity * 4 + pr1) * (size_t)slot_stride16 + k];
+            const int4 p2 = my_base[((size_t)parity * 4 + pr2) * (size_t)slot_stride16 + k];
+            const int4 v0 = (rank == 0) ? my_val : p0;
+            const int4 v1 = (rank == 1) ? my_val : ((rank < 1) ? p0 : p1);
+            const int4 v2 = (rank == 2) ? my_val : ((rank < 2) ? p1 : p2);
+            const int4 v3 = (rank == 3) ? my_val : p2;
+            const int4 v = hcf_ar_vsum4_vals(v0, v1, v2, v3);
+            y4[k] = v;
+            s_y[tid] = v;
+        }
+        lds_barrier();
+        hcf_normdec_finish_from_sy<4>(h, hrow, wadd, injw, sc, Nf, inj_out, irow_out,
+                                      inj_prev, iprow, s_y, n, eps, b, tid, hv, g0, g1, iv);
+    } else {
+        /* Fallback for wpr > 512 (currently unreachable from hcf_launch, which enforces n / 8 <= 512). */
+        for (int k = start + tid; k < end; k += nt) {
+            const int i0 = (k - start) * 8;
+            const int4 out = r2d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, b, 0, i0);
+            y4[k] = out;
+            if (shared_mb) {
+                dst_mb[k] = out;
+            } else {
+#pragma unroll
+                for (int p = 0; p < NPEERS; ++p) ps[p][k] = out;
+            }
+        }
+
+        r2d_ar_handshake<4>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+        r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, (unsigned int)tid);
+
+        const int4* src[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            src[r] = (r == rank) ? (const int4*)y4
+                                 : (my_base + ((size_t)parity * 4 + r) * (size_t)slot_stride16);
+        for (int k = start + tid; k < end; k += nt) {
+            const int4 v = hcf_ar_vsum4(src, k);
+            y4[k] = v;
+            const int i0 = (k - start) * 8;
+            r2d_ar_hc_write_word(inj_prev, h, b, i0, n, 4, iprow, hrow,
+                                 reinterpret_cast<const unsigned short*>(&v));
+        }
+        __threadfence_block();
+        __syncthreads();
+        hcf_normdec_kernel_body<4, false, false>(h, hrow, gain, wadd, injw, sc, Nf, inj_out, irow_out,
+                                                 n, eps);
+    }
+    if (CH::on) r2d_chain_done();
+}
+
 __global__ void hc_write_inplace_kernel(
     uint16_t* __restrict__ h, long hrow, const uint16_t* __restrict__ y, long yrow,
     const uint16_t* __restrict__ injp, long iprow, long n, int hc, long rows) {
@@ -676,7 +1096,7 @@ __global__ void hc_write_inplace_kernel(
     h[m * hrow + (long)c * n + k] = f32_to_bf16(hv + g * yv);
 }
 
-template <int MR, int SPS>
+template <int MR, int SPS, bool EXACT_MR = false>
 __device__ __forceinline__ void hcf_down_dec1_kernel_body(
     const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, long dld,
     float* __restrict__ P, long pslice, int pw, int rows, int HN) {
@@ -691,72 +1111,120 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
 
     uint32_t cw0[SPS], cw1[SPS];
     float cs0[SPS], cs1[SPS];
+    if constexpr (MR < 8) {
 #pragma unroll
-    for (int i = 0; i < SPS; ++i) {
-        const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
-        cw0[i] = __builtin_nontemporal_load((const uint32_t*)(wrow0 + k));
-        cw1[i] = __builtin_nontemporal_load((const uint32_t*)(wrow1 + k));
-        cs0[i] = __builtin_nontemporal_load(wsc0 + sub0 + i) * 256.0f;
-        cs1[i] = __builtin_nontemporal_load(wsc1 + sub0 + i) * 256.0f;
+        for (int i = 0; i < SPS; ++i) {
+            const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
+            cw0[i] = *(const uint32_t*)(wrow0 + k);
+            cw1[i] = *(const uint32_t*)(wrow1 + k);
+            cs0[i] = wsc0[sub0 + i] * 256.0f;
+            cs1[i] = wsc1[sub0 + i] * 256.0f;
+        }
     }
 
     float acc0[MR], acc1[MR];
 #pragma unroll
     for (int m = 0; m < MR; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
 
+    if constexpr (MR >= 8) {
+        /* 1-ahead weight preload + serial MB=2 Nf reuse keeps V low for 2 blocks/WGP on 36 WGPs. */
+        const long k_init = (long)sub0 * kHcfSub + lane * 4;
+        uint32_t cur_w0 = *(const uint32_t*)(wrow0 + k_init);
+        uint32_t cur_w1 = *(const uint32_t*)(wrow1 + k_init);
+        float cur_s0 = wsc0[sub0] * 256.0f;
+        float cur_s1 = wsc1[sub0] * 256.0f;
 #pragma unroll
-    for (int i = 0; i < SPS; ++i) {
-        const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
-        uint32_t b00, b01, b10, b11;
-        r2d_hcf::e4m3x4(cw0[i], b00, b01);
-        r2d_hcf::e4m3x4(cw1[i], b10, b11);
-        constexpr int MB = (MR <= 4) ? MR : 4;
-#pragma unroll
-        for (int m0 = 0; m0 < MR; m0 += MB) {
-            uint2 av[MB];
-#pragma unroll
-            for (int dm = 0; dm < MB; ++dm) {
-                const int m = m0 + dm;
-                const int rm = (MR == 1 || m < rows) ? m : 0;
-                av[dm] = *(const uint2*)(Nf + (long)rm * HN + k);
+        for (int i = 0; i < SPS; ++i) {
+            uint32_t nxt_w0 = 0u, nxt_w1 = 0u;
+            float nxt_s0 = 0.0f, nxt_s1 = 0.0f;
+            if (i + 1 < SPS) {
+                const long kn = (long)(sub0 + i + 1) * kHcfSub + lane * 4;
+                nxt_w0 = *(const uint32_t*)(wrow0 + kn);
+                nxt_w1 = *(const uint32_t*)(wrow1 + kn);
+                nxt_s0 = wsc0[sub0 + i + 1] * 256.0f;
+                nxt_s1 = wsc1[sub0 + i + 1] * 256.0f;
             }
+            const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
+            uint32_t b00, b01, b10, b11;
+            r2d_hcf::e4m3x4(cur_w0, b00, b01);
+            r2d_hcf::e4m3x4(cur_w1, b10, b11);
 #pragma unroll
-            for (int dm = 0; dm < MB; ++dm) {
-                const int m = m0 + dm;
-                if (MR == 1 || m < rows) {
-                    const uint2 a = av[dm];
-                    acc0[m] = fmaf(cs0[i], r2d_hcf::fdot2(a.x, b00, r2d_hcf::fdot2_zero(a.y, b01)), acc0[m]);
-                    acc1[m] = fmaf(cs1[i], r2d_hcf::fdot2(a.x, b10, r2d_hcf::fdot2_zero(a.y, b11)), acc1[m]);
+            for (int m0 = 0; m0 < MR; m0 += 2) {
+                const int r0 = (EXACT_MR || m0 < rows) ? m0 : 0;
+                const uint2 a0 = *(const uint2*)(Nf + (long)r0 * HN + k);
+                uint2 a1{};
+                if (m0 + 1 < MR) {
+                    const int r1 = (EXACT_MR || m0 + 1 < rows) ? (m0 + 1) : 0;
+                    a1 = *(const uint2*)(Nf + (long)r1 * HN + k);
+                }
+                if (EXACT_MR || m0 < rows) {
+                    acc0[m0] = fmaf(cur_s0, r2d_hcf::fdot2(a0.x, b00, r2d_hcf::fdot2_zero(a0.y, b01)), acc0[m0]);
+                    acc1[m0] = fmaf(cur_s1, r2d_hcf::fdot2(a0.x, b10, r2d_hcf::fdot2_zero(a0.y, b11)), acc1[m0]);
+                }
+                if (m0 + 1 < MR && (EXACT_MR || m0 + 1 < rows)) {
+                    acc0[m0 + 1] = fmaf(cur_s0, r2d_hcf::fdot2(a1.x, b00, r2d_hcf::fdot2_zero(a1.y, b01)), acc0[m0 + 1]);
+                    acc1[m0 + 1] = fmaf(cur_s1, r2d_hcf::fdot2(a1.x, b10, r2d_hcf::fdot2_zero(a1.y, b11)), acc1[m0 + 1]);
                 }
             }
+            cur_w0 = nxt_w0; cur_w1 = nxt_w1;
+            cur_s0 = nxt_s0; cur_s1 = nxt_s1;
         }
+    } else {
+        auto step_i = [&](int i) {
+            const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
+            uint32_t b00, b01, b10, b11;
+            r2d_hcf::e4m3x4(cw0[i], b00, b01);
+            r2d_hcf::e4m3x4(cw1[i], b10, b11);
+            constexpr int MB = (MR <= 4) ? MR : 4;
+#pragma unroll
+            for (int m0 = 0; m0 < MR; m0 += MB) {
+                uint2 av[MB];
+#pragma unroll
+                for (int dm = 0; dm < MB && m0 + dm < MR; ++dm) {
+                    const int m = m0 + dm;
+                    const int rm = (EXACT_MR || MR == 1 || m < rows) ? m : 0;
+                    av[dm] = *(const uint2*)(Nf + (long)rm * HN + k);
+                }
+#pragma unroll
+                for (int dm = 0; dm < MB && m0 + dm < MR; ++dm) {
+                    const int m = m0 + dm;
+                    if (EXACT_MR || MR == 1 || m < rows) {
+                        const uint2 a = av[dm];
+                        acc0[m] = fmaf(cs0[i], r2d_hcf::fdot2(a.x, b00, r2d_hcf::fdot2_zero(a.y, b01)), acc0[m]);
+                        acc1[m] = fmaf(cs1[i], r2d_hcf::fdot2(a.x, b10, r2d_hcf::fdot2_zero(a.y, b11)), acc1[m]);
+                    }
+                }
+            }
+        };
+#pragma unroll
+        for (int i = 0; i < SPS; ++i) step_i(i);
     }
 #pragma unroll
     for (int m = 0; m < MR; ++m) {
-        if (MR == 1 || m < rows) {
+        if (EXACT_MR || MR == 1 || m < rows) {
             float v0 = acc0[m], v1 = acc1[m];
-#pragma unroll
-            for (int mask = 16; mask; mask >>= 1) {
-                v0 += __shfl_xor(v0, mask);
-                v1 += __shfl_xor(v1, mask);
-            }
+            v0 = r2d_wave_sum(v0);
+            v1 = r2d_wave_sum(v1);
             if (lane == 0) {
                 float* Ps = P + (long)s * pslice;
-                Ps[(long)m * pw + col0] = v0;
-                Ps[(long)m * pw + col1] = v1;
+                *(float2*)(&Ps[(long)m * pw + col0]) = make_float2(v0, v1);
             }
         }
     }
 }
 
 /* hcf_down_dec1_kernel's chained form (r2d_chain.h): the body above, bracketed so every block waits once and adds once. */
-template <int MR, int SPS, class CH = R2dUnchained>
+template <int MR, int SPS, class CH = R2dUnchained, bool EXACT_MR = false>
 __global__ __launch_bounds__(256)
 void hcf_down_dec1_kernel(
     const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, long dld,
-    float* __restrict__ P, long pslice, int pw, int rows, int HN) {
+    float* __restrict__ P, long pslice, int pw, int rows, int HN,
+    unsigned int* __restrict__ done_ctr = nullptr, int n_groups = 0) {
     if (CH::on) r2d_chain_wait();
-    hcf_down_dec1_kernel_body<MR, SPS>(Nf, down, dld, P, pslice, pw, rows, HN);
+    hcf_down_dec1_kernel_body<MR, SPS, EXACT_MR>(Nf, down, dld, P, pslice, pw, rows, HN);
+    if (done_ctr != nullptr && blockIdx.x == 0 && blockIdx.y == 0) {
+        for (int g = threadIdx.x; g < n_groups; g += 256) done_ctr[g] = 0u;
+    }
     if (CH::on) r2d_chain_done();
 }
 
@@ -1101,29 +1569,128 @@ static inline bool hcf_pf_i8_on() {
     return !(e && e[0] == '0');
 }
 
-/* Fused Stage 4A: Decode E4M3 W_up + W_down in one launch (blocks < nup_blk run up, >= nup_blk run dn). */
+static inline bool hc_wcache_enabled() {
+    const char* e = std::getenv("RADIANCE_HC_W_CACHE");
+    return !(e && e[0] == '0');
+}
+
+/* Static-weight lifetime invariant: HcWCacheKey keys only on raw {up, down, HN, lr} pointers
+ * without a content/generation token. Entries live until r2d_rad_hc_read_fini, so weight buffers
+ * must remain immutable and un-reallocated for the op instance lifetime (or set RADIANCE_HC_W_CACHE=0). */
+struct HcWCacheKey {
+    const void* up;
+    const void* down;
+    int HN, lr;
+    bool operator==(const HcWCacheKey& o) const {
+        return up == o.up && down == o.down && HN == o.HN && lr == o.lr;
+    }
+};
+
+struct HcWCacheHash {
+    size_t operator()(const HcWCacheKey& k) const {
+        size_t h = std::hash<const void*>{}(k.up);
+        h ^= std::hash<const void*>{}(k.down) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= ((size_t)k.HN << 16) ^ (size_t)k.lr;
+        return h;
+    }
+};
+
+struct HcWCacheEntry {
+    int dev;
+    uint8_t* base;
+    int8_t* wup_q;
+    float* wup_s;
+    int8_t* wdn_q;
+    float* wdn_s;
+    uint32_t* done_flag;
+    size_t bytes;
+    void* first_stream;
+    bool host_synced;
+};
+
+struct HcWCacheInst {
+    std::mutex mu;
+    int rank = -1;
+    void* ar_inst = nullptr;
+    std::unordered_map<HcWCacheKey, HcWCacheEntry, HcWCacheHash> map;
+};
+
+/* Fused Stage 4A: Decode E4M3 W_up + W_down in one launch into pre-tiled int8 planes.
+ * Wup_q layout: [n/128, 4, lr/64, 128, 64] (8 KiB tiles).
+ * Wdn_q layout: [lr/64, HN/64, 64, 64]    (4 KiB tiles). */
 __global__ __launch_bounds__(256) void hcf_plane_pair_i8_kernel(
     const uint8_t* __restrict__ upp, long uld, int8_t* __restrict__ pf_Wup_q, float* __restrict__ pf_Wup_s, int Gu,
     const uint8_t* __restrict__ dnp, long dld, int8_t* __restrict__ pf_Wdn_q, float* __restrict__ pf_Wdn_s, int Gd,
-    int HN, int lr, long pd, int nup_blk) {
+    int HN, int lr, long pd, int nup_blk, uint32_t* __restrict__ done_flag = nullptr) {
+    if (done_flag) {
+        __shared__ uint32_t s_done;
+        if (threadIdx.x == 0)
+            s_done = __hip_atomic_load(done_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        __syncthreads();
+        if (s_done != 0u) return;
+    }
     const int b = (int)blockIdx.x;
     const int tid = threadIdx.x;
     if (b < nup_blk) {
         const int wave = tid >> 5, lane = tid & 31;
         const int r = b * 8 + wave;
-        if (r >= HN) return;
-        const int chunks = lr >> 4;
-        float vf[16];
-        float am = 0.0f;
-        if (lane < chunks) {
-            const int k0 = lane * 16;
-            const uint8_t* row = upp + (long)r * uld;
-            const float s = ((const float*)(row + lr))[k0 / Gu] * 256.0f;
+        if (r < HN) {
+            const int chunks = lr >> 4;
+            float vf[16];
+            float am = 0.0f;
+            if (lane < chunks) {
+                const int k0 = lane * 16;
+                const uint8_t* row = upp + (long)r * uld;
+                const float s = ((const float*)(row + lr))[k0 / Gu] * 256.0f;
+                typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+                const _Float16 sh = (_Float16)s;
+                const h2 ws2 = { sh, sh };
+                uint32_t d[8];
+                r2d_hcf::codes16(*(const uint4*)(row + k0), d);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const h2 v = __builtin_bit_cast(h2, d[i]) * ws2;
+                    vf[2 * i + 0] = (float)v[0];
+                    vf[2 * i + 1] = (float)v[1];
+                    am = fmaxf(am, fmaxf(fabsf(vf[2 * i + 0]), fabsf(vf[2 * i + 1])));
+                }
+            }
+            am = r2d_wave_max(am);
+            const float sw = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
+            if (lane == 0) pf_Wup_s[r] = sw;
+            if (lane < chunks) {
+                const float inv = 1.0f / sw;
+                uint32_t q[4] = { 0u, 0u, 0u, 0u };
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        q[i] |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(vf[4 * i + e] * inv, -127.0f), 127.0f))
+                                << (8 * e);
+                    }
+                }
+                const int n_ch = HN >> 2;
+                const int c_idx = r / n_ch, col = r - c_idx * n_ch, g_idx = col >> 7, rl = col & 127;
+                const int k0 = lane * 16, kt = k0 >> 6, kl = k0 & 63;
+                const long tile = ((long)(g_idx * 4 + c_idx) * (lr >> 6) + kt) << 13;
+                *(uint4*)(pf_Wup_q + tile + rl * 64 + kl) = make_uint4(q[0], q[1], q[2], q[3]);
+            }
+        }
+    } else {
+        const long idx = (long)(b - nup_blk) * 256 + tid;
+        if (idx < pd) {
+            const long k16 = HN / 16;
+            const long r = idx / k16;
+            const int k0 = (int)(idx - r * k16) * 16;
+            const uint8_t* row = dnp + r * dld;
+            const float s = ((const float*)(row + HN))[k0 / Gd] * 256.0f;
             typedef _Float16 h2 __attribute__((ext_vector_type(2)));
             const _Float16 sh = (_Float16)s;
             const h2 ws2 = { sh, sh };
             uint32_t d[8];
             r2d_hcf::codes16(*(const uint4*)(row + k0), d);
+            float vf[16];
+            float am = 0.0f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const h2 v = __builtin_bit_cast(h2, d[i]) * ws2;
@@ -1131,11 +1698,13 @@ __global__ __launch_bounds__(256) void hcf_plane_pair_i8_kernel(
                 vf[2 * i + 1] = (float)v[1];
                 am = fmaxf(am, fmaxf(fabsf(vf[2 * i + 0]), fabsf(vf[2 * i + 1])));
             }
-        }
-        am = r2d_wave_max(am);
-        const float sw = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
-        if (lane == 0) pf_Wup_s[r] = sw;
-        if (lane < chunks) {
+            am = fmaxf(am, r2d_xor_lane<1>(am));
+            am = fmaxf(am, r2d_xor_lane<2>(am));
+            am = fmaxf(am, r2d_xor_lane<4>(am));
+            const float sw = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
+            const int grp = k0 >> 7;
+            const int sub = (k0 >> 4) & 7;
+            if (sub == 0) pf_Wdn_s[(long)grp * lr + r] = sw;
             const float inv = 1.0f / sw;
             uint32_t q[4] = { 0u, 0u, 0u, 0u };
 #pragma unroll
@@ -1146,48 +1715,19 @@ __global__ __launch_bounds__(256) void hcf_plane_pair_i8_kernel(
                             << (8 * e);
                 }
             }
-            *(uint4*)(pf_Wup_q + (long)r * lr + lane * 16) = make_uint4(q[0], q[1], q[2], q[3]);
+            const long nb = r >> 6, rl = r & 63, kt = k0 >> 6, kl = k0 & 63;
+            *(uint4*)(pf_Wdn_q + ((nb * (HN >> 6) + kt) << 12) + rl * 64 + kl) = make_uint4(q[0], q[1], q[2], q[3]);
         }
-    } else {
-        const long idx = (long)(b - nup_blk) * 256 + tid;
-        if (idx >= pd) return;
-        const long k16 = HN / 16;
-        const long r = idx / k16;
-        const int k0 = (int)(idx - r * k16) * 16;
-        const uint8_t* row = dnp + r * dld;
-        const float s = ((const float*)(row + HN))[k0 / Gd] * 256.0f;
-        typedef _Float16 h2 __attribute__((ext_vector_type(2)));
-        const _Float16 sh = (_Float16)s;
-        const h2 ws2 = { sh, sh };
-        uint32_t d[8];
-        r2d_hcf::codes16(*(const uint4*)(row + k0), d);
-        float vf[16];
-        float am = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const h2 v = __builtin_bit_cast(h2, d[i]) * ws2;
-            vf[2 * i + 0] = (float)v[0];
-            vf[2 * i + 1] = (float)v[1];
-            am = fmaxf(am, fmaxf(fabsf(vf[2 * i + 0]), fabsf(vf[2 * i + 1])));
-        }
-        am = fmaxf(am, __shfl_xor(am, 1));
-        am = fmaxf(am, __shfl_xor(am, 2));
-        am = fmaxf(am, __shfl_xor(am, 4));
-        const float sw = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
-        const int grp = k0 >> 7;
-        const int sub = (k0 >> 4) & 7;
-        if (sub == 0) pf_Wdn_s[(long)grp * lr + r] = sw;
-        const float inv = 1.0f / sw;
-        uint32_t q[4] = { 0u, 0u, 0u, 0u };
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                q[i] |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(vf[4 * i + e] * inv, -127.0f), 127.0f))
-                        << (8 * e);
+    }
+    if (done_flag) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence();
+            if (__hip_atomic_fetch_add(done_flag + 1, 1u, __ATOMIC_ACQ_REL,
+                                       __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x) {
+                __hip_atomic_store(done_flag, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             }
         }
-        *(uint4*)(pf_Wdn_q + r * HN + k0) = make_uint4(q[0], q[1], q[2], q[3]);
     }
 }
 
@@ -1544,6 +2084,146 @@ void hcf_down_i8_kernel(
     }
 }
 
+/* 64x64 double-buffered tile (128 threads = 2M x 2N waves, 16 KiB LDS -> 8 blocks/WGP):
+ * 1 lds_barrier() per kt, direct L1/L2 scale loads, bit-identical K_slice accumulation. */
+template <int KS = kHcfPfS>
+__global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(4, 8)))
+void hcf_down_i8_64_kernel(
+    const int8_t* __restrict__ Nf_q, const float* __restrict__ Nf_s,
+    const int8_t* __restrict__ Wdn_q, const float* __restrict__ Wdn_s,
+    float* __restrict__ P, long pslice_pf, int rows, int HN, int lr) {
+    __shared__ __attribute__((aligned(16))) uint32_t sA[2][16][64];
+    __shared__ __attribute__((aligned(16))) uint32_t sB[2][16][64];
+
+    const int n0 = (int)blockIdx.x * 64;
+    const int m0 = (int)blockIdx.y * 64;
+    const int s  = (int)blockIdx.z;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5, lane = tid & 31;
+    const int wm = wave >> 1, wn = wave & 1;
+    const int lm = lane >> 2, ln = lane & 3;
+    const int a_col0 = wm * 32 + lm * 4;
+    const int b_col0 = wn * 32 + ln * 4;
+    const int b_col1 = b_col0 + 16;
+
+    const int K_slice = HN / KS;
+    const int lr0 = tid >> 2, lr1 = lr0 + 32, lk = tid & 3;
+    const long kc = (long)s * K_slice + lk * 16;
+    const int8_t* ap0 = Nf_q  + (long)min(m0 + lr0, rows - 1) * HN + kc;
+    const long a_step32 = (long)(min(m0 + lr1, rows - 1) - min(m0 + lr0, rows - 1)) * HN;
+    const int kt0 = (s * K_slice) >> 6;
+    const int8_t* bp0 = Wdn_q + (((long)blockIdx.x * (HN >> 6) + kt0) << 12) + tid * 16;
+
+    float acc[4][8];
+    int tmp[4][8];
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int c = 0; c < 8; ++c) { acc[r][c] = 0.0f; tmp[r][c] = 0; }
+
+    const int xa0 = lr0 ^ (lk << 3);
+    const int xa1 = lr1 ^ (lk << 3);
+    const int kba = lk << 2;
+    const int nk  = K_slice >> 6;
+
+    {
+        const uint4 ra0 = *(const uint4*)ap0;
+        const uint4 ra1 = *(const uint4*)(ap0 + a_step32);
+        const uint4 rb0 = *(const uint4*)bp0;
+        const uint4 rb1 = *(const uint4*)(bp0 + 2048);
+        sA[0][kba + 0][xa0] = ra0.x; sA[0][kba + 1][xa0] = ra0.y;
+        sA[0][kba + 2][xa0] = ra0.z; sA[0][kba + 3][xa0] = ra0.w;
+        sA[0][kba + 0][xa1] = ra1.x; sA[0][kba + 1][xa1] = ra1.y;
+        sA[0][kba + 2][xa1] = ra1.z; sA[0][kba + 3][xa1] = ra1.w;
+        sB[0][kba + 0][xa0] = rb0.x; sB[0][kba + 1][xa0] = rb0.y;
+        sB[0][kba + 2][xa0] = rb0.z; sB[0][kba + 3][xa0] = rb0.w;
+        sB[0][kba + 0][xa1] = rb1.x; sB[0][kba + 1][xa1] = rb1.y;
+        sB[0][kba + 2][xa1] = rb1.z; sB[0][kba + 3][xa1] = rb1.w;
+    }
+    lds_barrier();
+
+    uint4 ra0_n{}, ra1_n{}, rb0_n{}, rb1_n{};
+    if (nk > 1) {
+        ap0 += 64; bp0 += 4096;
+        ra0_n = *(const uint4*)ap0;
+        ra1_n = *(const uint4*)(ap0 + a_step32);
+        rb0_n = *(const uint4*)bp0;
+        rb1_n = *(const uint4*)(bp0 + 2048);
+    }
+
+    for (int kt = 0; kt < nk; ++kt) {
+        const int buf = kt & 1, nxt = buf ^ 1;
+
+        auto dot_half = [&](const r2d_u32x4& a4, const r2d_u32x4& b, int coff) {
+#pragma unroll
+            for (int im = 0; im < 4; ++im)
+#pragma unroll
+                for (int in = 0; in < 4; ++in)
+                    tmp[im][coff + in] = r2d_sdot4((int)a4[im], (int)b[in], tmp[im][coff + in]);
+        };
+#pragma unroll 1
+        for (int kg = 0; kg < 4; ++kg) {
+            const int sw = kg << 3;
+            const uint32_t* pa  = &sA[buf][kg * 4][a_col0 ^ sw];
+            const uint32_t* pb0 = &sB[buf][kg * 4][b_col0 ^ sw];
+            const uint32_t* pb1 = &sB[buf][kg * 4][b_col1 ^ sw];
+#pragma unroll 2
+            for (int t = 0; t < 4; ++t) {
+                const r2d_u32x4 a4 = *(const r2d_u32x4*)(pa  + t * 64);
+                const r2d_u32x4 b0 = *(const r2d_u32x4*)(pb0 + t * 64);
+                const r2d_u32x4 b1 = *(const r2d_u32x4*)(pb1 + t * 64);
+                dot_half(a4, b0, 0);
+                dot_half(a4, b1, 4);
+            }
+        }
+        if ((kt & 1) == 1) {
+            const int g_k = (s * K_slice >> 7) + (kt >> 1);
+            const float4 sb0 = *(const float4*)&Wdn_s[(long)g_k * lr + n0 + b_col0];
+            const float4 sb1 = *(const float4*)&Wdn_s[(long)g_k * lr + n0 + b_col1];
+            const float sbf[8] = { sb0.x, sb0.y, sb0.z, sb0.w, sb1.x, sb1.y, sb1.z, sb1.w };
+#pragma unroll
+            for (int im = 0; im < 4; ++im) {
+                const float sa_r = Nf_s[(long)min(m0 + a_col0 + im, rows - 1) * (HN >> 7) + g_k];
+#pragma unroll
+                for (int in = 0; in < 8; ++in) {
+                    acc[im][in] = fmaf((float)tmp[im][in], sa_r * sbf[in], acc[im][in]);
+                    tmp[im][in] = 0;
+                }
+            }
+        }
+        if (kt + 1 < nk) {
+            sA[nxt][kba + 0][xa0] = ra0_n.x; sA[nxt][kba + 1][xa0] = ra0_n.y;
+            sA[nxt][kba + 2][xa0] = ra0_n.z; sA[nxt][kba + 3][xa0] = ra0_n.w;
+            sA[nxt][kba + 0][xa1] = ra1_n.x; sA[nxt][kba + 1][xa1] = ra1_n.y;
+            sA[nxt][kba + 2][xa1] = ra1_n.z; sA[nxt][kba + 3][xa1] = ra1_n.w;
+            sB[nxt][kba + 0][xa0] = rb0_n.x; sB[nxt][kba + 1][xa0] = rb0_n.y;
+            sB[nxt][kba + 2][xa0] = rb0_n.z; sB[nxt][kba + 3][xa0] = rb0_n.w;
+            sB[nxt][kba + 0][xa1] = rb1_n.x; sB[nxt][kba + 1][xa1] = rb1_n.y;
+            sB[nxt][kba + 2][xa1] = rb1_n.z; sB[nxt][kba + 3][xa1] = rb1_n.w;
+            lds_barrier();
+            if (kt + 2 < nk) {
+                ap0 += 64; bp0 += 4096;
+                ra0_n = *(const uint4*)ap0;
+                ra1_n = *(const uint4*)(ap0 + a_step32);
+                rb0_n = *(const uint4*)bp0;
+                rb1_n = *(const uint4*)(bp0 + 2048);
+            }
+        }
+    }
+
+    float* Ps = P + (long)s * pslice_pf;
+    const int col0 = n0 + b_col0;
+    const int col1 = n0 + b_col1;
+#pragma unroll
+    for (int im = 0; im < 4; ++im) {
+        const int m = m0 + a_col0 + im;
+        if (m < rows) {
+            *(float4*)(Ps + (long)m * lr + col0) = make_float4(acc[im][0], acc[im][1], acc[im][2], acc[im][3]);
+            *(float4*)(Ps + (long)m * lr + col1) = make_float4(acc[im][4], acc[im][5], acc[im][6], acc[im][7]);
+        }
+    }
+}
+
 /* 64x160 tile for lr == 320 (320 threads, 2M x 5N waves, 14.9 KB LDS). */
 template <int KS = kHcfPfS>
 __global__ __launch_bounds__(320) __attribute__((amdgpu_waves_per_eu(4, 8)))
@@ -1619,24 +2299,40 @@ void hcf_down_i8_160_kernel(
             rb0 = *(const uint4*)bp0;
             rb1 = *(const uint4*)bp1;
         }
+        auto dot_half = [&](const r2d_u32x4& a4, const r2d_u32x4& b, int coff) {
+#pragma unroll
+            for (int im = 0; im < 4; ++im)
+#pragma unroll
+                for (int in = 0; in < 4; ++in)
+                    tmp[im][coff + in] = r2d_sdot4((int)a4[im], (int)b[in], tmp[im][coff + in]);
+        };
+        r2d_u32x4 a4_0 = *(const r2d_u32x4*)(&sA[0][a_col0]);
+        r2d_u32x4 b0   = *(const r2d_u32x4*)(&sB[0][b_col0]);
 #pragma unroll 1
-        for (int kg = 0; kg < 4; ++kg) {
-            const uint32_t* pa  = &sA[kg * 4][a_col0 ^ (kg << 3)];
-            const uint32_t* pb0 = &sB[kg * 4][b_col0 ^ (kg << 3)];
-            const uint32_t* pb1 = &sB[kg * 4][b_col1 ^ (kg << 3)];
-#pragma unroll 2
-            for (int t = 0; t < 4; ++t) {
-                const r2d_u32x4 a4 = *(const r2d_u32x4*)(pa  + t * 64);
-                const r2d_u32x4 b0 = *(const r2d_u32x4*)(pb0 + t * 160);
-                const r2d_u32x4 b1 = *(const r2d_u32x4*)(pb1 + t * 160);
-#pragma unroll
-                for (int im = 0; im < 4; ++im)
-#pragma unroll
-                    for (int in = 0; in < 4; ++in) {
-                        tmp[im][in]     = r2d_sdot4((int)a4[im], (int)b0[in], tmp[im][in]);
-                        tmp[im][in + 4] = r2d_sdot4((int)a4[im], (int)b1[in], tmp[im][in + 4]);
-                    }
-            }
+        for (int r = 0; r < 14; r += 2) {
+            const int sw0 = (r >> 2) << 3;
+            r2d_u32x4 b1 = *(const r2d_u32x4*)(&sB[r][b_col1 ^ sw0]);
+            dot_half(a4_0, b0, 0);
+            const int r1 = r + 1, sw1 = (r1 >> 2) << 3;
+            const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[r1][a_col0 ^ sw1]);
+            b0 = *(const r2d_u32x4*)(&sB[r1][b_col0 ^ sw1]);
+            dot_half(a4_0, b1, 4);
+            b1 = *(const r2d_u32x4*)(&sB[r1][b_col1 ^ sw1]);
+            dot_half(a4_1, b0, 0);
+            const int r2 = r + 2, sw2 = (r2 >> 2) << 3;
+            a4_0 = *(const r2d_u32x4*)(&sA[r2][a_col0 ^ sw2]);
+            b0   = *(const r2d_u32x4*)(&sB[r2][b_col0 ^ sw2]);
+            dot_half(a4_1, b1, 4);
+        }
+        {
+            r2d_u32x4 b1 = *(const r2d_u32x4*)(&sB[14][b_col1 ^ 24]);
+            dot_half(a4_0, b0, 0);
+            const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[15][a_col0 ^ 24]);
+            b0 = *(const r2d_u32x4*)(&sB[15][b_col0 ^ 24]);
+            dot_half(a4_0, b1, 4);
+            b1 = *(const r2d_u32x4*)(&sB[15][b_col1 ^ 24]);
+            dot_half(a4_1, b0, 0);
+            dot_half(a4_1, b1, 4);
         }
         if ((kt & 1) == 1) {
             const float4 sb0 = *(const float4*)&sSB[b_col0];
@@ -1715,10 +2411,10 @@ __global__ __launch_bounds__(256) void hcf_dsum_i8_kernel(
     }
 }
 
-/* Up product via native full-rate int8 v_dot4c_i32_i8: BM=64, BN=128, BK=64, 256 threads (8 waves, 8x4 tile),
- * D_q staged once into LDS (20 KiB), c-outer streaming Wup_q (8 KiB) -> 28.25 KiB LDS (2 WGs/CU). */
-template <int LR>
-__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
+/* Up product via native full-rate int8 v_dot4c_i32_i8: BM=64/32, BN=128, BK=64, 8x4 thread tile,
+ * pre-tiled sW (8 KiB), cached sD (20 KiB @ BM=64 / 10 KiB @ BM=32), templated I8. */
+template <int LR, bool HAS_Q = true, bool HAS_RQ = true, int BM = 64, int NW = 8, bool I8 = true>
+__global__ __launch_bounds__(NW * 32) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void hcf_upmix_i8_kernel(
     const int8_t* __restrict__ D_q, const float* __restrict__ D_s,
     const int8_t* __restrict__ Wup_q, const float* __restrict__ Wup_s,
@@ -1726,13 +2422,17 @@ void hcf_upmix_i8_kernel(
     const float* __restrict__ pf_sm, uint16_t* __restrict__ x, long xrow,
     uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
     uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
-    int rows, int n, int i8) {
-    __shared__ __attribute__((aligned(16))) uint32_t sD[LR / 4][64];
+    int rows, int n) {
+    constexpr int nkt = LR >> 6;
+    constexpr int NTH = NW * 32;
+    constexpr int W_IT = 512 / NTH;
+    static_assert(BM == NW * 8 && (BM == 64 || BM == 32), "BM must be 64 (8w) or 32 (4w)");
+    __shared__ __attribute__((aligned(16))) uint32_t sD[nkt][16][BM];
     __shared__ __attribute__((aligned(16))) uint32_t sW[16][128];
-    __shared__ __attribute__((aligned(16))) float sSD[64];
-    __shared__ float sSM[64][4];
+    __shared__ __attribute__((aligned(16))) float sSD[BM];
+    __shared__ float sSM[BM][4];
 
-    const int m0 = (int)blockIdx.x * 64;
+    const int m0 = (int)blockIdx.x * BM;
     const int g  = (int)blockIdx.y;
     const int tid = threadIdx.x;
     const int wave = tid >> 5, lane = tid & 31;
@@ -1740,22 +2440,10 @@ void hcf_upmix_i8_kernel(
 
     const int d_row = tid >> 2, d_q = tid & 3;
     const int xd = d_row ^ (d_q << 3);
-    const int w_row0 = tid >> 2, w_row1 = w_row0 + 64, w_q = tid & 3;
-    const int xw0 = w_row0 ^ (w_q << 3), xw1 = w_row1 ^ (w_q << 3);
+    const int w_row = tid >> 2, w_q = tid & 3;
 
-    if (tid < 64) sSD[tid] = D_s[min(m0 + tid, rows - 1)];
+    if (tid < BM) sSD[tid] = D_s[min(m0 + tid, rows - 1)];
     sSM[tid >> 2][tid & 3] = pf_sm[(long)min(m0 + (tid >> 2), rows - 1) * 4 + (tid & 3)];
-
-    const int8_t* d_ptr = D_q + (long)min(m0 + d_row, rows - 1) * LR + d_q * 16;
-#pragma unroll
-    for (int kt = 0; kt < LR / 64; ++kt) {
-        const uint4 rd = *(const uint4*)(d_ptr + kt * 64);
-        const int kb = kt * 16 + d_q * 4;
-        sD[kb + 0][xd] = rd.x;
-        sD[kb + 1][xd] = rd.y;
-        sD[kb + 2][xd] = rd.z;
-        sD[kb + 3][xd] = rd.w;
-    }
 
     float ax[8][4];
 #pragma unroll
@@ -1763,57 +2451,73 @@ void hcf_upmix_i8_kernel(
 #pragma unroll
         for (int e = 0; e < 4; ++e) ax[r][e] = 0.0f;
 
-    const int8_t* w_base = Wup_q + (long)g * 128 * LR + w_q * 16;
-    uint4 rw0 = *(const uint4*)(w_base + (long)w_row0 * LR);
-    uint4 rw1 = *(const uint4*)(w_base + (long)w_row1 * LR);
+    constexpr int total_steps = 4 * nkt;
+    const int8_t* dp = D_q + (long)min(m0 + d_row, rows - 1) * LR + d_q * 16;
+    const int8_t* wp = Wup_q + (((long)g * 4 * nkt) << 13) + tid * 16;
+
+    uint4 rw_arr[W_IT];
+#pragma unroll
+    for (int i = 0; i < W_IT; ++i) rw_arr[i] = *(const uint4*)(wp + i * NTH * 16);
+    {
+        uint4 rd_arr[nkt];
+#pragma unroll
+        for (int kt = 0; kt < nkt; ++kt) rd_arr[kt] = *(const uint4*)(dp + kt * 64);
+#pragma unroll
+        for (int kt = 0; kt < nkt; ++kt) {
+            sD[kt][d_q * 4 + 0][xd] = rd_arr[kt].x;
+            sD[kt][d_q * 4 + 1][xd] = rd_arr[kt].y;
+            sD[kt][d_q * 4 + 2][xd] = rd_arr[kt].z;
+            sD[kt][d_q * 4 + 3][xd] = rd_arr[kt].w;
+        }
+    }
 
     for (int c = 0; c < 4; ++c) {
-        const int8_t* wc = w_base + (long)c * n * LR;
-
         int acc[8][4];
 #pragma unroll
         for (int r = 0; r < 8; ++r)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[r][e] = 0;
 
-        for (int kt = 0; kt < LR / 64; ++kt) {
+        for (int kt = 0; kt < nkt; ++kt) {
+            const int step = c * nkt + kt;
+            if (step) lds_barrier();
+#pragma unroll
+            for (int i = 0; i < W_IT; ++i) {
+                const int xw = (w_row + i * (NTH >> 2)) ^ (w_q << 3);
+                sW[w_q * 4 + 0][xw] = rw_arr[i].x;
+                sW[w_q * 4 + 1][xw] = rw_arr[i].y;
+                sW[w_q * 4 + 2][xw] = rw_arr[i].z;
+                sW[w_q * 4 + 3][xw] = rw_arr[i].w;
+            }
             lds_barrier();
-            sW[w_q * 4 + 0][xw0] = rw0.x;
-            sW[w_q * 4 + 1][xw0] = rw0.y;
-            sW[w_q * 4 + 2][xw0] = rw0.z;
-            sW[w_q * 4 + 3][xw0] = rw0.w;
-            sW[w_q * 4 + 0][xw1] = rw1.x;
-            sW[w_q * 4 + 1][xw1] = rw1.y;
-            sW[w_q * 4 + 2][xw1] = rw1.z;
-            sW[w_q * 4 + 3][xw1] = rw1.w;
-            lds_barrier();
-
-            if (kt + 1 < LR / 64) {
-                const int koff = (kt + 1) * 64;
-                rw0 = *(const uint4*)(wc + (long)w_row0 * LR + koff);
-                rw1 = *(const uint4*)(wc + (long)w_row1 * LR + koff);
-            } else if (c + 1 < 4) {
-                const int8_t* wnext = w_base + (long)(c + 1) * n * LR;
-                rw0 = *(const uint4*)(wnext + (long)w_row0 * LR);
-                rw1 = *(const uint4*)(wnext + (long)w_row1 * LR);
+            if (step + 1 < total_steps) {
+                wp += 8192;
+#pragma unroll
+                for (int i = 0; i < W_IT; ++i) rw_arr[i] = *(const uint4*)(wp + i * NTH * 16);
             }
 
-#pragma unroll 1
+            auto dot_half = [&](const r2d_u32x4& a, const r2d_u32x4& bv, int roff) {
+                const uint32_t au[4] = { a.x, a.y, a.z, a.w };
+                const uint32_t bu[4] = { bv.x, bv.y, bv.z, bv.w };
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        acc[roff + r][e] = r2d_sdot4((int)au[r], (int)bu[e], acc[roff + r][e]);
+            };
+            const int wa = wave * 8, la = lane * 4;
+#pragma unroll 4
             for (int kg = 0; kg < 4; ++kg) {
-                const uint32_t* pa = &sD[kt * 16 + kg * 4][(wave * 8) ^ (kg << 3)];
-                const uint32_t* pw = &sW[kg * 4][(lane * 4) ^ (kg << 3)];
-#pragma unroll 2
+                const int sw = kg << 3;
+                const uint32_t* dpk = &sD[kt][kg * 4][wa ^ sw];
+                const uint32_t* wpk = &sW[kg * 4][la ^ sw];
+#pragma unroll
                 for (int t = 0; t < 4; ++t) {
-                    const r2d_u32x4 a0 = *(const r2d_u32x4*)(pa + t * 64 + 0);
-                    const r2d_u32x4 a1 = *(const r2d_u32x4*)(pa + t * 64 + 4);
-                    const r2d_u32x4 bv = *(const r2d_u32x4*)(pw + t * 128);
-                    const uint32_t au[8] = { a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w };
-                    const uint32_t bu[4] = { bv.x, bv.y, bv.z, bv.w };
-#pragma unroll
-                    for (int r = 0; r < 8; ++r)
-#pragma unroll
-                        for (int e = 0; e < 4; ++e)
-                            acc[r][e] = r2d_sdot4((int)au[r], (int)bu[e], acc[r][e]);
+                    const r2d_u32x4 a0 = *(const r2d_u32x4*)(dpk + t * BM);
+                    const r2d_u32x4 a1 = *(const r2d_u32x4*)(dpk + t * BM + 4);
+                    const r2d_u32x4 bv = *(const r2d_u32x4*)(wpk + t * 128);
+                    dot_half(a0, bv, 0);
+                    dot_half(a1, bv, 4);
                 }
             }
         }
@@ -1822,18 +2526,20 @@ void hcf_upmix_i8_kernel(
         const float sw[4] = { swv.x, swv.y, swv.z, swv.w };
         const float4 gv = *(const float4*)(gain + (long)c * n + gc);
         const float gf[4] = { gv.x + wadd, gv.y + wadd, gv.z + wadd, gv.w + wadd };
+        const uint16_t* h_base = h + (long)c * n + gc;
+        uint2 hv_cur = (m0 + wave * 8 < rows) ? *(const uint2*)(h_base + (long)(m0 + wave * 8) * hrow) : make_uint2(0u, 0u);
 #pragma unroll 1
         for (int r = 0; r < 8; ++r) {
             const int m = m0 + wave * 8 + r;
+            uint2 hv_nxt = (r + 1 < 8 && m + 1 < rows) ? *(const uint2*)(h_base + (long)(m + 1) * hrow) : make_uint2(0u, 0u);
             if (m < rows) {
                 const float sa_r = sSD[wave * 8 + r];
                 const float sm_mc = sSM[wave * 8 + r][c];
-                const uint2 hv = *(const uint2*)(h + (long)m * hrow + (long)c * n + gc);
                 const float nf[4] = {
-                    hcf_n(hv.x & 0xffffu, sm_mc, gf[0]),
-                    hcf_n(hv.x >> 16,     sm_mc, gf[1]),
-                    hcf_n(hv.y & 0xffffu, sm_mc, gf[2]),
-                    hcf_n(hv.y >> 16,     sm_mc, gf[3])
+                    hcf_n(hv_cur.x & 0xffffu, sm_mc, gf[0]),
+                    hcf_n(hv_cur.x >> 16,     sm_mc, gf[1]),
+                    hcf_n(hv_cur.y & 0xffffu, sm_mc, gf[2]),
+                    hcf_n(hv_cur.y >> 16,     sm_mc, gf[3])
                 };
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
@@ -1841,6 +2547,7 @@ void hcf_upmix_i8_kernel(
                     ax[r][e] += sg * nf[e];
                 }
             }
+            hv_cur = hv_nxt;
         }
     }
 
@@ -1858,11 +2565,11 @@ void hcf_upmix_i8_kernel(
             *(uint2*)(x + (long)m * xrow + gc) =
                 make_uint2((uint32_t)xb[0] | ((uint32_t)xb[1] << 16),
                            (uint32_t)xb[2] | ((uint32_t)xb[3] << 16));
-            if (q) {
+            if constexpr (HAS_Q) {
                 float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
                 am = r2d_wave_max(am);
                 uint32_t qw = 0u;
-                if (i8) {
+                if constexpr (I8) {
                     const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
                     if (lane == 0) qs[(long)m * srow + g] = s8;
                     const float inv = 1.0f / s8;
@@ -1880,7 +2587,7 @@ void hcf_upmix_i8_kernel(
                 }
                 *(uint32_t*)(q + (long)m * qrow + gc) = qw;
             }
-            if (rq) {
+            if constexpr (HAS_RQ) {
                 float r0 = xf[0], r1 = xf[1], r2 = xf[2], r3 = xf[3];
                 {
                     const float a0 = r0, b0 = r1, a1 = r2, b1 = r3;
@@ -1905,13 +2612,13 @@ void hcf_upmix_i8_kernel(
                 fwht_step([](float v) { return r2d_xor_lane<16>(v); }, 16);
                 float ra = fmaxf(fmaxf(fabsf(rw4[0]), fabsf(rw4[1])), fmaxf(fabsf(rw4[2]), fabsf(rw4[3])));
                 ra = r2d_wave_max(ra);
-                const float rsc = ra > 0.0f ? ra * (1.0f / (i8 ? 127.0f : 448.0f)) : 1.0f;
+                const float rsc = ra > 0.0f ? ra * (1.0f / (I8 ? 127.0f : 448.0f)) : 1.0f;
                 if (lane == 0) rs[(long)m * rsrow + g] = rsc;
                 const float rinv = 1.0f / rsc;
                 uint32_t rw = 0u;
 #pragma unroll
                 for (int e = 0; e < 4; ++e)
-                    rw |= (i8 ? (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(rw4[e] * rinv, -127.0f), 127.0f))
+                    rw |= (I8 ? (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(rw4[e] * rinv, -127.0f), 127.0f))
                               : r2d_fp8::f32_to_e4m3(fminf(fmaxf(rw4[e] * rinv, -448.0f), 448.0f)))
                           << (8 * e);
                 *(uint32_t*)(rq + (long)m * rqrow + gc) = rw;
@@ -2512,7 +3219,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
          * order, then silu of the mean over the streams, rounded to bf16, held as f16): every
          * block sums them for its rows rather than a launch before it. Four columns a thread. */
         const float inv_hc = 1.0f / (float)HC;
-        for (int idx = tid; idx < BM * (lr / 4); idx += NTH) {
+        for (int idx = tid; idx < ACC_N * (lr / 4); idx += NTH) {
             const int ml = idx / (lr / 4), jj = (idx - ml * (lr / 4)) * 4, m = m0 + ml;
             uint32_t w0 = 0u, w1 = 0u;
             if (m < rows) {
@@ -2761,8 +3468,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
             if (!q && !rq) continue;
             if (q) {
                 float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
-#pragma unroll
-                for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask));
+                am = r2d_xor_max<32>(am);
                 uint32_t qw = 0u;
                 if (i8) {
                     const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
@@ -2792,16 +3498,20 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
                 const float a0 = r[0], b0 = r[2], a1 = r[1], b1 = r[3];
                 r[0] = a0 + b0; r[2] = a0 - b0; r[1] = a1 + b1; r[3] = a1 - b1;
             }
-#pragma unroll
-            for (int mask = 1; mask < 32; mask <<= 1)
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const float o = __shfl_xor(r[e], mask);
-                    r[e] = (lane & mask) ? o - r[e] : r[e] + o;
-                }
+#define HC_HAD32_STEP(M_) do { \
+    const float o0 = r2d_xor_lane<M_>(r[0]); r[0] = (lane & (M_)) ? o0 - r[0] : r[0] + o0; \
+    const float o1 = r2d_xor_lane<M_>(r[1]); r[1] = (lane & (M_)) ? o1 - r[1] : r[1] + o1; \
+    const float o2 = r2d_xor_lane<M_>(r[2]); r[2] = (lane & (M_)) ? o2 - r[2] : r[2] + o2; \
+    const float o3 = r2d_xor_lane<M_>(r[3]); r[3] = (lane & (M_)) ? o3 - r[3] : r[3] + o3; \
+} while (0)
+            HC_HAD32_STEP(1);
+            HC_HAD32_STEP(2);
+            HC_HAD32_STEP(4);
+            HC_HAD32_STEP(8);
+            HC_HAD32_STEP(16);
+#undef HC_HAD32_STEP
             float ra = fmaxf(fmaxf(fabsf(r[0]), fabsf(r[1])), fmaxf(fabsf(r[2]), fabsf(r[3])));
-#pragma unroll
-            for (int mask = 16; mask; mask >>= 1) ra = fmaxf(ra, __shfl_xor(ra, mask));
+            ra = r2d_xor_max<32>(ra);
             /* the plain twin's code: int8 (libr4d's hc_rot_group<true>) or E4M3 */
             const float rsc = ra > 0.0f ? ra * (1.0f / (i8 ? 127.0f : 448.0f)) : 1.0f;
             if (lane == 0) rs[(long)m * rsrow + g] = rsc;
@@ -2834,6 +3544,493 @@ void hcf_upmix_kernel(
         D, P, pslice, pw, ns, up, uld, Up, h, hrow, gain, wadd, sc, x, xrow, q, qs, qrow, srow,
         rq, rs, rqrow, rsrow, rows, n, i8);
     if (CH::on) r2d_chain_done();
+}
+
+/* Rock D3F: zero-LDS, zero-barrier, low-VGPR 3-kernel split for dec1 upmix (lr == 320, MR <= 8).
+ * Replaces the 20-block LDS-staged hcf_upmix_kernel with:
+ *   1) hcf_dsum_dec1_kernel:      MR blocks x 128 threads, P[ns, MR, 320] -> Dd[MR, 320] (f16)
+ *   2) hcf_up_dec1_kernel:        HN/64 (160) blocks x 256 threads (4 lanes/row, coalesced) -> Nf
+ *   3) hcf_mix_quant_dec1_kernel: (n/128, MR) blocks x 32 threads (1 wave/(g,m)) -> x, q/qs, rq/rs */
+template <int MR, class CH = R2dUnchained>
+__global__ __launch_bounds__(128)
+void hcf_dsum_dec1_kernel(
+    const float* __restrict__ P, long pslice, int pw, int ns, uint16_t* __restrict__ Dd) {
+    if constexpr (CH::on) r2d_chain_wait();
+    const int m = blockIdx.x, tid = threadIdx.x;
+    if (tid < 80) {
+        const int jj = tid * 4;
+        const float* pp = P + (long)m * pw + jj;
+        float4 t[kHcfDecS];
+#pragma unroll
+        for (int s = 0; s < kHcfDecS; ++s)
+            t[s] = s < ns ? *(const float4*)(pp + (long)s * pslice) : make_float4(0.f, 0.f, 0.f, 0.f);
+        float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+        for (int s = 0; s < kHcfDecS; ++s)
+            if (s < ns) { v[0] += t[s].x; v[1] += t[s].y; v[2] += t[s].z; v[3] += t[s].w; }
+        uint32_t dv[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            float u = v[e] * 0.25f;
+            u = u * hcf_sigmoid(u);
+            dv[e] = hcf_pk16(bf16_to_f32(f32_to_bf16(u)), 0.0f) & 0xffffu;
+        }
+        *(uint2*)(Dd + (long)m * 320 + jj) = make_uint2(dv[0] | (dv[1] << 16), dv[2] | (dv[3] << 16));
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+/* Rock D1: zero-LDS, zero-barrier reduction of P[ns, MR, 320] -> sDd[m, 320] folded directly into
+ * hcf_up_dec1_kernel / hcf_up_mix_quant_dec1_kernel (eliminates hcf_dsum_dec1_kernel launch and
+ * global Dd round-trip). Accumulates in batches of 4 in exact ascending order s=0..ns-1 for
+ * bit-identical rounding with lower VGPR footprint. */
+__device__ __forceinline__ void hcf_dsum_dec1_to_sdd(
+    const float* __restrict__ P, long pslice, int pw, int ns, int m, uint16_t* sDd, int tid) {
+    if (tid < 80) {
+        const int jj = tid * 4;
+        const float* pp = P + (long)m * pw + jj;
+        float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+        for (int s0 = 0; s0 < kHcfDecS; s0 += 4) {
+            const float4 t0 = (s0 + 0 < ns) ? *(const float4*)(pp + (long)(s0 + 0) * pslice) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 t1 = (s0 + 1 < ns) ? *(const float4*)(pp + (long)(s0 + 1) * pslice) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 t2 = (s0 + 2 < ns) ? *(const float4*)(pp + (long)(s0 + 2) * pslice) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 t3 = (s0 + 3 < ns) ? *(const float4*)(pp + (long)(s0 + 3) * pslice) : make_float4(0.f, 0.f, 0.f, 0.f);
+            if (s0 + 0 < ns) { v[0] += t0.x; v[1] += t0.y; v[2] += t0.z; v[3] += t0.w; }
+            if (s0 + 1 < ns) { v[0] += t1.x; v[1] += t1.y; v[2] += t1.z; v[3] += t1.w; }
+            if (s0 + 2 < ns) { v[0] += t2.x; v[1] += t2.y; v[2] += t2.z; v[3] += t2.w; }
+            if (s0 + 3 < ns) { v[0] += t3.x; v[1] += t3.y; v[2] += t3.z; v[3] += t3.w; }
+        }
+        uint32_t dv[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            float u = v[e] * 0.25f;
+            u = u * hcf_sigmoid(u);
+            dv[e] = hcf_pk16(bf16_to_f32(f32_to_bf16(u)), 0.0f) & 0xffffu;
+        }
+        *(uint2*)(sDd + (long)m * 320 + jj) = make_uint2(dv[0] | (dv[1] << 16), dv[2] | (dv[3] << 16));
+    }
+}
+
+template <int CTRL>
+__device__ __forceinline__ float hcf_qperm(float v) {
+    return __builtin_bit_cast(float,
+        __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), CTRL, 0xF, 0xF, true));
+}
+
+template <int MR, class CH = R2dUnchained>
+__global__ __launch_bounds__(128)
+void hcf_up_dec1_kernel(
+    const uint16_t* __restrict__ Dd, const uint8_t* __restrict__ up, long uld,
+    uint16_t* __restrict__ out_sg, int HN) {
+    if constexpr (CH::on) r2d_chain_wait();
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int row_in_wave = lane >> 2, sublane = lane & 3;
+    const int R = blockIdx.x * 32 + wave * 8 + row_in_wave;
+    const uint8_t* wrow = up + (long)R * uld;
+    const float my_sc = __builtin_nontemporal_load((const float*)(wrow + 320) + sublane) * 256.0f;
+    const float ws0 = hcf_qperm<0x00>(my_sc);
+    const float ws1 = hcf_qperm<0x55>(my_sc);
+    const float ws2 = hcf_qperm<0xAA>(my_sc);
+    const float ws3 = hcf_qperm<0xFF>(my_sc);
+
+    __shared__ __align__(16) uint16_t sDd[MR * 320];
+    constexpr int kDdVecs = (MR * 320) / 8;
+    for (int idx = tid; idx < kDdVecs; idx += 128)
+        ((uint4*)sDd)[idx] = ((const uint4*)Dd)[idx];
+    /* Overlap first W_up GDDR6 fetch with sDd LDS staging barrier when MR <= 8 (high occupancy). */
+    r2d_u32x4 cur_v{};
+    if constexpr (MR <= 8)
+        cur_v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + sublane * 16));
+    __syncthreads();
+
+    float acc[MR];
+#pragma unroll
+    for (int m = 0; m < MR; ++m) acc[m] = 0.0f;
+    if constexpr (MR <= 8) {
+        auto do_t = [&](int t, const float w0, const float w1, const float w2, const float w3) {
+            const int u0 = t * 4;
+            const int u = u0 + sublane;
+            r2d_u32x4 nxt_v{};
+            if (t < 4)
+                nxt_v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + (u + 4) * 16));
+            const uint4 cv = make_uint4(cur_v[0], cur_v[1], cur_v[2], cur_v[3]);
+            uint32_t bd[8];
+            hcf_codes16(cv, bd);
+            const int k = u * 16;
+#pragma unroll
+            for (int m = 0; m < MR; ++m) {
+                const uint4 d0 = *(const uint4*)(sDd + (long)m * 320 + k);
+                const uint4 d1 = *(const uint4*)(sDd + (long)m * 320 + k + 8);
+                const float dt = r2d_hcf::fdot2(
+                    d0.x, bd[0],
+                    r2d_hcf::fdot2(
+                        d0.y, bd[1],
+                        r2d_hcf::fdot2(
+                            d0.z, bd[2],
+                            r2d_hcf::fdot2(
+                                d0.w, bd[3],
+                                r2d_hcf::fdot2(
+                                    d1.x, bd[4],
+                                    r2d_hcf::fdot2(
+                                        d1.y, bd[5],
+                                        r2d_hcf::fdot2(d1.z, bd[6],
+                                                       r2d_hcf::fdot2_zero(d1.w, bd[7]))))))));
+                const float p0 = dt;
+                const float p1 = hcf_qperm<0x55>(dt);
+                const float p2 = hcf_qperm<0xAA>(dt);
+                const float p3 = hcf_qperm<0xFF>(dt);
+                if (sublane == 0) {
+                    acc[m] = fmaf(w0, p0, acc[m]);
+                    acc[m] = fmaf(w1, p1, acc[m]);
+                    acc[m] = fmaf(w2, p2, acc[m]);
+                    acc[m] = fmaf(w3, p3, acc[m]);
+                }
+            }
+            cur_v = nxt_v;
+        };
+        do_t(0, ws0, ws0, ws0, ws0);
+        do_t(1, ws0, ws1, ws1, ws1);
+        do_t(2, ws1, ws1, ws2, ws2);
+        do_t(3, ws2, ws2, ws2, ws3);
+        do_t(4, ws3, ws3, ws3, ws3);
+    } else {
+#pragma unroll 1
+        for (int t = 0; t < 5; ++t) {
+            const int u0 = t * 4;
+            const int u = u0 + sublane;
+            const r2d_u32x4 v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + u * 16));
+            const uint4 cv = make_uint4(v[0], v[1], v[2], v[3]);
+            const float w0 = (u0 + 0 < 5) ? ws0 : (u0 + 0 < 10) ? ws1 : (u0 + 0 < 15) ? ws2 : ws3;
+            const float w1 = (u0 + 1 < 5) ? ws0 : (u0 + 1 < 10) ? ws1 : (u0 + 1 < 15) ? ws2 : ws3;
+            const float w2 = (u0 + 2 < 5) ? ws0 : (u0 + 2 < 10) ? ws1 : (u0 + 2 < 15) ? ws2 : ws3;
+            const float w3 = (u0 + 3 < 5) ? ws0 : (u0 + 3 < 10) ? ws1 : (u0 + 3 < 15) ? ws2 : ws3;
+            uint32_t bd[8];
+            hcf_codes16(cv, bd);
+            const int k = u * 16;
+#pragma unroll
+            for (int m = 0; m < MR; ++m) {
+                const uint4 d0 = *(const uint4*)(sDd + (long)m * 320 + k);
+                const uint4 d1 = *(const uint4*)(sDd + (long)m * 320 + k + 8);
+                const float dt = r2d_hcf::fdot2(
+                    d0.x, bd[0],
+                    r2d_hcf::fdot2(
+                        d0.y, bd[1],
+                        r2d_hcf::fdot2(
+                            d0.z, bd[2],
+                            r2d_hcf::fdot2(
+                                d0.w, bd[3],
+                                r2d_hcf::fdot2(
+                                    d1.x, bd[4],
+                                    r2d_hcf::fdot2(
+                                        d1.y, bd[5],
+                                        r2d_hcf::fdot2(d1.z, bd[6],
+                                                       r2d_hcf::fdot2_zero(d1.w, bd[7]))))))));
+                const float p0 = dt;
+                const float p1 = hcf_qperm<0x55>(dt);
+                const float p2 = hcf_qperm<0xAA>(dt);
+                const float p3 = hcf_qperm<0xFF>(dt);
+                if (sublane == 0) {
+                    acc[m] = fmaf(w0, p0, acc[m]);
+                    acc[m] = fmaf(w1, p1, acc[m]);
+                    acc[m] = fmaf(w2, p2, acc[m]);
+                    acc[m] = fmaf(w3, p3, acc[m]);
+                }
+            }
+        }
+    }
+    if (sublane == 0) {
+#pragma unroll
+        for (int m = 0; m < MR; ++m)
+            out_sg[(long)m * HN + R] = f32_to_bf16(hcf_sigmoid(acc[m]));
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+/* S4C-2: zero-recompute mix+quant reading preserved f16 Nf directly (drops all h, gain, sc reads
+ * and hcf_n math), 1 wave/(g,m). Factored into helper so Rock D1b fuses it into up_dec1 at MR=1. */
+__device__ __forceinline__ void hcf_mix_quant_dec1_group(
+    int g, int m, int lane,
+    const uint16_t* __restrict__ sg, const uint16_t* __restrict__ Nf,
+    uint16_t* __restrict__ x, long xrow,
+    uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
+    uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
+    int n, int HN, int i8) {
+    const int i0 = lane * 4;
+    const long gc = (long)g * 128 + i0;
+    float ax[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const long kb = (long)c * n + gc;
+        const uint2 nv = *(const uint2*)(Nf + (long)m * HN + kb);
+        const uint2 sv = *(const uint2*)(sg + (long)m * HN + kb);
+        const uint32_t nw[2] = { nv.x, nv.y }, sw[2] = { sv.x, sv.y };
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint16_t nh = (uint16_t)((e & 1) ? (nw[e >> 1] >> 16) : (nw[e >> 1] & 0xffffu));
+            const uint16_t sb = (uint16_t)((e & 1) ? (sw[e >> 1] >> 16) : (sw[e >> 1] & 0xffffu));
+            ax[e] += bf16_to_f32(sb) * __half2float(__ushort_as_half(nh));
+        }
+    }
+    float xf[4];
+    uint16_t xb[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        xb[e] = f32_to_bf16(ax[e] * 0.25f);
+        xf[e] = bf16_to_f32(xb[e]);
+    }
+    *(uint2*)(x + (long)m * xrow + gc) =
+        make_uint2((uint32_t)xb[0] | ((uint32_t)xb[1] << 16),
+                   (uint32_t)xb[2] | ((uint32_t)xb[3] << 16));
+    if (q) {
+        float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
+        am = r2d_xor_max<32>(am);
+        uint32_t qw = 0u;
+        if (i8) {
+            const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
+            if (lane == 0) qs[(long)m * srow + g] = s8;
+            const float inv = 1.0f / s8;
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                qw |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf[e] * inv, -127.0f), 127.0f))
+                      << (8 * e);
+        } else {
+            const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
+            if (lane == 0) qs[(long)m * srow + g] = s8;
+            const float inv = 1.0f / s8;
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                qw |= r2d_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
+        }
+        *(uint32_t*)(q + (long)m * qrow + gc) = qw;
+    }
+    if (rq) {
+        float r[4] = { xf[0], xf[1], xf[2], xf[3] };
+        {
+            const float a0 = r[0], b0 = r[1], a1 = r[2], b1 = r[3];
+            r[0] = a0 + b0; r[1] = a0 - b0; r[2] = a1 + b1; r[3] = a1 - b1;
+        }
+        {
+            const float a0 = r[0], b0 = r[2], a1 = r[1], b1 = r[3];
+            r[0] = a0 + b0; r[2] = a0 - b0; r[1] = a1 + b1; r[3] = a1 - b1;
+        }
+#define HC_HAD32_STEP(M_) do { \
+    const float o0 = r2d_xor_lane<M_>(r[0]); r[0] = (lane & (M_)) ? o0 - r[0] : r[0] + o0; \
+    const float o1 = r2d_xor_lane<M_>(r[1]); r[1] = (lane & (M_)) ? o1 - r[1] : r[1] + o1; \
+    const float o2 = r2d_xor_lane<M_>(r[2]); r[2] = (lane & (M_)) ? o2 - r[2] : r[2] + o2; \
+    const float o3 = r2d_xor_lane<M_>(r[3]); r[3] = (lane & (M_)) ? o3 - r[3] : r[3] + o3; \
+} while (0)
+        HC_HAD32_STEP(1);
+        HC_HAD32_STEP(2);
+        HC_HAD32_STEP(4);
+        HC_HAD32_STEP(8);
+        HC_HAD32_STEP(16);
+#undef HC_HAD32_STEP
+        float ra = fmaxf(fmaxf(fabsf(r[0]), fabsf(r[1])), fmaxf(fabsf(r[2]), fabsf(r[3])));
+        ra = r2d_xor_max<32>(ra);
+        const float rsc = ra > 0.0f ? ra * (1.0f / (i8 ? 127.0f : 448.0f)) : 1.0f;
+        if (lane == 0) rs[(long)m * rsrow + g] = rsc;
+        const float rinv = 1.0f / rsc;
+        uint32_t rw = 0u;
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+            rw |= (i8 ? (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(r[e] * rinv, -127.0f), 127.0f))
+                      : r2d_fp8::f32_to_e4m3(fminf(fmaxf(r[e] * rinv, -448.0f), 448.0f)))
+                  << (8 * e);
+        *(uint32_t*)(rq + (long)m * rqrow + gc) = rw;
+    }
+}
+
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(32)
+void hcf_mix_quant_dec1_kernel(
+    const uint16_t* __restrict__ sg, const uint16_t* __restrict__ Nf,
+    uint16_t* __restrict__ x, long xrow,
+    uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
+    uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
+    int n, int HN, int i8) {
+    if constexpr (CH::on) r2d_chain_wait();
+    hcf_mix_quant_dec1_group(blockIdx.x, blockIdx.y, threadIdx.x, sg, Nf, x, xrow,
+                             q, qs, qrow, srow, rq, rs, rqrow, rsrow, n, HN, i8);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+/* Rock D10A: 1280-wave 4-stream-in-block fused dsum + up + mix + quant for MR == 1
+ * (hc == 4, lr == 320, n % 128 == 0, n / 128 <= 160). Launches 160 blocks x 256 threads
+ * (8 waves/block = 1280 waves, 1 row/wave), eliminating the global out_sg round-trip completely,
+ * halving hcf_dsum_dec1_to_sdd L2 traffic and done_ctr atomic contention, and cutting epilogue
+ * global reads 8x (256 B of x vs 2048 B of out_sg + Nf). Bit-identical to the unfused path. */
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(256)
+void hcf_up_mix_quant_dec1_kernel(
+    const float* __restrict__ P, long pslice, int pw, int ns,
+    const uint8_t* __restrict__ up, long uld,
+    const uint16_t* __restrict__ Nf,
+    unsigned int* __restrict__ done_ctr,
+    uint16_t* __restrict__ x, long xrow,
+    uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
+    uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
+    int n, int HN, int i8) {
+    (void)xrow; (void)qrow; (void)srow; (void)rqrow; (void)rsrow; (void)HN;
+    if constexpr (CH::on) r2d_chain_wait();
+    constexpr int COLS = 16;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int row_in_wave = lane >> 2, sublane = lane & 3;
+    const int g = blockIdx.x, tile = blockIdx.y;
+    const int col0 = g * 128 + tile * COLS;
+    const int c = wave & 3;
+    const int seg = wave >> 2;
+    const int local_col = seg * 8 + row_in_wave;
+    const int R = c * n + col0 + local_col;
+    const uint8_t* wrow = up + (long)R * uld;
+    const float my_sc = __builtin_nontemporal_load((const float*)(wrow + 320) + sublane) * 256.0f;
+    const float ws0 = hcf_qperm<0x00>(my_sc);
+    const float ws1 = hcf_qperm<0x55>(my_sc);
+    const float ws2 = hcf_qperm<0xAA>(my_sc);
+    const float ws3 = hcf_qperm<0xFF>(my_sc);
+
+    r2d_u32x4 cur_v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + sublane * 16));
+    __shared__ __align__(16) uint16_t sDd[320];
+    __shared__ __align__(16) uint16_t s_sg[4][COLS];
+    hcf_dsum_dec1_to_sdd(P, pslice, pw, ns, 0, sDd, tid);
+    __syncthreads();
+
+    float acc = 0.0f;
+    auto do_t = [&](int t, const float w0, const float w1, const float w2, const float w3) {
+        const int u0 = t * 4;
+        const int u = u0 + sublane;
+        r2d_u32x4 nxt_v{};
+        if (t < 4)
+            nxt_v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + (u + 4) * 16));
+        const uint4 cv = make_uint4(cur_v[0], cur_v[1], cur_v[2], cur_v[3]);
+        uint32_t bd[8];
+        hcf_codes16(cv, bd);
+        const int k = u * 16;
+        const uint4 d0 = *(const uint4*)(sDd + k);
+        const uint4 d1 = *(const uint4*)(sDd + k + 8);
+        const float dt = r2d_hcf::fdot2(
+            d0.x, bd[0],
+            r2d_hcf::fdot2(
+                d0.y, bd[1],
+                r2d_hcf::fdot2(
+                    d0.z, bd[2],
+                    r2d_hcf::fdot2(
+                        d0.w, bd[3],
+                        r2d_hcf::fdot2(
+                            d1.x, bd[4],
+                            r2d_hcf::fdot2(
+                                d1.y, bd[5],
+                                r2d_hcf::fdot2(d1.z, bd[6],
+                                               r2d_hcf::fdot2_zero(d1.w, bd[7]))))))));
+        const float p0 = dt;
+        const float p1 = hcf_qperm<0x55>(dt);
+        const float p2 = hcf_qperm<0xAA>(dt);
+        const float p3 = hcf_qperm<0xFF>(dt);
+        if (sublane == 0) {
+            acc = fmaf(w0, p0, acc);
+            acc = fmaf(w1, p1, acc);
+            acc = fmaf(w2, p2, acc);
+            acc = fmaf(w3, p3, acc);
+        }
+        cur_v = nxt_v;
+    };
+    do_t(0, ws0, ws0, ws0, ws0);
+    do_t(1, ws0, ws1, ws1, ws1);
+    do_t(2, ws1, ws1, ws2, ws2);
+    do_t(3, ws2, ws2, ws2, ws3);
+    do_t(4, ws3, ws3, ws3, ws3);
+
+    if (sublane == 0)
+        s_sg[c][local_col] = f32_to_bf16(hcf_sigmoid(acc));
+    __syncthreads();
+
+    if (wave == 0) {
+        if (lane < COLS) {
+            float ax = 0.0f;
+#pragma unroll
+            for (int cc = 0; cc < 4; ++cc) {
+                const uint16_t nh = Nf[(long)cc * n + col0 + lane];
+                ax += bf16_to_f32(s_sg[cc][lane]) * __half2float(__ushort_as_half(nh));
+            }
+            x[col0 + lane] = f32_to_bf16(ax * 0.25f);
+        }
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        unsigned prev = 0u;
+        if (lane == 0)
+            prev = __hip_atomic_fetch_add(done_ctr + g, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        prev = (unsigned)__builtin_amdgcn_readfirstlane((int)prev);
+        if (prev == 7u) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            const long gc = (long)g * 128 + lane * 4;
+            const uint2 xv = *(const uint2*)(x + gc);
+            const uint32_t xw[2] = { xv.x, xv.y };
+            float xf[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint16_t xb = (uint16_t)((e & 1) ? (xw[e >> 1] >> 16) : (xw[e >> 1] & 0xffffu));
+                xf[e] = bf16_to_f32(xb);
+            }
+            if (q) {
+                float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
+                am = r2d_xor_max<32>(am);
+                uint32_t qw = 0u;
+                if (i8) {
+                    const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
+                    if (lane == 0) qs[g] = s8;
+                    const float inv = 1.0f / s8;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        qw |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf[e] * inv, -127.0f), 127.0f))
+                              << (8 * e);
+                } else {
+                    const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
+                    if (lane == 0) qs[g] = s8;
+                    const float inv = 1.0f / s8;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        qw |= r2d_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
+                }
+                *(uint32_t*)(q + gc) = qw;
+            }
+            if (rq) {
+                float r[4] = { xf[0], xf[1], xf[2], xf[3] };
+                {
+                    const float a0 = r[0], b0 = r[1], a1 = r[2], b1 = r[3];
+                    r[0] = a0 + b0; r[1] = a0 - b0; r[2] = a1 + b1; r[3] = a1 - b1;
+                }
+                {
+                    const float a0 = r[0], b0 = r[2], a1 = r[1], b1 = r[3];
+                    r[0] = a0 + b0; r[2] = a0 - b0; r[1] = a1 + b1; r[3] = a1 - b1;
+                }
+#define HC_HAD32_STEP(M_) do { \
+    const float o0 = r2d_xor_lane<M_>(r[0]); r[0] = (lane & (M_)) ? o0 - r[0] : r[0] + o0; \
+    const float o1 = r2d_xor_lane<M_>(r[1]); r[1] = (lane & (M_)) ? o1 - r[1] : r[1] + o1; \
+    const float o2 = r2d_xor_lane<M_>(r[2]); r[2] = (lane & (M_)) ? o2 - r[2] : r[2] + o2; \
+    const float o3 = r2d_xor_lane<M_>(r[3]); r[3] = (lane & (M_)) ? o3 - r[3] : r[3] + o3; \
+} while (0)
+                HC_HAD32_STEP(1);
+                HC_HAD32_STEP(2);
+                HC_HAD32_STEP(4);
+                HC_HAD32_STEP(8);
+                HC_HAD32_STEP(16);
+#undef HC_HAD32_STEP
+                float ra = fmaxf(fmaxf(fabsf(r[0]), fabsf(r[1])), fmaxf(fabsf(r[2]), fabsf(r[3])));
+                ra = r2d_xor_max<32>(ra);
+                const float rsc = ra > 0.0f ? ra * (1.0f / (i8 ? 127.0f : 448.0f)) : 1.0f;
+                if (lane == 0) rs[g] = rsc;
+                const float rinv = 1.0f / rsc;
+                uint32_t rw = 0u;
+#pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    rw |= (i8 ? (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(r[e] * rinv, -127.0f), 127.0f))
+                              : r2d_fp8::f32_to_e4m3(fminf(fmaxf(r[e] * rinv, -448.0f), 448.0f)))
+                          << (8 * e);
+                *(uint32_t*)(rq + gc) = rw;
+            }
+        }
+    }
+    if constexpr (CH::on) r2d_chain_done();
 }
 
 /* Scratch of the fast path at band M: the scale table, then the partials of whichever form a
@@ -2930,7 +4127,8 @@ extern "C" void r2d_hc_read_pin_prefill(int form) { g_hc_prefill_form = form; }
  * takes it), else the launches' result. */
 
 static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps, float wadd,
-                      const uint16_t* injpp = nullptr, long iprow = 0) {
+                      const uint16_t* injpp = nullptr, long iprow = 0, void* ar_inst = nullptr,
+                      const R2dArGather* g_in = nullptr) {
     const RadTensor* h    = r2d_opt(a, HCR_H);
     const RadTensor* w    = r2d_opt(a, HCR_W);
     const RadTensor* down = r2d_opt(a, HCR_DOWN);
@@ -3022,11 +4220,114 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
         const long pd = (long)lr * (HN / 16);
 
         if (hcf_pf_i8_on()) {
+            const int nup_blk = (int)((HN + 7) / 8);
+            const int ndn_blk = (int)((pd + 255) / 256);
+            int8_t*   pf_Wup_q = nullptr;
+            float*    pf_Wup_s = nullptr;
+            int8_t*   pf_Wdn_q = nullptr;
+            float*    pf_Wdn_s = nullptr;
+            bool      cache_hit = false;
+
+            if (a->instance && hc_wcache_enabled()) {
+                auto* cache_inst = static_cast<HcWCacheInst*>(a->instance);
+                const HcWCacheKey cache_key{ upp, dp, (int)HN, (int)lr };
+                std::unique_lock<std::mutex> cache_lk(cache_inst->mu);
+                auto it = cache_inst->map.find(cache_key);
+                if (it != cache_inst->map.end()) {
+                    bool sync_ok = true;
+                    if (!it->second.host_synced && it->second.first_stream != (void*)st) {
+                        if (hipStreamSynchronize((hipStream_t)it->second.first_stream) == hipSuccess)
+                            it->second.host_synced = true;
+                        else
+                            sync_ok = false;
+                    }
+                    if (sync_ok) {
+                        pf_Wup_q  = it->second.wup_q;
+                        pf_Wup_s  = it->second.wup_s;
+                        pf_Wdn_q  = it->second.wdn_q;
+                        pf_Wdn_s  = it->second.wdn_s;
+                        cache_hit = true;
+                        /* Same launch as the miss path, so a recorded pass issues the same
+                         * dispatches whether or not the cache was filled during its recording;
+                         * the kernel returns at once once done_flag is set. */
+                        if (it->second.done_flag)
+                            hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
+                                upp, uld, pf_Wup_q, pf_Wup_s, (int)r2d_hc8::up_group(lr),
+                                dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
+                                (int)HN, (int)lr, pd, nup_blk, it->second.done_flag);
+                    }
+                } else {
+                    size_t woff = 0;
+                    const size_t o_wup_q = woff; woff = up256(woff + (size_t)HN * lr);
+                    const size_t o_wup_s = woff; woff = up256(woff + (size_t)HN * 4);
+                    const size_t o_wdn_q = woff; woff = up256(woff + (size_t)lr * HN);
+                    const size_t o_wdn_s = woff; woff = up256(woff + (size_t)(HN >> 7) * lr * 4);
+                    const size_t o_done  = woff; woff = up256(woff + 2 * sizeof(uint32_t));
+                    const size_t alloc_bytes = woff;
+                    int cur_dev = 0;
+                    if (hipGetDevice(&cur_dev) == hipSuccess) {
+                        size_t free_b = 0, tot_b = 0;
+                        if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
+                            free_b >= alloc_bytes + (256ull << 20)) {
+                            uint8_t* ptr = nullptr;
+                            if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
+                                int8_t* wup_q = (int8_t*)(ptr + o_wup_q);
+                                float*  wup_s = (float*)(ptr + o_wup_s);
+                                int8_t* wdn_q = (int8_t*)(ptr + o_wdn_q);
+                                float*  wdn_s = (float*)(ptr + o_wdn_s);
+                                uint32_t* done = (uint32_t*)(ptr + o_done);
+                                if (hipMemset(done, 0, 2 * sizeof(uint32_t)) != hipSuccess) {
+                                    (void)hipFree(ptr);
+                                    return R2D_NO(RAD_E_DEVICE);
+                                }
+                                /* Decode once on `st` (never HIP's null stream 0, which would make ROClr create
+                                 * extra HSA + SDMA queues on gfx1030 and fill all 8/8 HQDs). Same-stream callers
+                                 * are ordered by stream order; cross-stream callers sync `first_stream` once. */
+                                hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
+                                    upp, uld, wup_q, wup_s, (int)r2d_hc8::up_group(lr),
+                                    dp, dld, wdn_q, wdn_s, (int)r2d_hc8::down_group(HN),
+                                    (int)HN, (int)lr, pd, nup_blk, done);
+                                if (hipGetLastError() == hipSuccess) {
+                                    HcWCacheEntry ent{};
+                                    ent.dev          = cur_dev;
+                                    ent.base         = ptr;
+                                    ent.wup_q        = wup_q;
+                                    ent.wup_s        = wup_s;
+                                    ent.wdn_q        = wdn_q;
+                                    ent.wdn_s        = wdn_s;
+                                    ent.done_flag    = done;
+                                    ent.bytes        = alloc_bytes;
+                                    ent.first_stream = (void*)st;
+                                    ent.host_synced  = false;
+                                    cache_inst->map.emplace(cache_key, ent);
+                                    pf_Wup_q  = wup_q;
+                                    pf_Wup_s  = wup_s;
+                                    pf_Wdn_q  = wdn_q;
+                                    pf_Wdn_s  = wdn_s;
+                                    cache_hit = true;
+                                } else {
+                                    (void)hipFree(ptr);
+                                    return R2D_NO(RAD_E_DEVICE);
+                                }
+                            }
+                        } else {
+                            static bool warned = false;
+                            if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
+                                std::fprintf(stderr, "r2d_hc_read: HcWCache headroom guard on dev %d (free=%.1f MiB, need=%.1f MiB); using scratch decode\n",
+                                             cur_dev, (double)free_b / (1024*1024),
+                                             (double)(alloc_bytes + (256ull << 20)) / (1024*1024));
+                        }
+                    }
+                }
+            }
+
             size_t off = 0;
-            int8_t*   pf_Wup_q = (int8_t*)(scr + off);   off = up256(off + (size_t)HN * lr);
-            float*    pf_Wup_s = (float*)(scr + off);    off = up256(off + (size_t)HN * 4);
-            int8_t*   pf_Wdn_q = (int8_t*)(scr + off);   off = up256(off + (size_t)lr * HN);
-            float*    pf_Wdn_s = (float*)(scr + off);    off = up256(off + (size_t)(HN >> 7) * lr * 4);
+            if (!pf_Wup_q) {
+                pf_Wup_q = (int8_t*)(scr + off);   off = up256(off + (size_t)HN * lr);
+                pf_Wup_s = (float*)(scr + off);    off = up256(off + (size_t)HN * 4);
+                pf_Wdn_q = (int8_t*)(scr + off);   off = up256(off + (size_t)lr * HN);
+                pf_Wdn_s = (float*)(scr + off);    off = up256(off + (size_t)(HN >> 7) * lr * 4);
+            }
             float*    pf_sm    = (float*)(scr + off);    off = up256(off + (size_t)sr_max * 4 * 4);
             int8_t*   pf_Nf_q  = (int8_t*)(scr + off);   off = up256(off + (size_t)sr_max * HN);
             float*    pf_Nf_s  = (float*)(scr + off);    off = up256(off + (size_t)sr_max * (HN >> 7) * 4);
@@ -3034,12 +4335,12 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
             int8_t*   pf_Dd_q  = (int8_t*)(scr + off);   off = up256(off + (size_t)sr_max * lr);
             float*    pf_Dd_s  = (float*)(scr + off);
 
-            const int nup_blk = (int)((HN + 7) / 8);
-            const int ndn_blk = (int)((pd + 255) / 256);
-            hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
-                upp, uld, pf_Wup_q, pf_Wup_s, (int)r2d_hc8::up_group(lr),
-                dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
-                (int)HN, (int)lr, pd, nup_blk);
+            if (!cache_hit) {
+                hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
+                    upp, uld, pf_Wup_q, pf_Wup_s, (int)r2d_hc8::up_group(lr),
+                    dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
+                    (int)HN, (int)lr, pd, nup_blk, nullptr);
+            }
 
             for (long long r0 = 0; r0 < rows; r0 += kHcfPfSlice) {
                 const int sr = (int)std::min(kHcfPfSlice, rows - r0);
@@ -3055,28 +4356,47 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                         hs, hrow, wp, wadd, ip, pf_sm, pf_Nf_q, pf_Nf_s,
                         injp ? injp + r0 * irow : nullptr, irow, (int)n, eps);
                 }
-                if (lr == 320) {
-                    hcf_down_i8_160_kernel<kHcfPfS><<<dim3((unsigned)(lr / 160), (unsigned)((sr + 63) / 64), (unsigned)kHcfPfS), 320, 0, st>>>(
-                        pf_Nf_q, pf_Nf_s, pf_Wdn_q, pf_Wdn_s, pf_P, pslice_pf, sr, (int)HN, (int)lr);
-                } else {
-                    hcf_down_i8_kernel<kHcfPfS><<<dim3((unsigned)((lr + 127) / 128), (unsigned)((sr + 63) / 64), (unsigned)kHcfPfS), 256, 0, st>>>(
-                        pf_Nf_q, pf_Nf_s, pf_Wdn_q, pf_Wdn_s, pf_P, pslice_pf, sr, (int)HN, (int)lr);
-                }
+                if ((lr % 64) != 0) return R2D_NO(RAD_E_UNSUPPORTED);
+                hcf_down_i8_64_kernel<kHcfPfS><<<dim3((unsigned)(lr / 64), (unsigned)((sr + 63) / 64), (unsigned)kHcfPfS), 128, 0, st>>>(
+                    pf_Nf_q, pf_Nf_s, pf_Wdn_q, pf_Wdn_s, pf_P, pslice_pf, sr, (int)HN, (int)lr);
                 hcf_dsum_i8_kernel<kHcfPfS><<<dim3((unsigned)((sr + 7) / 8)), 256, 0, st>>>(
                     pf_P, pslice_pf, pf_Dd_q, pf_Dd_s, sr, (int)lr);
-                if (lr == 320) {
-                    hcf_upmix_i8_kernel<320><<<dim3((unsigned)((sr + 63) / 64), (unsigned)(n / 128)), 256, 0, st>>>(
-                        pf_Dd_q, pf_Dd_s, pf_Wup_q, pf_Wup_s, hs, hrow, wp, wadd, pf_sm, xp + r0 * xrow, xrow,
-                        qp ? qp + r0 * qrow : nullptr, qsp ? qsp + r0 * srow : nullptr, qrow, srow,
-                        rqp ? rqp + r0 * rqrow : nullptr, rsp ? rsp + r0 * rsrow : nullptr, rqrow, rsrow,
-                        sr, (int)n, i8);
-                } else {
-                    hcf_upmix_i8_kernel<256><<<dim3((unsigned)((sr + 63) / 64), (unsigned)(n / 128)), 256, 0, st>>>(
-                        pf_Dd_q, pf_Dd_s, pf_Wup_q, pf_Wup_s, hs, hrow, wp, wadd, pf_sm, xp + r0 * xrow, xrow,
-                        qp ? qp + r0 * qrow : nullptr, qsp ? qsp + r0 * srow : nullptr, qrow, srow,
-                        rqp ? rqp + r0 * rqrow : nullptr, rsp ? rsp + r0 * rsrow : nullptr, rqrow, rsrow,
-                        sr, (int)n, i8);
-                }
+                const bool use_bm32 = (sr <= 512);
+                const dim3 ugrid(
+                    use_bm32 ? (unsigned)((sr + 31) / 32) : (unsigned)((sr + 63) / 64),
+                    (unsigned)(n / 128));
+                uint8_t* qp_s = qp ? qp + r0 * qrow : nullptr;
+                float* qsp_s = qsp ? qsp + r0 * srow : nullptr;
+                uint8_t* rqp_s = rqp ? rqp + r0 * rqrow : nullptr;
+                float* rsp_s = rsp ? rsp + r0 * rsrow : nullptr;
+#define HCF_UP_I8(LR_, HQ_, HRQ_, BM_, NW_, I8_)                                                   \
+                hcf_upmix_i8_kernel<LR_, HQ_, HRQ_, BM_, NW_, I8_><<<ugrid, (NW_) * 32, 0, st>>>(  \
+                    pf_Dd_q, pf_Dd_s, pf_Wup_q, pf_Wup_s, hs, hrow, wp, wadd, pf_sm,               \
+                    xp + r0 * xrow, xrow, qp_s, qsp_s, qrow, srow, rqp_s, rsp_s, rqrow, rsrow,     \
+                    sr, (int)n)
+#define HCF_UP_I8_BM(LR_, HQ_, HRQ_, I8_)                                                          \
+                do {                                                                               \
+                    if (use_bm32) HCF_UP_I8(LR_, HQ_, HRQ_, 32, 4, I8_);                           \
+                    else          HCF_UP_I8(LR_, HQ_, HRQ_, 64, 8, I8_);                           \
+                } while (0)
+#define HCF_UP_I8_Q(LR_, I8_)                                                                      \
+                do {                                                                               \
+                    if (qp_s && rqp_s)      HCF_UP_I8_BM(LR_, true,  true,  I8_);                  \
+                    else if (qp_s)          HCF_UP_I8_BM(LR_, true,  false, I8_);                  \
+                    else if (rqp_s)         HCF_UP_I8_BM(LR_, false, true,  I8_);                  \
+                    else                    HCF_UP_I8_BM(LR_, false, false, I8_);                  \
+                } while (0)
+#define HCF_UP_I8_LR(LR_)                                                                          \
+                do {                                                                               \
+                    if (i8) HCF_UP_I8_Q(LR_, true);                                                \
+                    else    HCF_UP_I8_Q(LR_, false);                                               \
+                } while (0)
+                if (lr == 320) HCF_UP_I8_LR(320);
+                else           HCF_UP_I8_LR(256);
+#undef HCF_UP_I8_LR
+#undef HCF_UP_I8_Q
+#undef HCF_UP_I8_BM
+#undef HCF_UP_I8
             }
             return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
         }
@@ -3138,29 +4458,100 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                       (ip != nullptr) == (injp != nullptr);
     const bool dec2 = !dec1 && rows <= kHcfDecRows && (sps == 5 || sps == 4) && n / 8 <= 512 &&
                       (ip != nullptr) == (injp != nullptr);
+    const bool fuse_mq1 = dec1 && rows == 1 && hc == 4 && lr == 320 && (n % 128) == 0 && (n / 128) <= 160;
+    unsigned int* done_ctr = fuse_mq1 ? (unsigned int*)Dd : nullptr;
+    const int n_groups_d1 = fuse_mq1 ? (int)(n / 128) : 0;
     uint16_t* Nf = (uint16_t*)Wup;
     /* The decode form's three launches have chained forms (r2d_chain.h), where the row resolved
      * with `chain`. */
     const bool chain = r2d_geti_or(a, "chain", 0) != 0;
+    if (ar_inst && !dec1) return R2D_NO(RAD_E_SHAPE);
     if (dec1) {
+        R2dArHcWideInfo ari{};
+        R2dArWidePeers<int4, 3> peers{};
+        long long *gate = nullptr, use_host = 0, slot16 = 0;
+        long peer_sc[3] = {0, 0, 0}, peer_fl[3] = {0, 0, 0};
+        long my_sc = 0, my_fl = 0, my_sq = 0, gctr = 0;
+        if (ar_inst) {
+            if (r2d_ar_hc_wide_info(ar_inst, &ari) != RAD_OK) return R2D_NO(RAD_E_INVAL);
+            if (!al(x->data, 16) || xrow != n || rows < 1 || rows > 16 || !injpp ||
+                (ip != nullptr) != (injp != nullptr))
+                return R2D_NO(RAD_E_SHAPE);
+            use_host = !ari.host && ari.my_scratch_host != 0 &&
+                       (long long)(rows * n * 2) <= ari.host_slot_bytes;
+            for (int i = 0; i < 3; ++i) {
+                peer_sc[i] = use_host ? ari.peer_scratch_host[i] : ari.peer_scratch[i];
+                peer_fl[i] = use_host ? ari.peer_flags_host[i] : ari.peer_flags[i];
+                if (!peer_sc[i] || !peer_fl[i]) return R2D_NO(RAD_E_STATE);
+                peers.scratch[i] = (int4*)(uintptr_t)peer_sc[i];
+                peers.flags[i] = (unsigned int*)(uintptr_t)peer_fl[i];
+                peers.rank[i] = (i < ari.rank) ? i : i + 1;
+            }
+            my_sc = use_host ? ari.my_scratch_host : ari.my_scratch;
+            my_fl = use_host ? ari.my_flags_host : ari.my_flags;
+            my_sq = use_host ? ari.my_seq_host : ari.my_seq;
+            slot16 = use_host ? ari.host_slot16 : ari.slot16;
+            if (!my_sc || !my_fl || !my_sq || rows * (n >> 3) > slot16)
+                return R2D_NO(RAD_E_STATE);
+            long long gv = 0;
+            if (!use_host && rad_args_geti(a, "link_gate", &gv))
+                gate = (long long*)(uintptr_t)gv;
+            gctr = gate ? ari.gate_ctr : 0;
+        }
         auto launch_dec1 = [&](auto ch_tag) {
             using CH = decltype(ch_tag);
-            if (injpp)
+            if (ar_inst) {
+                R2dArCfg cfgv;
+                r2d_cfg_ar(a, &cfgv);
+                r2d_ar_aql_next_fence(st, chain ? kR2dArFenceAcqSys : kR2dArFenceBothSys);
+                {
+                    R2dChainScope cs(chain);
+                    const int ar_acq = use_host ? 2 : cfgv.acq;
+                    if (g_in)
+                        hcf_ar_gather_normdec_kernel<CH><<<dim3((unsigned)rows), 1024, 0, st>>>(
+                            (int4*)xp, peers, (const int4*)(uintptr_t)my_sc,
+                            (unsigned int*)(uintptr_t)my_fl, (unsigned int*)(uintptr_t)my_sq,
+                            injpp, iprow, (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow,
+                            (int)n, eps, (int)slot16, ari.rank, cfgv.drain, ar_acq, 1, *g_in,
+                            gate, (unsigned int*)(uintptr_t)gctr);
+                    else
+                        hcf_ar_normdec_kernel<CH><<<dim3((unsigned)rows), 1024, 0, st>>>(
+                            (int4*)xp, peers, (const int4*)(uintptr_t)my_sc,
+                            (unsigned int*)(uintptr_t)my_fl, (unsigned int*)(uintptr_t)my_sq,
+                            injpp, iprow, (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow,
+                            (int)n, eps, (int)slot16, ari.rank, cfgv.drain, ar_acq, 1, gate,
+                            (unsigned int*)(uintptr_t)gctr);
+                }
+            } else if (injpp)
                 hcf_normdec_kernel<4, CH, true><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
                     (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps,
                     xp, xrow, injpp, iprow);
             else
                 hcf_normdec_kernel<4, CH, false><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
                     (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps);
-#define HCF_DN1(MR_, SPS_) \
-            hcf_down_dec1_kernel<MR_, SPS_, CH><<<dim3((unsigned)(lr / 16), (unsigned)S), 256, 0, st>>>( \
-                Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN)
-#define HCF_DN1_MR(MR_) do { if (sps == 5) HCF_DN1(MR_, 5); else HCF_DN1(MR_, 4); } while (0)
-            if (rows == 1)       HCF_DN1_MR(1);
-            else if (rows <= 2)  HCF_DN1_MR(2);
-            else if (rows <= 4)  HCF_DN1_MR(4);
-            else if (rows <= 8)  HCF_DN1_MR(8);
-            else                 HCF_DN1_MR(16);
+            if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
+#define HCF_DN1(MR_, SPS_, EX_) \
+            hcf_down_dec1_kernel<MR_, SPS_, CH, EX_><<<dim3((unsigned)(lr / 16), (unsigned)S), 256, 0, st>>>( \
+                Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN, \
+                (MR_ == 1) ? done_ctr : nullptr, (MR_ == 1) ? n_groups_d1 : 0)
+#define HCF_DN1_MR(MR_, EX_) do { if (sps == 5) HCF_DN1(MR_, 5, EX_); else HCF_DN1(MR_, 4, EX_); } while (0)
+            if (rows == 1)       HCF_DN1_MR(1, true);
+            else if (rows == 2)  HCF_DN1_MR(2, true);
+            else if (rows == 3)  HCF_DN1_MR(3, true);
+            else if (rows == 4)  HCF_DN1_MR(4, true);
+            else if (rows == 5)  HCF_DN1_MR(5, true);
+            else if (rows == 6)  HCF_DN1_MR(6, true);
+            else if (rows == 7)  HCF_DN1_MR(7, true);
+            else if (rows == 8)  HCF_DN1_MR(8, true);
+            else if (rows == 9)  HCF_DN1_MR(9, true);
+            else if (rows == 10) HCF_DN1_MR(10, true);
+            else if (rows == 11) HCF_DN1_MR(11, true);
+            else if (rows == 12) HCF_DN1_MR(12, true);
+            else if (rows == 13) HCF_DN1_MR(13, true);
+            else if (rows == 14) HCF_DN1_MR(14, true);
+            else if (rows == 15) HCF_DN1_MR(15, true);
+            else if (rows == 16) HCF_DN1_MR(16, true);
+            else                 HCF_DN1_MR(16, false);
 #undef HCF_DN1_MR
 #undef HCF_DN1
         };
@@ -3231,24 +4622,58 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
             qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8)
 #define HCF_UP_DEC(RT, LR, CH) HCF_UP_DEC_EX(RT, LR, CH, 0, 0)
         if (dec1) {
-            if (lr == 320) {
-                if (rows == 1) {
-                    if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 1, 1);
-                    else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 1, 1);
-                } else if (rows == 2) {
-                    if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 2, 1);
-                    else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 2, 1);
-                } else if (rows <= 4) {
-                    if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 4, 1);
-                    else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 4, 1);
-                } else if (rows <= 8) {
-                    if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 8, 1);
-                    else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 8, 1);
-                } else {
-                    if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 16, 1);
-                    else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 16, 1);
-                }
+            if (lr == 320 && rows <= 16 && (HN % 64) == 0) {
+                auto launch_d3f = [&](auto ch_tag) {
+                    using CH = decltype(ch_tag);
+#define HCF_D3F(MR_) do {                                                                          \
+    uint16_t* Sg = Nf + (long)kHcfDec1Rows * HN;                                                   \
+    if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
+    if constexpr (MR_ == 1) {                                                                      \
+        if (fuse_mq1) {                                                                            \
+            hcf_up_mix_quant_dec1_kernel<CH><<<dim3((unsigned)(n / 128), 8), 256, 0, st>>>(        \
+                P, pslice, pw, S, upp, uld, Nf, done_ctr,                                          \
+                xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow,                             \
+                (int)n, (int)HN, i8);                                                              \
+            break;                                                                                 \
+        }                                                                                          \
+    }                                                                                              \
+    hcf_dsum_dec1_kernel<MR_, CH><<<dim3((unsigned)rows), 128, 0, st>>>(P, pslice, pw, S, Dd);     \
+    if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
+    hcf_up_dec1_kernel<MR_, CH><<<dim3((unsigned)(HN / 32)), 128, 0, st>>>(                        \
+        Dd, upp, uld, Sg, (int)HN);                                                                \
+    if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
+    hcf_mix_quant_dec1_kernel<CH><<<dim3((unsigned)(n / 128), (unsigned)rows), 32, 0, st>>>(       \
+        Sg, Nf, xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow,                             \
+        (int)n, (int)HN, i8);                                                                      \
+} while (0)
+                    switch ((int)rows) {
+                        case 1: HCF_D3F(1); break;
+                        case 2: HCF_D3F(2); break;
+                        case 3: HCF_D3F(3); break;
+                        case 4: HCF_D3F(4); break;
+                        case 5: HCF_D3F(5); break;
+                        case 6: HCF_D3F(6); break;
+                        case 7: HCF_D3F(7); break;
+                        case 8: HCF_D3F(8); break;
+                        case 9: HCF_D3F(9); break;
+                        case 10: HCF_D3F(10); break;
+                        case 11: HCF_D3F(11); break;
+                        case 12: HCF_D3F(12); break;
+                        case 13: HCF_D3F(13); break;
+                        case 14: HCF_D3F(14); break;
+                        case 15: HCF_D3F(15); break;
+                        default: HCF_D3F(16); break;
+                    }
+#undef HCF_D3F
+                };
+                if (chain) launch_d3f(r4dchain{});
+                else       launch_d3f(R2dUnchained{});
+            } else if (lr == 320) {
+                if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
+                if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 16, 1);
+                else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 16, 1);
             } else {
+                if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
                 if (chain) HCF_UP_DEC(1, 256, r4dchain);
                 else       HCF_UP_DEC(1, 256, R2dUnchained);
             }
@@ -3775,7 +5200,8 @@ static int hcb_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
     return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
 }
 
-static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t) {
+static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t,
+                        void* ar_inst = nullptr, const R2dArGather* g_in = nullptr) {
     (void)g_hc_prefill_form;
     const RadTensor* h    = r2d_opt(a, HCR_H);
     const RadTensor* w    = r2d_opt(a, HCR_W);
@@ -3832,10 +5258,20 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t) 
         injpp = (const uint16_t*)r2d_p(injp_t);
     }
 
+    if (ar_inst) {
+        if (!f8 || rows < 1 || rows > 16 || hc != 4 || !injp_t ||
+            (injw != nullptr) != (inj != nullptr))
+            return R2D_NO(RAD_E_SHAPE);
+        long long xr = 0;
+        const long long xrow = r2d_rows_pitch(x, n, &xr);
+        if (xrow != n || xr < rows || ((uintptr_t)r2d_p(x) & 15)) return R2D_NO(RAD_E_STRIDE);
+    }
     if (f8) {
-        const int frc = hcf_launch(a, s, p, eps, wadd, injpp, iprow);
+        const int frc = hcf_launch(a, s, p, eps, wadd, injpp, iprow, ar_inst, g_in);
+        if (ar_inst && frc == 1) return R2D_NO(RAD_E_SHAPE);
         if (frc != 1) return frc;
     } else {
+        if (ar_inst) return R2D_NO(RAD_E_SHAPE);
         const int brc = hcb_launch(a, s, p, eps, wadd, injpp, iprow);
         if (brc != 1) return brc;
     }
@@ -3921,6 +5357,34 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t) 
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
+extern "C" int r2d_rad_hc_read_init(const RadParam*, int, int rank, int, void** out_inst) {
+    if (!out_inst) return RAD_E_INVAL;
+    auto* inst = new (std::nothrow) HcWCacheInst();
+    if (!inst) return RAD_E_NOMEM;
+    inst->rank = rank;
+    *out_inst = inst;
+    return RAD_OK;
+}
+
+extern "C" void r2d_rad_hc_read_fini(void* ptr) {
+    if (!ptr) return;
+    auto* inst = static_cast<HcWCacheInst*>(ptr);
+    int prev_dev = 0;
+    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+    int cur_dev = have_prev ? prev_dev : -1;
+    for (auto& kv : inst->map) {
+        if (kv.second.base) {
+            if (kv.second.dev != cur_dev) {
+                if (hipSetDevice(kv.second.dev) != hipSuccess) continue;
+                cur_dev = kv.second.dev;
+            }
+            (void)hipFree(kv.second.base);
+        }
+    }
+    if (have_prev && cur_dev != prev_dev) (void)hipSetDevice(prev_dev);
+    delete inst;
+}
+
 extern "C" int r2d_rad_hc_read(const RadArgs* a, RadStream s) { return hc_read_impl(a, s, nullptr); }
 
 enum { HCR_INJP = HCR_RS + 1 };
@@ -3928,4 +5392,131 @@ extern "C" int r2d_rad_hc_write_read(const RadArgs* a, RadStream s) {
     const RadTensor* injp = r2d_opt(a, HCR_INJP);
     if (!injp) return R2D_NO(RAD_E_INVAL);
     return hc_read_impl(a, s, injp);
+}
+
+extern "C" int r2d_rad_hc_wread_ar(const RadArgs* a, RadStream s) {
+    const RadTensor* injp = r2d_opt(a, HCR_INJP);
+    if (!injp || !a->instance) return R2D_NO(RAD_E_INVAL);
+    void* ar = static_cast<HcWCacheInst*>(a->instance)->ar_inst;
+    if (!ar) return R2D_NO(RAD_E_STATE);
+    R2dArHcWideInfo ari{};
+    const int rc = r2d_ar_hc_wide_info(ar, &ari);
+    if (rc != RAD_OK) return R2D_NO(RAD_E_STATE);
+    if (a->n_t <= 0) return R2D_NO(RAD_E_SHAPE);
+    const long long n = r2d_geti_or(a, "n", 0);
+    const long long hc = r2d_geti_or(a, "hc", 0);
+    long long rows = 0;
+    if (n <= 0 || hc <= 0 || r2d_rows_pitch(&a->t[0], hc * n, &rows) < 0)
+        return R2D_NO(RAD_E_SHAPE);
+    const bool use_host = !ari.host && ari.my_scratch_host != 0 &&
+                          (long long)(rows * n * 2) <= ari.host_slot_bytes;
+    long long gv = 0;
+    const bool has_gate = !use_host && rad_args_geti(a, "link_gate", &gv) && gv;
+    const int drc = hc_read_impl(a, s, injp, ar);
+    return drc == RAD_OK && has_gate ? RAD_LINK_ENDED : drc;
+}
+
+extern "C" int r2d_rad_hc_gwread_ar(const RadArgs* a, RadStream s) {
+    const RadTensor* injp = r2d_opt(a, HCR_INJP);
+    const RadTensor* ye   = r2d_opt(a, HCR_INJP + 1);
+    const RadTensor* ew   = r2d_opt(a, HCR_INJP + 2);
+    const RadTensor* srt  = r2d_opt(a, HCR_INJP + 3);
+    const RadTensor* sh   = r2d_opt(a, HCR_INJP + 4);
+    const RadTensor* sg   = r2d_opt(a, HCR_INJP + 5);
+    if (!injp || !ye || !ew || !srt || !a->instance) return R2D_NO(RAD_E_INVAL);
+    if ((sh != nullptr) != (sg != nullptr)) return R2D_NO(RAD_E_INVAL);
+    void* ar = static_cast<HcWCacheInst*>(a->instance)->ar_inst;
+    if (!ar) return R2D_NO(RAD_E_STATE);
+    R2dArHcWideInfo ari{};
+    if (r2d_ar_hc_wide_info(ar, &ari) != RAD_OK) return R2D_NO(RAD_E_STATE);
+    if (a->n_t <= 0) return R2D_NO(RAD_E_SHAPE);
+    const long long n = r2d_geti_or(a, "n", 0);
+    const long long hc = r2d_geti_or(a, "hc", 0);
+    const long long top_k = r2d_geti_or(a, "top_k", 0);
+    long long rows = 0;
+    if (n <= 0 || hc <= 0 || r2d_rows_pitch(&a->t[0], hc * n, &rows) < 0)
+        return R2D_NO(RAD_E_SHAPE);
+    if (top_k < 1 || top_k > R2D_ARG_SLOTS || rows < 1 || rows > 16) return R2D_NO(RAD_E_SHAPE);
+    const long long T = rows * top_k;
+    long long Te = 0, Mw = 0, shrows = 0, sgrows = 0;
+    const long long ye_ld = r2d_rows_pitch(ye, n, &Te);
+    const long long ew_ld = r2d_rows_pitch(ew, top_k, &Mw);
+    const long long sh_ld = sh ? r2d_rows_pitch(sh, n, &shrows) : 0;
+    const long long sg_ld = sg ? r2d_rows_pitch(sg, 1, &sgrows) : 0;
+    if (ye_ld < n || (ye_ld % 8) || ew_ld < top_k || (sh && sh_ld < n) || (sg && sg_ld < 1))
+        return R2D_NO(RAD_E_STRIDE);
+    if (Te < T || Mw < rows || (sh && shrows < rows) || (sg && sgrows < rows))
+        return R2D_NO(RAD_E_SHAPE);
+    if (!r2d_contig(srt) || r2d_numel(srt) < T) return R2D_NO(RAD_E_STRIDE);
+    if (!r2d_aligned(ye->data, 16)) return R2D_NO(RAD_E_ALIGN);
+    if (ye->dtype != RAD_BF16 || ew->dtype != RAD_BF16 || srt->dtype != RAD_I32 ||
+        (sh && sh->dtype != RAD_BF16) || (sg && sg->dtype != RAD_BF16))
+        return R2D_NO(RAD_E_DTYPE);
+    const char* act = r2d_gets(a, "act");
+    bool sig = true;
+    if (!act || !*act || !std::strcmp(act, "sigmoid")) sig = true;
+    else if (!std::strcmp(act, "none")) sig = false;
+    else return R2D_NO(RAD_E_UNSUPPORTED);
+    R2dArGather G;
+    std::memset(&G, 0, sizeof G);
+    G.ye = (const unsigned short*)r2d_p(ye);
+    G.ew = (const unsigned short*)r2d_p(ew);
+    G.sorted = (const int*)r2d_p(srt);
+    G.sh = sh ? (const unsigned short*)r2d_p(sh) : nullptr;
+    G.sg = sg ? (const unsigned short*)r2d_p(sg) : nullptr;
+    G.ye_ld = ye_ld; G.ew_ld = ew_ld; G.sh_ld = sh_ld; G.sg_ld = sg_ld;
+    G.top_k = (int)top_k; G.T = (int)T; G.sig = sig ? 1 : 0;
+    const bool use_host = !ari.host && ari.my_scratch_host != 0 &&
+                          (long long)(rows * n * 2) <= ari.host_slot_bytes;
+    long long gv = 0;
+    const bool has_gate = !use_host && rad_args_geti(a, "link_gate", &gv) && gv;
+    const int drc = hc_read_impl(a, s, injp, ar, &G);
+    return drc == RAD_OK && has_gate ? RAD_LINK_ENDED : drc;
+}
+
+static int hc_param_val(const RadParam* p, int n_p, const char* key, int dflt) {
+    if (!p) return dflt;
+    for (int i = 0; i < n_p; ++i) {
+        if (!p[i].key || std::strcmp(p[i].key, key) != 0) continue;
+        if (p[i].kind == RAD_P_INT) return (int)p[i].ival;
+        if (p[i].kind == RAD_P_RANGE) return (int)p[i].ihi;
+    }
+    return dflt;
+}
+
+extern "C" int r2d_rad_hc_wread_init(const RadParam* p, int n_p, int rank, int world,
+                                     void** out_inst) {
+    const int rc = r2d_rad_hc_read_init(nullptr, 0, rank, world, out_inst);
+    if (rc != RAD_OK) return rc;
+    if (world == 4 && hc_param_val(p, n_p, "world_size", 0) == 4 &&
+        hc_param_val(p, n_p, "wire", 0) == 0) {
+        std::vector<RadParam> pv(p, p + n_p);
+        bool has_m = false;
+        for (auto& q : pv)
+            if (q.key && !std::strcmp(q.key, "M")) {
+                q.kind = RAD_P_INT;
+                q.ival = 128;
+                has_m = true;
+            }
+        if (!has_m) {
+            RadParam q = RAD_INT("M", 128);
+            pv.push_back(q);
+        }
+        void* ar = nullptr;
+        const int arc = r2d_rad_ar_hc_wide_init(pv.data(), (int)pv.size(), rank, world, &ar);
+        if (arc != RAD_OK) {
+            r2d_rad_hc_read_fini(*out_inst);
+            *out_inst = nullptr;
+            return arc;
+        }
+        static_cast<HcWCacheInst*>(*out_inst)->ar_inst = ar;
+    }
+    return RAD_OK;
+}
+
+extern "C" void r2d_rad_hc_wread_fini(void* ptr) {
+    if (!ptr) return;
+    void* ar = static_cast<HcWCacheInst*>(ptr)->ar_inst;
+    r2d_rad_hc_read_fini(ptr);
+    if (ar) r2d_rad_ar_fini(ar);
 }

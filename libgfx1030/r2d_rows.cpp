@@ -91,6 +91,45 @@ static const RadConstraint cHcProject[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
 
+/* ---- Mistral 5 / NemoChonk (r2d_nemochonk.hip) ---------------------------------------------- */
+static const RadConstraint cNcWideRes[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16 f32"),
+};
+static const RadConstraint cNcClampedRelu2[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16 f32"),
+};
+static const RadConstraint cNcGdpConv[] = {
+    C_GE("M", 1), C_GE("channels", 1), C_GE("width", 2), C_LE("width", 16), C_GE("seqs", 1),
+    C_IN("dtype", "bf16 f32"),
+};
+static const RadConstraint cNcGdpRec[] = {
+    C_GE("M", 1), C_GE("n_heads", 1), C_GE("k_dim", 1), C_LE("k_dim", 128),
+    C_GE("v_dim", 1), C_LE("v_dim", 64), C_GE("num_householder", 1), C_LE("num_householder", 8),
+    C_GE("seqs", 1), C_IN("dtype", "bf16 f32"),
+};
+static const RadConstraint cNcGdpGnorm[] = {
+    C_GE("M", 1), C_GE("n_heads", 1), C_GE("head_dim", 1), C_LE("head_dim", 256),
+    C_IN("dtype", "bf16 f32"),
+};
+static const RadConstraint cNcQuantFp8Pow2[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16 f32"),
+};
+static const RadConstraint cNcDsaIdxStore[] = {
+    C_GE("M", 1), C_GE("n", 4), C_DIV("n", 4), C_GE("block_size", 1),
+};
+static const RadConstraint cNcDsaScore[] = {
+    C_GE("M", 1), C_GE("n", 4), C_LE("n", 256), C_DIV("n", 4),
+    C_GE("heads", 1), C_LE("heads", 64), C_GE("window", 0), C_GE("block_size", 1), C_GE("seqs", 1),
+};
+static const RadConstraint cNcDsaSelect[] = {
+    C_GE("M", 1), C_GE("topk", 1), C_GE("window", 0), C_GE("block_size", 1), C_GE("seqs", 1),
+};
+static const RadConstraint cNcSparseMqa[] = {
+    C_GE("M", 1), C_GE("n_head", 1), C_GE("head_dim", 1), C_LE("head_dim", 512),
+    C_GE("max_sel", 1), C_GE("block_size", 1),
+    C_IN("dtype", "bf16 f32"), C_IN("kv_dtype", "bf16 fp8_e4m3"),
+};
+
 /* ---- attention ------------------------------------------------------------------------------
  * `causal` is a constraint: the paged prefill kernels are causal and the vision kernel dense, and
  * neither serves the other's masking. */
@@ -478,7 +517,7 @@ static const RadConstraint cAttnDecodeH256G6Bs4Fp8[] = {
 };
 static const RadConstraint cAttnDecodeH256G6Bs4I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnDecodeH256G6Bs4Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
@@ -493,7 +532,7 @@ static const RadConstraint cAttnDecodeGqH256G6Bs4Fp8[] = {
 };
 static const RadConstraint cAttnDecodeGqH256G6Bs4I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 static const RadConstraint cAttnDecodeGqH256G6Bs4Bf16[] = {
@@ -986,6 +1025,10 @@ static const RadConstraint cAttnDenseH512G8[] = {
 static const RadConstraint cGdnChunkScan[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
 };
+static const RadConstraint cGdnChunkScanGnormHad[] = {
+    C_GE("M", 1), C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
+    C_EQ("group", 128), C_IN("act", "silu sigmoid"),
+};
 static const RadConstraint cGdnConvPrep[] = {
     C_EQ("conv_width", 4), C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
 };
@@ -998,15 +1041,18 @@ static const RadConstraint cGdnKktSolve[] = {
 static const RadConstraint cGdnRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128),
 };
-/* q_len <= 8 is the register window: the fold preloads a sequence's tokens into registers and
- * indexes them at compile time, as the standalone update does. The entry point checks the conv
- * cache's depth against the same bound. */
+/* q_len <= 16: the fold preloads a sequence's tokens into registers (CV=1 at T<=8, CV=2 at
+ * T=9..16; selected dynamically in r2d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip). The
+ * entry point checks the conv cache's depth against the same bound. */
 static const RadConstraint cGdnConvRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4), C_GE("q_len", 1),
-    C_LE("q_len", 8),
+    C_LE("q_len", 16),
 };
 static const RadConstraint cGdnGatedRmsNorm[] = {
     C_EQ("channels", 128),
+};
+static const RadConstraint cGdnGatedRmsNormHadI8g[] = {
+    C_EQ("channels", 128), C_EQ("group", 128),
 };
 
 /* ---- all-gather -------------------------------------------------------------------------------
@@ -1021,8 +1067,30 @@ static const RadConstraint cArGather2[] = {
 /* The same gather at a width whose handshake is the wide family's tree, not one peer flag; the
  * dtype set is cArGather2's. */
 static const RadConstraint cArGather4[] = {
-    C_EQ("world_size", 4), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_EQ("world_size", 4), C_IN("dtype", "bf16 fp16 f16 fp32 f32 i8"),
     C_P2P,
+};
+static const RadConstraint cArGather4Lane[] = {
+    C_EQ("world_size", 4), C_IN("dtype", "bf16 fp16 f16 fp32 f32 i8"),
+    C_EQ("overlap", 1), C_P2P,
+};
+static const RadConstraint cArGatherPack4[] = {
+    C_EQ("world_size", 4), C_IN("dtype", "bf16"), C_GE("numel", 1),
+    C_GE("n_seg", 1), C_LE("n_seg", 6),
+    C_P2P,
+};
+static const RadConstraint cArGatherPack4Lane[] = {
+    C_EQ("world_size", 4), C_IN("dtype", "bf16"), C_GE("numel", 1),
+    C_GE("n_seg", 1), C_LE("n_seg", 6),
+    C_EQ("overlap", 1), C_P2P,
+};
+static const RadConstraint cArRsExact4[] = {
+    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16"),
+    C_GE("numel", 256), C_DIV("numel", 256), C_P2P,
+};
+static const RadConstraint cArRsExact4Lane[] = {
+    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16"),
+    C_GE("numel", 256), C_DIV("numel", 256), C_EQ("overlap", 1), C_P2P,
 };
 static const RadConstraint cArGather8[] = {
     C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
@@ -1049,6 +1117,12 @@ static const RadConstraint cArExact3[] = {
     C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_P2P,
 };
+/* The row above at `overlap` 1: the two-rank lane row's narrow 8 x 256 point (tArLane) beside
+ * compute at three ranks. Same predicate set as the wide row plus `overlap` 1. */
+static const RadConstraint cArExact3Lane[] = {
+    C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_EQ("overlap", 1), C_P2P,
+};
 static const RadConstraint cArExact4[] = {
     C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_P2P,
@@ -1063,6 +1137,14 @@ static const RadConstraint cArTsExact3[] = {
     C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_GE("numel", R2D_AR_WIDE_ONESHOT_MAX_ELEMS + 1), C_LE("numel", R2D_AR_TWOSHOT_WIDE_MAX_ELEMS),
     C_P2P,
+};
+/* The same at `overlap` 1 (tArTs3Lane), so a pipelined prefill at three ranks does not get the
+ * wide launch above, which holds a third of the card beside the other piece's work. Still no
+ * DIV: the three-rank shard stays uneven and ar_setup's 16-byte push check is all it needs. */
+static const RadConstraint cArTsExact3Lane[] = {
+    C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_GE("numel", R2D_AR_WIDE_ONESHOT_MAX_ELEMS + 1), C_LE("numel", R2D_AR_TWOSHOT_WIDE_MAX_ELEMS),
+    C_EQ("overlap", 1), C_P2P,
 };
 static const RadConstraint cArTsExact4[] = {
     C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
@@ -1101,6 +1183,12 @@ static const RadConstraint cArWht6Lane[] = {
 static const RadConstraint cArTi8Ts3[] = {
     C_EQ("world_size", 3), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 32),
     C_P2P,
+};
+/* The same at `overlap` 1 (tArTs3Lane). DIV 32, not 96: the three-rank split stays uneven in
+ * whole groups (r2d_ar_twoshot_3rank_ti8). */
+static const RadConstraint cArTi8Ts3Lane[] = {
+    C_EQ("world_size", 3), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 32),
+    C_EQ("overlap", 1), C_P2P,
 };
 static const RadConstraint cArTi8Ts4[] = {
     C_EQ("world_size", 4), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 128),
@@ -1195,6 +1283,21 @@ static const RadConstraint cHcReadE4m3[] = {
     C_GE("M", 1), C_DIV("n", 512), C_LE("n", 7552), C_GE("hc", 2), C_LE("hc", 4),
     C_DIV("lowrank", 64), C_LE("lowrank", 512), C_LE("group", 128), C_LE("inject", 1),
     C_IN("dtype", "bf16"), C_IN("mix", "e4m3"),
+};
+static const RadConstraint cHcWreadArE4m3[] = {
+    C_GE("M", 1), C_LE("M", 16), C_GE("n", 2048), C_LE("n", 2560), C_DIV("n", 512), C_EQ("hc", 4),
+    C_GE("lowrank", 256), C_DIV("lowrank", 64), C_LE("lowrank", 320),
+    C_DIV("group", 128), C_LE("group", 128), C_LE("inject", 1),
+    C_IN("dtype", "bf16"), C_IN("mix", "e4m3"), C_EQ("world_size", 4), C_EQ("wire", 0),
+    C_P2P,
+};
+static const RadConstraint cHcGwreadArE4m3[] = {
+    C_GE("M", 1), C_LE("M", 16), C_GE("n", 2048), C_LE("n", 2560), C_DIV("n", 512), C_EQ("hc", 4),
+    C_GE("lowrank", 256), C_DIV("lowrank", 64), C_LE("lowrank", 320),
+    C_DIV("group", 128), C_LE("group", 128), C_LE("inject", 1),
+    C_IN("dtype", "bf16"), C_IN("mix", "e4m3"), C_EQ("world_size", 4), C_EQ("wire", 0),
+    C_GE("top_k", 1), C_LE("top_k", 64),
+    C_P2P,
 };
 static const RadConstraint cHcPlain[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
@@ -1299,6 +1402,10 @@ static const RadConstraint cRouterSigmoidScatter[] = { C_GE("M", 1),        C_LE
                                                        C_GE("top_k", 1),    C_LE("top_k", 32),
                                                        C_IN("dtype", "f32") };
 /* The selection's bounds and the skinny GEMM's decode band: four 16-row tiles. */
+static const RadConstraint cRouterGemmTopk[] = {
+    C_GE("M", 1), C_LE("M", 2048), C_DIV("K", 64), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cRouterGemmTopkScatter[] = {
     C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
     C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
@@ -1346,6 +1453,11 @@ static const RadConstraint cMoeGemmIqr[] = {
     C_GE("M", 1), C_DIV("N", 16), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 512),
     C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
 };
+static const RadConstraint cMoeGemmIqrGatedM1[] = {
+    C_EQ("M", 1), C_DIV("N", 256), C_DIV("K", 128), C_EQ("parts", 2),
+    C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
+    C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
+};
 /* The int8 experts (moe_gemm_i8a8): libr4d's band, the activation's scale per 128 or per 256 of
  * K (an IQ8R-quantised activation). */
 static const RadConstraint cMoeGemmI8[] = {
@@ -1367,6 +1479,9 @@ static const RadConstraint cMoeGemmBf16[] = {
 };
 static const RadConstraint cMoeGather[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMoeGatherStrip[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_GE("col_n", 1), C_IN("dtype", "bf16"),
 };
 
 /* R <= 32 is stage 2's PT (R2D_TOPK_PT2): a lane holds the whole answer, so no distribution of the
@@ -1390,10 +1505,10 @@ static const RadConstraint cGemmNt64[] = {
     C_LE("M", 2147483647), C_DIV("K", 16), C_IN("dtype", "bf16"),
 };
 /* M > 64 is the prefill band, where the skinny row's per-wave fragment loads re-read the
- * activation once per N tile. N >= 128 because a 64- or 128-wide tile over a narrower N computes
+ * activation once per N tile. N >= 64 because a 64-wide tile over a narrower N computes
  * mostly clamped rows; those shapes (the GDN a|b at 48, the shared-expert gate at 1) stay skinny. */
 static const RadConstraint cGemmNtTiled[] = {
-    C_GE("M", 65), C_LE("M", 2147483647), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16"),
+    C_GE("M", 65), C_LE("M", 2147483647), C_GE("N", 64), C_DIV("K", 64), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cGemmNtW4[] = {
     C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16),
@@ -1469,6 +1584,10 @@ static const RadConstraint cGemmNtQMultiIqr[] = {
     C_GE("M", 1), C_LE("M", 4), C_DIV("K", 256), C_DIV("N0", 16), C_EQ("group", 128),
     C_IN("dtype", "i8a8 i8a8h"),
 };
+static const RadConstraint cGemmNtQMultiIqrTiled[] = {
+    C_GE("M", 5), C_DIV("K", 256), C_DIV("N0", 128), C_EQ("group", 128),
+    C_IN("dtype", "i8a8 i8a8h"),
+};
 /* The gated fold over an IQR gate_up weight, to the 16-token band libr4d's row serves (the plugin
  * declares it no wider): the gated width a whole number of 128-column groups, silu only. */
 static const RadConstraint cGemmNtQGatedIqr[] = {
@@ -1505,6 +1624,10 @@ static const RadConstraint cGemmNtI8A8Rb8Tiled[] = {
 static const RadConstraint cGemmNtI8A8Rb32Tiled[] = {
     C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK),
     C_IN("dtype", "i8a8 i8a8h"), C_GE("w_rb", 32), C_DIV("w_rb", 32),
+};
+static const RadConstraint cGemmNtQI8A8ScaleAddTiled[] = {
+    C_GE("M", 128), C_EQ("K", R2D_FP8_BLOCK), C_DIV("N", R2D_FP8_BLOCK),
+    C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "i8a8 i8a8h"), C_IN("act", "sigmoid none"),
 };
 /* libr2d's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
 static const RadConstraint cQuantActFp8[] = {
@@ -1577,6 +1700,9 @@ static const RadConstraint cArRmsNormQuantFp8[] = {
 static const RadConstraint cRmsNormHadQuantI8g[] = {
     C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cRmsNormPostI8g[] = {
+    C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cArRmsNormHadQuantI8g[] = {
     C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2),
@@ -1595,6 +1721,15 @@ static const RadConstraint cArHcWrite[] = {
     C_EQ("world_size", 2),
     C_P2P,
 };
+/* The same at three ranks, with the wide family's handshake (r2d_ar_wide.h). Exact wire only: the
+ * three-rank lossy wire is the ti8 two-shot, which has no fused form, so `wire` 6 misses selection
+ * and the caller keeps the unfused pair. Callers must state `wire` 0, since a constraint on an
+ * absent key does not hold; init and the entry refuse other wires. */
+static const RadConstraint cArHcWrite3[] = {
+    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 3), C_EQ("wire", 0),
+    C_P2P,
+};
 /* The same at four ranks, with the wide family's handshake (r2d_ar_wide.h). Exact wire only: the
  * four-rank lossy wire is the ti8 two-shot, which has no fused form, so `wire` 6 misses selection
  * and the caller keeps the unfused pair. Callers must state `wire` 0, since a constraint on an
@@ -1608,6 +1743,12 @@ static const RadConstraint cArHcWrite4[] = {
 static const RadConstraint cArGatherHcWrite[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2), C_GE("top_k", 1), C_LE("top_k", 64),
+    C_P2P,
+};
+/* The same at three ranks, exact wire only (see cArHcWrite3). */
+static const RadConstraint cArGatherHcWrite3[] = {
+    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 3), C_EQ("wire", 0), C_GE("top_k", 1), C_LE("top_k", 64),
     C_P2P,
 };
 /* The same at four ranks, exact wire only (see cArHcWrite4). */
@@ -1634,6 +1775,10 @@ static const RadConstraint cGatedHadQuantFp8[] = {
 static const RadConstraint cGemmNtQGatedFp8[] = {
     C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 256), C_GE("N", 2048),
     C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "fp8a8"), C_IN("act", "silu"),
+};
+static const RadConstraint cGemmNtQGatedI8h[] = {
+    C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 256),
+    C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
 };
 /* r2d_gemm_mxfp4a8_gated_gemv: the gemv row's WMMA form (K a multiple of 128, M <= 8) with a block
  * per 16-column tile pair of the gated output. N/2 is a multiple of 128, so each 128-column
@@ -1842,10 +1987,10 @@ static const int64_t kGemmNt[]  = { 0, 1 };
 
 /* The tile (BM, BN) is one axis because each value is one compiled arm. 0 is the shape's own
  * choice; see r2d_rad_gemm_bf16_tiled. */
-static const int64_t kGemmBf16Tile[] = { 0, 1, 2 };
+static const int64_t kGemmBf16Tile[] = { 0, 1, 2, 3, 4 };
 static const RadTunable tGemmBf16Tiled[] = {
   { "tile", kGemmBf16Tile, NELEM(kGemmBf16Tile), 0,
-    "block tile: 1 = 128x128, 2 = 64x64. 0 = by the grid it gives" },
+    "block tile: 1 = 64x128, 2 = 64x64, 3 = 32x32, 4 = 16x32. 0 = by the grid it gives" },
 };
 static const RadTunable tGemmSkinny[] = {
   { "wv",  kGemmWv,  NELEM(kGemmWv),  1, "waves per block; wv*sk*32 must stay inside the block bound" },
@@ -1982,7 +2127,20 @@ static const RadTunable tArQ84[] = {
  * all-reduce pinned, 4 blocks beat 8 by about 1.6 % at 18K-64K tokens, and 8 beat 16 and 24. */
 static const int64_t kArNblocksLane4[] = { 0, 4, 8, 16, 24 };
 static const RadTunable tArTs4Lane[] = {
-  { "nblocks",  kArNblocksLane4, NELEM(kArNblocksLane4), 8, "blocks in the grid. 0 = scale with the message and clamp" },
+  { "nblocks",  kArNblocksLane4, NELEM(kArNblocksLane4), 4, "blocks in the grid. 0 = scale with the message and clamp" },
+  { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "threads per block" },
+  { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_waitcnt_vscnt, 1 = vmcnt" },
+  { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
+  { "ts_min",   kArTsMin,    NELEM(kArTsMin),    32768, "unused here (tAr says why it is declared)" },
+};
+/* The same axes at three ranks (tArTs3Lane): the 4 x 1024 lane point, and the block list stops
+ * at 16 where the four-rank list runs to 24 -- a third of the message is a wider shard than a
+ * quarter, so the same grid covers more per block and 16 already covers the measured prefill
+ * band (2048-row pieces). No point below the 4-block default has run on three cards; the entry
+ * clamps the grid (r2d_ar_entry.hip) so a stale tune cache cannot re-widen it. */
+static const int64_t kArNblocksLane3[] = { 0, 4, 8, 16 };
+static const RadTunable tArTs3Lane[] = {
+  { "nblocks",  kArNblocksLane3, NELEM(kArNblocksLane3), 4, "blocks in the grid. 0 = scale with the message and clamp" },
   { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "threads per block" },
   { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_waitcnt_vscnt, 1 = vmcnt" },
   { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
@@ -2220,11 +2378,15 @@ static const RadConstraint cArMhcPost4Exact[] = {
 #include "r2d_ds41_walk.inc"
 #undef R2D_DS41_SPECS
 
+#define R2D_HY4_SPECS
+#include "r2d_hy4_ops.inc"
+#undef R2D_HY4_SPECS
+
 static const RadKernelInfo kKernels[] = {
-{ "embed_attn_h64_bf16", "embed_attn", "attn", "Three-pass BF16 eager whole-segment attention", "head_dim 64, pitched active rows", "bf16",
+{ "embed_attn_h64_bf16", "embed_attn", "attn", "One-pass fdot2 FlashAttention (three-pass fallback for unaligned strides)", "head_dim 64, pitched active rows; aligned path assumes BF16 values in FP16 range", "bf16",
   RAD_DOMAIN_DEVICE, 50, ROW(cNemotronAttn64), NOTUNE,
   nullptr, nullptr, r2d_rad_embed_attn, r2d_nemotron_scratch },
-{ "embed_attn_h128_bf16", "embed_attn", "attn", "Three-pass BF16 eager whole-segment attention", "head_dim 128, pitched active rows", "bf16",
+{ "embed_attn_h128_bf16", "embed_attn", "attn", "One-pass fdot2 FlashAttention (three-pass fallback for unaligned strides)", "head_dim 128, pitched active rows; aligned path assumes BF16 values in FP16 range", "bf16",
   RAD_DOMAIN_DEVICE, 50, ROW(cNemotronAttn128), NOTUNE,
   nullptr, nullptr, r2d_rad_embed_attn, r2d_nemotron_scratch },
 /* ---------------------------------- the small model ops (r2d_model_bf16.hip) ----------------
@@ -2552,7 +2714,7 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r2d_rad_mla_project, nullptr, nullptr, nullptr,
   r2d_shape_mla_project },
 { "gemm_nt_f32_bf16", "gemm_nt_f32", "gemm", "F32 routing and index gate projection",
-  "N<=65536, K<=16384; pitched rows", "bf16 input, f32 weights and output",
+  "N<=65536, K<=16384; pitched rows", "bf16 input, f32 or bf16 weights, f32 output",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cGemmNtF32), NOTUNE,
   nullptr, nullptr, r2d_rad_gemm_nt_f32, nullptr, nullptr, nullptr,
   r2d_shape_gemm_nt_f32 },
@@ -2581,7 +2743,8 @@ static const RadKernelInfo kKernels[] = {
   "paged attention with a relative-position bias and a sink logit per row; a workgroup a (row, "  \
   "head) pair, one thread a dimension",                                                            \
   "head_dim 128, " #G " queries per kv head, paged block 16, any q_len, varlen, any window",       \
-  "bf16 query, bf16 r, rel_proj and sinks, " KVDOC " kv cache, bf16 out, f32 math",               \
+  "bf16 query, bf16 r, rel_proj and sinks, " KVDOC " kv cache, bf16 out, f32 accumulation; "     \
+  "the WMMA prefill and verify take Q, K and V as f16 (magnitudes up to 65504)",                  \
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,                                                               \
   ROW(C), NOTUNE,                                                                                  \
   nullptr, nullptr, r2d_rad_attn_rel_h128_##KVS, r2d_rad_attn_rel_scratch, nullptr, nullptr,   \
@@ -3956,7 +4119,7 @@ R2D_WIN_TREE_PAIR(512, 4) R2D_WIN_TREE_PAIR(512, 8)
 
 { "attn_decode_h256_gqa6_bs4_i8", "attn_paged", "attn",
   "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 256, 6 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
+  "head_dim 256, 6 queries per kv head, paged block 4, q_len*gqa <= 96 (q_len <= 16), no window",
   "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ATTN_DECODE,
   ROW(cAttnDecodeH256G6Bs4I8), ROW(tAttnSplit), nullptr,
@@ -4810,6 +4973,14 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cGdnChunkScan), NOTUNE,
   nullptr, nullptr, r2d_rad_gdn_chunk_scan, r2d_rad_gdn_chunk_scan_scratch },
 
+{ "gdn_chunk_scan_gnorm_had_i8g_k128_v128_c64_bf16", "gdn_chunk_scan_gnorm_had_i8g", "gdn",
+  "gated delta net chunked scan with gated rmsnorm + fwht128 + per-group int8 quant fused in output epilogue",
+  "head_k 128, head_v 128, chunk 64, group 128, silu/sigmoid, varlen",
+  "bf16 q/k/v/A/z, fp32 gate/beta/w, i8 oq + fp32 os; state cache f32 or f16",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGdnChunkScanGnormHad), NOTUNE,
+  nullptr, nullptr, r2d_rad_gdn_chunk_scan_gnorm_had_i8g, r2d_rad_gdn_chunk_scan_scratch },
+
 /* Unvalidated: the DPP row_xmask exchanges in this translation unit (r2d_common.h r2d_xor_lane,
  * used by the conv) are compile-verified only, not measured or correctness-gated. */
 { "gdn_conv_prep_w4_h128_bf16", "gdn_conv_prep", "gdn",
@@ -4854,7 +5025,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "gdn decode: the recurrent update with gdn_conv_update folded into its prologue -- each "
   "workgroup convolves its key head's q and k and its value head's v into LDS, and the last "
   "workgroup of a key head to arrive rewrites that head's conv state",
-  "head_k/head_v 128, conv width 4, a sequence's window at most 8 tokens, the fused row norm",
+  "head_k/head_v 128, conv width 4, a sequence's window at most 16 tokens, the fused row norm",
   "bf16 x / conv weights / conv state / a,b / out; the state cache is f32 or f16. "
   "Byte-identical to gdn_conv_update followed by gdn_recurrent_update",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
@@ -4954,7 +5125,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "mix_down, a quarter row for mix_up), f32 gain, bf16 out, E4M3 + f32 scale for the twin",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cHcReadE4m3), NOTUNE,
-  nullptr, nullptr, r2d_rad_hc_read, r2d_rad_hc_read_scratch,
+  r2d_rad_hc_read_init, r2d_rad_hc_read_fini, r2d_rad_hc_read, r2d_rad_hc_read_scratch,
   r2d_rad_layout_hc_e4m3, r2d_rad_relayout_hc_e4m3,
   r2d_shape_hc_read, r2d_rad_unrelayout_hc_e4m3 },
 
@@ -4973,9 +5144,31 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "as hc_read_e4m3, plus bf16 inj_prev",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cHcReadE4m3), NOTUNE,
-  nullptr, nullptr, r2d_rad_hc_write_read, r2d_rad_hc_read_scratch,
+  r2d_rad_hc_read_init, r2d_rad_hc_read_fini, r2d_rad_hc_write_read, r2d_rad_hc_read_scratch,
   r2d_rad_layout_hc_e4m3, r2d_rad_relayout_hc_e4m3,
   r2d_shape_hc_write_read, r2d_rad_unrelayout_hc_e4m3 },
+
+{ "hc_write_read_ar_e4m3", "hc_write_read_ar", "norm",
+  "the four-rank exact decode write fused in front of hc_read_e4m3's normdec in one launch",
+  "M 1..16; n 2048 or 2560; hc 4; lowrank 256 or 320; "
+  "group 0 or 128; exact wire at four ranks, all peer-accessible",
+  "as hc_read_e4m3, plus the exact four-rank all-reduce of x and bf16 inj_prev",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcWreadArE4m3), NOTUNE,
+  r2d_rad_hc_wread_init, r2d_rad_hc_wread_fini, r2d_rad_hc_wread_ar, r2d_rad_hc_read_scratch,
+  r2d_rad_layout_hc_e4m3, r2d_rad_relayout_hc_e4m3,
+  r2d_shape_hc_write_read, r2d_rad_unrelayout_hc_e4m3 },
+
+{ "hc_gather_write_read_ar_e4m3", "hc_gather_write_read_ar", "norm",
+  "the four-rank exact decode gather+write fused in front of hc_read_e4m3's normdec in one launch",
+  "M 1..16; n 2048 or 2560; hc 4; lowrank 256 or 320; "
+  "group 0 or 128; top_k 1..64; exact wire at four ranks, all peer-accessible",
+  "as hc_read_e4m3, plus MoE gather, exact four-rank all-reduce of x, and bf16 inj_prev",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcGwreadArE4m3), NOTUNE,
+  r2d_rad_hc_wread_init, r2d_rad_hc_wread_fini, r2d_rad_hc_gwread_ar, r2d_rad_hc_read_scratch,
+  r2d_rad_layout_hc_e4m3, r2d_rad_relayout_hc_e4m3,
+  r2d_shape_hc_gather_write_read, r2d_rad_unrelayout_hc_e4m3 },
 
 { "gdn_gated_rmsnorm_h128_bf16", "gdn_gated_rmsnorm", "gdn",
   "gated rms norm over a row: out = rms(x) . w . act(z), for the prefill path only",
@@ -4985,6 +5178,15 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cGdnGatedRmsNorm), NOTUNE,
   nullptr, nullptr, r2d_rad_gdn_gated_rmsnorm, nullptr, nullptr, nullptr,
   r2d_shape_gdn_gated_rmsnorm },
+
+{ "gdn_gated_rmsnorm_had_quant_i8g_h128", "gdn_gated_rmsnorm_had_quant_i8g", "gdn",
+  "fused gated rms norm + fwht128 + per-group int8 quantisation (prefill GDN out)",
+  "128 channels per row, group 128, one wave per row; silu or sigmoid gate; bit-exact vs pair",
+  "bf16 x / z, fp32 weight -> i8 q, fp32 scale",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGdnGatedRmsNormHadI8g), NOTUNE,
+  nullptr, nullptr, r2d_rad_gdn_gated_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
+  r2d_shape_gdn_gated_rmsnorm_had_quant_i8g },
 
 /* ---------------------------------------------------------------------------- all-reduce ----
  * The two-shot rows outrank the one-shots (see the all-reduce constraints above). */
@@ -4999,6 +5201,23 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "and to ar_oneshot_3rank_exact",
   RAD_DOMAIN_DEVICE, R2D_PRIO_AR_TWOSHOT,
   ROW(cArTsExact3), ROW(tAr), nullptr,
+  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_twoshot_3rank_exact, nullptr, nullptr, nullptr,
+  r2d_shape_all_reduce },
+
+/* The row above at `overlap` 1: the same entry point and the same arithmetic, a narrow launch
+ * that leaves the CUs to the compute running beside it (tArTs3Lane). The three-rank shard stays
+ * uneven, so no even-shard requirement is added; the entry clamps the grid so a stale tune
+ * count cannot re-widen the launch beside the other piece's work (r2d_ar_entry.hip). */
+{ "ar_twoshot_3rank_exact_lane", "all_reduce", "ar",
+  "all-reduce (sum), reduce-scatter + all-gather over P2P IPC scratch; narrow launch beside "
+  "compute",
+  "exactly 3 ranks, all peer-accessible, overlap 1; messages above "
+  R2D_XSTR(R2D_AR_WIDE_ONESHOT_MAX_ELEMS) " elements; shards as even as the word count allows; "
+  "in place; cudagraph-safe",
+  "bf16 / fp16 / fp32 payload, fp32 accumulate in ascending rank order, bit-identical across ranks "
+  "and to the wide row",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_TWOSHOT + 1,
+  ROW(cArTsExact3Lane), ROW(tArTs3Lane), nullptr,
   r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_twoshot_3rank_exact, nullptr, nullptr, nullptr,
   r2d_shape_all_reduce },
 
@@ -5063,6 +5282,51 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cArGather4), ROW(tAr), nullptr,
   r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_gather_4rank, nullptr, nullptr, nullptr,
   r2d_shape_all_gather },
+
+{ "ar_gather_4rank_lane", "all_gather", "ar",
+  "all-gather over P2P coarse scratch beside compute",
+  "exactly 4 ranks, all peer-accessible, overlap 1; shares the wide family's flag/seq/scratch set",
+  "exact copy",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT + 1,
+  ROW(cArGather4Lane), ROW(tArTs4Lane), nullptr,
+  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_gather_4rank, nullptr, nullptr, nullptr,
+  r2d_shape_all_gather },
+
+{ "ar_gather_pack_4rank", "all_gather_pack", "ar",
+  "packed multi-segment all-gather over P2P coarse scratch (1..6 segments, 1 barrier)",
+  "exactly 4 ranks, all peer-accessible, coarse P2P; n_seg 1..6",
+  "exact copy of each segment",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT,
+  ROW(cArGatherPack4), ROW(tAr), nullptr,
+  r2d_rad_ar_coarse_init, r2d_rad_ar_fini, r2d_rad_ar_gather_pack_4rank, nullptr, nullptr, nullptr,
+  r2d_shape_all_gather_pack },
+
+{ "ar_gather_pack_4rank_lane", "all_gather_pack", "ar",
+  "packed multi-segment all-gather over P2P coarse scratch beside compute",
+  "exactly 4 ranks, all peer-accessible, coarse P2P, overlap 1; n_seg 1..6",
+  "exact copy of each segment",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT + 1,
+  ROW(cArGatherPack4Lane), ROW(tArTs4Lane), nullptr,
+  r2d_rad_ar_coarse_init, r2d_rad_ar_fini, r2d_rad_ar_gather_pack_4rank, nullptr, nullptr, nullptr,
+  r2d_shape_all_gather_pack },
+
+{ "ar_rs_4rank_exact", "ar_reduce_scatter", "ar",
+  "four-rank exact reduce-scatter using 12.125b/elem coded coarse shot-1",
+  "exactly 4 ranks, all peer-accessible, coarse P2P; numel divisible by 256",
+  "bf16 payload, fp32 accumulate in ascending rank order, bit-identical to exact two-shot",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_TWOSHOT,
+  ROW(cArRsExact4), ROW(tAr), nullptr,
+  r2d_rad_ar_coarse_init, r2d_rad_ar_fini, r2d_rad_ar_rs_4rank_exact, nullptr, nullptr, nullptr,
+  r2d_shape_ar_reduce_scatter },
+
+{ "ar_rs_4rank_exact_lane", "ar_reduce_scatter", "ar",
+  "four-rank exact reduce-scatter beside compute",
+  "exactly 4 ranks, all peer-accessible, coarse P2P, overlap 1; numel divisible by 256",
+  "bf16 payload, fp32 accumulate in ascending rank order, bit-identical to exact two-shot",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_TWOSHOT + 1,
+  ROW(cArRsExact4Lane), ROW(tArTs4Lane), nullptr,
+  r2d_rad_ar_coarse_init, r2d_rad_ar_fini, r2d_rad_ar_rs_4rank_exact, nullptr, nullptr, nullptr,
+  r2d_shape_ar_reduce_scatter },
 
 { "ar_gather_8rank", "all_gather", "ar",
   "all-gather, one-shot push over P2P IPC scratch, per-block handshake",
@@ -5136,6 +5400,19 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cArExact3), ROW(tAr), nullptr,
   r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_oneshot_3rank_exact, nullptr, nullptr, nullptr,
   r2d_shape_all_reduce },
+
+/* The row above at `overlap` 1: the same entry point and arithmetic, the two-rank lane row's
+ * narrow 8 x 256 point (tArLane) beside compute. The one-shot's own (ws-1)*N push is small
+ * enough that the wide grid fits beside a GEMM already, so only the block ceiling changes. */
+{ "ar_oneshot_3rank_exact_lane", "all_reduce", "ar",
+  "all-reduce (sum), one-shot push over P2P IPC scratch, narrow launch beside compute",
+  "exactly 3 ranks, all peer-accessible, overlap 1; one scratch slot per (parity, source rank); "
+  "in place; cudagraph-safe",
+  "bf16 / fp16 / fp32 payload, fp32 accumulate, bit-identical across ranks and to the wide row",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT + 1,
+  ROW(cArExact3Lane), ROW(tArLane), nullptr,
+  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_oneshot_3rank_exact, nullptr, nullptr, nullptr,
+  r2d_shape_all_reduce },
 { "ar_oneshot_4rank_exact", "all_reduce", "ar",
   "all-reduce (sum), one-shot push over P2P IPC scratch, per-block handshake",
   "exactly 4 ranks, all peer-accessible; one scratch slot per (parity, source rank); in "
@@ -5165,6 +5442,22 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "ascending rank order, bit-identical across ranks",
   RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT,
   ROW(cArTi8Ts3), ROW(tAr), nullptr,
+  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_twoshot_3rank_ti8, nullptr, nullptr, nullptr,
+  r2d_shape_all_reduce },
+
+/* The row above at `overlap` 1: the same entry point and the same arithmetic, a launch that
+ * leaves the CUs to the compute running beside it (tArTs3Lane). Uneven shard split, so
+ * no even-group requirement is added; the entry clamps the grid so a stale tune count
+ * cannot re-widen the launch beside the other piece's work (r2d_ar_entry.hip). */
+{ "ar_twoshot_3rank_ti8_lane", "all_reduce", "ar",
+  "all-reduce (sum), reduce-scatter + all-gather on the tiered-int8 wire -- lossy; narrow launch "
+  "beside compute",
+  "exactly 3 ranks, all peer-accessible, overlap 1; groups of 32, split over the shards as evenly "
+  "as they divide; under min_bytes the exact one-shot; cudagraph-safe",
+  "bf16 / fp16 payload, int8 + fp16 scale + u32 record per group on the wire, fp32 accumulate in "
+  "ascending rank order, bit-identical across ranks and to the wide row",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT + 1,
+  ROW(cArTi8Ts3Lane), ROW(tArTs3Lane), nullptr,
   r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_twoshot_3rank_ti8, nullptr, nullptr, nullptr,
   r2d_shape_all_reduce },
 
@@ -5227,12 +5520,12 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 { "gemm_bf16_nt_tiled", "gemm_nt", "gemm",
   "the same GEMM at prefill row counts: eight waves a block over an LDS-staged 64-deep K tile, "
   "the next tile prefetched in registers while the current one is computed",
-  "M > 64; N >= 128; K a multiple of 64; fragment rows past M or N clamped, never stored",
+  "M > 64; N >= 64; K a multiple of 64; fragment rows past M or N clamped, never stored",
   "bf16 A / W / C, fp32 accumulate. BYTE-IDENTICAL to gemm_bf16_nt_m64: the same WMMA sequence "
   "a tile and the same split count, the slices summed in the same order from 0.f",
   RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_BF16_TILED,
   ROW(cGemmNtTiled), ROW(tGemmBf16Tiled), nullptr,
-  nullptr, nullptr, r2d_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr,
+  nullptr, nullptr, r2d_rad_gemm_bf16_tiled, r2d_rad_gemm_bf16_tiled_scratch, nullptr, nullptr,
   r2d_shape_gemm_nt },
 
 { "gemm_w4a16_nt_m64", "gemm_nt_q", "gemm",
@@ -5409,7 +5702,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "factor a 128-K block (IQR-V4's form), bf16 C; the product within f32 rounding",
   RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_FP8_M16,
   ROW(cGemmNtIqrM64), NOTUNE,
-  nullptr, nullptr, r2d_rad_gemm_iqr_m64, r2d_rad_gemm_iqr_scratch,
+  r2d_init_iqr_wcache, r2d_fini_iqr_wcache, r2d_rad_gemm_iqr_m64, r2d_rad_gemm_iqr_scratch,
   r2d_rad_layout_iqr, r2d_rad_relayout_iqr,
   nullptr, r2d_rad_unrelayout_iqr },
 
@@ -5424,6 +5717,17 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_layout_iqr_multi, r2d_rad_relayout_iqr_multi,
   nullptr, r2d_rad_unrelayout_iqr_multi },
 
+{ "gemm_iqr_multi_tiled", "gemm_nt_q_multi", "gemm",
+  "up to five prefill GEMMs over IQR weights in one launch: the 128x128x64 tile over every "
+  "slice's column tiles",
+  "M >= 5; K a multiple of 256; N0 a multiple of 128; group 128",
+  "as gemm_iqr_tiled, each slice its own weight planes and output",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_FP8_TILED,
+  ROW(cGemmNtQMultiIqrTiled), NOTUNE,
+  r2d_init_iqr_wcache, r2d_fini_iqr_wcache, r2d_rad_gemm_iqr_multi, r2d_rad_gemm_iqr_multi_scratch,
+  r2d_rad_layout_iqr_multi, r2d_rad_relayout_iqr_multi,
+  nullptr, r2d_rad_unrelayout_iqr_multi },
+
 { "gemm_iqr_gated", "gemm_nt_q_gated", "gemm",
   "gemm_iqr_nt_m64 over a gate_up weight into the op's scratch, then gated_had_quant_i8g over the "
   "product: two launches behind one op (libr4d folds the quantiser into the GEMM's epilogue)",
@@ -5433,7 +5737,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "with an f32 scale per (row, 128) and an optional bf16 product: the pair's bytes by construction",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cGemmNtQGatedIqr), NOTUNE,
-  nullptr, nullptr, r2d_rad_gemm_iqr_gated, r2d_rad_gemm_iqr_gated_scratch,
+  r2d_init_iqr_wcache, r2d_fini_iqr_wcache, r2d_rad_gemm_iqr_gated, r2d_rad_gemm_iqr_gated_scratch,
   r2d_rad_layout_iqr, r2d_rad_relayout_iqr, nullptr, r2d_rad_unrelayout_iqr },
 
 { "gemm_iqr_tiled", "gemm_nt_q", "gemm",
@@ -5443,7 +5747,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "as gemm_iqr_nt_m64",
   RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_FP8_TILED,
   ROW(cGemmNtIqrTiled), NOTUNE,
-  nullptr, nullptr, r2d_rad_gemm_iqr_tiled, r2d_rad_gemm_iqr_scratch,
+  r2d_init_iqr_wcache, r2d_fini_iqr_wcache, r2d_rad_gemm_iqr_tiled, r2d_rad_gemm_iqr_scratch,
   r2d_rad_layout_iqr, r2d_rad_relayout_iqr,
   nullptr, r2d_rad_unrelayout_iqr },
 
@@ -5459,6 +5763,20 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_gemm_i8a8_m16, r2d_rad_gemm_i8a8_m16_scratch,
   r2d_rad_layout_i8_block, r2d_rad_relayout_i8_block,
   nullptr, r2d_rad_unrelayout_i8_block },
+
+{ "gemm_i8a8h_gated_nt_m16", "gemm_nt_q_gated", "gemm",
+  "gemm_i8a8_nt_m16 over a rotated int8 gate_up weight with SwiGLU + FWHT-128 + int8 quantisation "
+  "fused via per-128-column-group completion counter (unfuses cleanly past M=16)",
+  "M <= 64; K a multiple of 128; N a multiple of 256; group 128; dtype i8a8h; act silu",
+  "i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per ROW per 128 K, rotated i8 "
+  "codes + f32 scale per (row, 128) + optional bf16 product: byte-identical to gemm_i8a8_nt_m16 "
+  "followed by gated_had_quant_i8g",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGemmNtQGatedI8h), NOTUNE,
+  r2d_rad_gemm_i8a8h_gated_init, r2d_rad_gemm_i8a8h_gated_fini,
+  r2d_rad_gemm_i8a8h_gated_m16, r2d_rad_gemm_i8a8h_gated_m16_scratch,
+  r2d_rad_layout_i8_block, r2d_rad_relayout_i8_block,
+  r2d_shape_gemm_nt_q_gated, r2d_rad_unrelayout_i8_block },
 
 { "gemm_i8a8_tiled", "gemm_nt_q", "gemm",
   "gemm_fp8a8_tiled at INT8 codes: the same 128x128 prefill tile, the iu8 WMMA for the fp8 one and "
@@ -5516,6 +5834,18 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_FP8_TILED + 2,
   ROW(cGemmNtI8A8Rb32Tiled), NOTUNE,
   nullptr, nullptr, r2d_rad_gemm_i8a8_rb32_tiled, nullptr,
+  r2d_rad_layout_i8_block, r2d_rad_relayout_i8_block,
+  nullptr, r2d_rad_unrelayout_i8_block },
+
+{ "gemm_i8a8_scale_add_tiled", "gemm_nt_q_scale_add", "gemm",
+  "K=128 single-buffered 128x128 i8a8/i8a8h GEMM with scale_rows (sigmoid or none) and residual "
+  "add folded into the epilogue: byte-identical to gemm_i8a8_tiled followed by scale_rows",
+  "M >= 128; K == 128; N a multiple of 128; group == 128; dtype i8a8 or i8a8h; act sigmoid or none",
+  "i8 A with f32 scale per (row, 128), i8 W with bf16 scale per (row, 128), bf16 scale [M], "
+  "bf16 add [M, N], bf16 y [M, N]",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGemmNtQI8A8ScaleAddTiled), NOTUNE,
+  nullptr, nullptr, r2d_rad_gemm_i8a8_scale_add_tiled, nullptr,
   r2d_rad_layout_i8_block, r2d_rad_relayout_i8_block,
   nullptr, r2d_rad_unrelayout_i8_block },
 
@@ -5719,6 +6049,16 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_router_topk_scatter, nullptr, nullptr, nullptr,
   r2d_shape_router_topk_scatter },
 
+{ "router_gemm_topk_bf16", "router_gemm_topk", "moe",
+  "parallel split-K router GEMM (optionally piggybacking shared gate N=1) plus fused split-K "
+  "reduce and exact top-k selection",
+  "1 <= M <= 2048; K a multiple of 64; n_expert <= 512, top_k <= min(n_expert, 32)",
+  "bf16 activation and weights, fp32 split partials in scratch, byte-identical to separate ops",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cRouterGemmTopk), NOTUNE,
+  nullptr, nullptr, r2d_rad_router_gemm_topk, r2d_rad_router_gemm_topk_scratch, nullptr, nullptr,
+  r2d_shape_router_gemm_topk },
+
 { "router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
   "the router GEMM, its top-k and the stable counting sort in one launch -- the last workgroup "
   "of the GEMM ranks -- and optionally the shared expert's one-column gate beside it",
@@ -5880,6 +6220,17 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_layout_moe_iqr_mod4, r2d_rad_relayout_moe_iqr_mod4, nullptr,
   r2d_rad_unrelayout_moe_iqr_mod4 },
 
+{ "moe_gemm_iqr_mod4_gated", "moe_gemm_q_mod4_gated", "moe",
+  "M=1 fused routed gate_up (IQR computed trellis mod 4) + SiLU*up + FWHT-128 + per-128 int8 quant",
+  "M=1, parts=2, fc_max % 128 == 0, at most 512 experts, computed trellis kRowF32",
+  "as moe_gemm_iqr_mod4, writing rotated int8 codes and per-128 f32 scales directly",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMoeGemmIqrGatedM1), NOTUNE,
+  r2d_rad_moe_gemm_iqr_mod4_gated_init, r2d_rad_moe_gemm_iqr_mod4_gated_fini,
+  r2d_rad_moe_gemm_iqr_mod4_gated, r2d_rad_moe_gemm_iqr_mod4_gated_scratch,
+  r2d_rad_layout_moe_iqr_mod4, r2d_rad_relayout_moe_iqr_mod4, nullptr,
+  r2d_rad_unrelayout_moe_iqr_mod4 },
+
 { "moe_gemm_w4a8i8", "moe_gemm_q", "moe",
   "moe_gemm_w4a8 against an INT8 activation: the same stored planes and kernel, the int8 codes "
   "staged to f16 at the scale the E4M3 activation's expansion leaves, so the fold is unchanged",
@@ -5934,6 +6285,15 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "bf16 in and out, f32 or bf16 routing weights",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cMoeGather), NOTUNE,
+  nullptr, nullptr, r2d_rad_moe_gather_inv, nullptr, nullptr, nullptr,
+  r2d_shape_moe_gather_inv },
+
+{ "moe_gather_inv_strip_bf16", "moe_gather_inv_strip", "moe",
+  "column-stripped moe_gather_inv for backends supporting col_off/col_n on moe_gemm_q_mod4 and moe_gather_inv",
+  "any M and n; col_off/col_n specify the slice of columns gathered into Y",
+  "bf16 in and out, f32 or bf16 routing weights",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMoeGatherStrip), NOTUNE,
   nullptr, nullptr, r2d_rad_moe_gather_inv, nullptr, nullptr, nullptr,
   r2d_shape_moe_gather_inv },
 
@@ -6170,6 +6530,17 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cHadQuantI8gWide), NOTUNE,
   nullptr, nullptr, r2d_rad_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
   r2d_shape_rmsnorm_had_quant_i8g },
+
+{ "rmsnorm_post_had_quant_i8g", "rmsnorm_post_had_quant_i8g", "quant",
+  "post-norm + residual add + centered rmsnorm + 128-wide Hadamard + int8 quantiser in one pass",
+  "n a multiple of 128 and group 128; one workgroup per row; centered f32 gains (wadd, wadd_post); "
+  "post_eps and eps",
+  "bf16 a/x, f32 gains, int8 q with an f32 scale per (row, 128 columns); x holds the updated "
+  "residual; byte-identical to rmsnorm(a) + add + rmsnorm_had_quant_i8g",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cRmsNormPostI8g), NOTUNE,
+  nullptr, nullptr, r2d_rad_rmsnorm_post_had_quant_i8g, nullptr, nullptr, nullptr,
+  r2d_shape_rmsnorm_post_had_quant_i8g },
 
 { "gated_quant_fp8", "gated_quant_fp8", "quant",
   "an elementwise gated product and the fp8 activation quantiser in one pass; `act` silu is "
@@ -6455,6 +6826,22 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_ar_ln_init, r2d_rad_ar_fini, r2d_rad_ar_hc_write, nullptr, nullptr, nullptr,
   r2d_shape_ar_hc_write },
 
+{ "ar_hc_write_3rank", "ar_hc_write", "norm",
+  "the three-rank exact all-reduce and the gated residual's write that follows it, in one kernel: "
+  "h[s] += inj[s] * y over the reduced y",
+  "exactly 3 ranks, all peer-accessible; exact wire only; n a multiple of 8 and y unpitched, "
+  "because y is the message and a block pushes it as 16B words; the stream pitch a multiple of 8; "
+  "hc 2..8; the wide one-shot's handshake, slots and block partition, on an instance keyed by "
+  "its own M bound -- the wide family's flag/seq/slot discipline is what lets it share a stream, "
+  "or an instance where the keys agree, with the plain all-reduce; cudagraph-safe",
+  "bf16 throughout; the sum in fp32 in ascending rank order and rounded to bf16 exactly as the "
+  "three-rank exact all-reduce stores it, and the write in hc_write's arithmetic over that bf16 "
+  "value -- byte-identical to the pair it replaces",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArHcWrite3), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_hc_write_3rank, nullptr, nullptr, nullptr,
+  r2d_shape_ar_hc_write },
+
 { "ar_hc_write_4rank", "ar_hc_write", "norm",
   "the four-rank exact all-reduce and the gated residual's write that follows it, in one kernel: "
   "h[s] += inj[s] * y over the reduced y",
@@ -6485,6 +6872,26 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cArGatherHcWrite), ROW(tAr), nullptr,
   r2d_rad_ar_ln_init, r2d_rad_ar_fini, r2d_rad_ar_gather_hc_write,
+  r2d_rad_ar_gather_hc_write_scratch, nullptr, nullptr,
+  r2d_shape_ar_gather_hc_write, nullptr, r2d_fuse_ar_gather_hc_write },
+
+{ "ar_gather_hc_write_3rank", "ar_gather_hc_write", "norm",
+  "moe_gather folded in front of the three-rank ar_hc_write: each block sums its words' tokens "
+  "back from the routed experts' rows, keeps the result as its message and pushes it, and then "
+  "reduces and writes exactly as ar_hc_write_3rank does",
+  "exactly 3 ranks, all peer-accessible; exact wire only; n a multiple of 8, y unpitched and "
+  "y_expert's pitch a multiple of 8, because both move as 16B words; top_k <= 64; the stream "
+  "pitch a multiple of 8; hc 2..8; the wide one-shot's handshake and slots, on an instance keyed "
+  "by its own M bound as ar_hc_write_3rank's is; the grid widened until a block's slot table fits "
+  "in LDS, or the inverse table in the scratch where that would take more blocks than the "
+  "reduction asks for; cudagraph-safe",
+  "bf16 throughout; the gather's sums and narrows are moe_gather's (round-to-nearest-even, the "
+  "shared arm's product rounded before the add), the sum in fp32 in ascending rank order and "
+  "rounded to bf16 exactly as the three-rank exact all-reduce stores it, and the write in "
+  "hc_write's arithmetic over that bf16 value -- byte-identical to the three kernels it replaces",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArGatherHcWrite3), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_gather_hc_write_3rank,
   r2d_rad_ar_gather_hc_write_scratch, nullptr, nullptr,
   r2d_shape_ar_gather_hc_write, nullptr, r2d_fuse_ar_gather_hc_write },
 
@@ -6829,7 +7236,7 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
 
 { "attn_dense_h128_bf16", "attn_dense", "attn",
   "dense varlen attention over cu_seqlens, causal or bidirectional",
-  "head_dim 128, 1/2/4/8 query heads a KV head",
+  "head_dim 128, 1..8 query heads a KV head",
   "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cAttnDenseH128), NOTUNE,
@@ -6837,7 +7244,7 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
 
 { "attn_cross_h128_bf16", "attn_cross", "attn",
   "dense varlen attention with the keys bounded apart from the queries (cross attention)",
-  "head_dim 128, 1/2/4/8 query heads a KV head; attn_dense_h128's kernel",
+  "head_dim 128, 1..8 query heads a KV head; attn_dense_h128's kernel",
   "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cAttnDenseH128), NOTUNE,
@@ -6994,6 +7401,106 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
 #include "r2d_ds41_ggml.inc"
 #include "r2d_ds41_walk.inc"
 #undef R2D_DS41_ROWS
+
+/* ------------------------------------------------------------------- Mistral 5 / NemoChonk */
+{ "wide_res_init_bf16", "wide_res_init", "norm",
+  "broadcast [M, n] embeddings into S FP32 wide residual streams [M, S*n]",
+  "any M, n >= 1, streams 1..8",
+  "bf16/f32 in, f32/bf16 out",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cNcWideRes), NOTUNE,
+  nullptr, nullptr, r2d_rad_wide_res_init },
+
+{ "wide_res_read_rmsnorm_bf16", "wide_res_read_rmsnorm", "norm",
+  "sigmoid-weighted sum of S FP32 wide residual streams followed by RMSNorm",
+  "any M, n >= 1, streams 1..8",
+  "f32 streams, f32 read_logit, f32/bf16 norm_w, bf16/f32 out",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cNcWideRes), NOTUNE,
+  nullptr, nullptr, r2d_rad_wide_res_read_rmsnorm },
+
+{ "wide_res_write_bf16", "wide_res_write", "norm",
+  "in-place wide residual update R[s] = (1 - max_forget*sigmoid(-ret[s]))*R[s] + 2*sigmoid(wl[s])*u",
+  "any M, n >= 1, streams 1..8",
+  "f32 streams inout, bf16/f32 u, f32 write/ret logits",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cNcWideRes), NOTUNE,
+  nullptr, nullptr, r2d_rad_wide_res_write },
+
+{ "clamped_relu2_bf16", "clamped_relu2", "elem",
+  "y = (max(0, C * tanh(x / C)))^2",
+  "any M, n >= 1",
+  "bf16/f32 in and out, fp32 arithmetic",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cNcClampedRelu2), NOTUNE,
+  nullptr, nullptr, r2d_rad_clamped_relu2 },
+
+{ "gdp_conv_step_bf16", "gdp_conv_step", "gdn",
+  "NemoChonk GDP causal depthwise conv1d (width 2..16, no bias) + SiLU with rolling per-seq state",
+  "any M, channels >= 1, width 2..16, varlen cu_seqlens",
+  "bf16/f32 x, weight, state inout, y out; i32 cu/slots/pos",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cNcGdpConv), NOTUNE,
+  nullptr, nullptr, r2d_rad_gdp_conv_step },
+
+{ "gdp_recurrence_bf16", "gdp_recurrence", "gdn",
+  "register-resident wave32 N_H-step Householder Gated DeltaProduct recurrence (FP32 state)",
+  "k_dim <= 128, v_dim <= 64, num_householder 1..8, varlen cu_seqlens",
+  "bf16/f32 q/k/v/a/b/o, f32 A_log/dt_bias/state, i32 cu/slots/pos",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cNcGdpRec), NOTUNE,
+  nullptr, nullptr, r2d_rad_gdp_recurrence },
+
+{ "gdp_rmsnorm_gated_bf16", "gdp_rmsnorm_gated", "gdn",
+  "Mamba2-order gated RMSNorm: y = RMSNorm(o * SiLU(z), eps) * w per head",
+  "head_dim <= 256, one wave32 per (token, head)",
+  "bf16/f32 o/z/w/y, fp32 arithmetic",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cNcGdpGnorm), NOTUNE,
+  nullptr, nullptr, r2d_rad_gdp_rmsnorm_gated },
+
+{ "quant_fp8_pow2_bf16", "quant_fp8_pow2", "quant",
+  "per-row E4M3 quantization with upward power-of-two F32 scale (no WHT)",
+  "any M, n >= 1, one wave32 per row",
+  "bf16/f32 in, fp8_e4m3 codes + f32 scale out",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cNcQuantFp8Pow2), NOTUNE,
+  nullptr, nullptr, r2d_rad_quant_fp8_pow2 },
+
+{ "dsa_index_store_fp8", "dsa_index_store", "attn",
+  "scatter token-level FP8 indexer keys and F32 scales into paged U8 cache",
+  "n % 4 == 0, block_size >= 1",
+  "fp8_e4m3 k, f32 k_scale, i32 slot_mapping, u8 paged cache",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cNcDsaIdxStore), NOTUNE,
+  nullptr, nullptr, r2d_rad_dsa_index_store },
+
+{ "dsa_token_score_fp8", "dsa_token_score", "attn",
+  "wave32 software-E4M3 Lightning Indexer ReLU dot-product scoring over causal remote range",
+  "heads 1..64, n 4..256 (n % 4 == 0), window >= 0, block_size >= 1",
+  "fp8_e4m3 q, f32 qs/gate/scores, u8 paged cache, i32 block_table/pos/cu",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cNcDsaScore), NOTUNE,
+  nullptr, nullptr, r2d_rad_dsa_token_score },
+
+{ "dsa_token_select_f32", "dsa_token_select", "attn",
+  "wave32 deterministic 4-pass radix top-k union local window -> physical token slots",
+  "topk >= 1, window >= 0, block_size >= 1",
+  "f32 scores, i32 block_table/pos/cu/slots/length",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cNcDsaSelect), NOTUNE,
+  nullptr, nullptr, r2d_rad_dsa_token_select },
+
+{ "sparse_mqa_attn_bf16", "sparse_mqa_attn", "attn",
+  "wave32 online-softmax NoPE Sparse MQA (n_kv_heads=1) over selected physical slots",
+  "head_dim <= 512, max_sel >= 1, block_size >= 1, BF16 or FP8 E4M3 paged KV cache",
+  "bf16/f32 q/out, bf16/fp8_e4m3 paged kv, i32 slots/len, fp32 softmax",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cNcSparseMqa), NOTUNE,
+  nullptr, nullptr, r2d_rad_sparse_mqa_attn, r2d_rad_sparse_mqa_attn_scratch },
+#define R2D_HY4_ROWS
+#include "r2d_hy4_ops.inc"
+#undef R2D_HY4_ROWS
 };
 
 /* ================================================================================== the exports */
@@ -7006,7 +7513,7 @@ static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libgfx1030",
     "0.1.0",
-    "the RDNA2 (gfx103x) kernel library, validated on Radeon Pro V620 (gfx1030): DPP16 16x16x16 "
+    "the RDNA2 (gfx103x) kernel library, validated on Radeon Pro V620 (gfx1030): DPP 16x16x16 "
     "matrix emulation, paged and dense attention, gated delta net, all-reduce over P2P uncached "
     "VRAM or a host-memory mailbox, skinny and tiled quantised/IQR-V4 GEMMs, and rotate-and-"
     "quantise fusions; op schemas, row names and stored weight layouts shared with libr4d",
@@ -7110,7 +7617,7 @@ const std::vector<HostTwin>& host_twins() {
         std::vector<HostTwin> t;
         for (const RadKernelInfo& k : kKernels) {
             const RadInitFn init = host_init_for(k.init);
-            if (!init) continue;
+            if (!init || !std::strcmp(k.name, "ar_rmsnorm_ihc_junction_4rank")) continue;
             HostTwin h;
             h.c.assign(k.constraints, k.constraints + k.n_constraints);
             int p2p = 0;
@@ -7259,12 +7766,13 @@ extern "C" int rad_kernel_chain(int i) {
          * routed trellis GEMM at decode heights (their other forms stay plain), the computed
          * trellis's GEMV and 16-token tile, plain and gated, and the 128-group gated and gate
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
-        "hc_read_e4m3", "hc_write_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
-        "gemm_iqr_nt_m64", "gemm_iqr_multi_m4", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
+        "hc_read_e4m3", "hc_write_read_e4m3", "hc_write_read_ar_e4m3", "hc_gather_write_read_ar_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4", "moe_gemm_iqr_mod4_gated",
+        "gemm_iqr_nt_m64", "gemm_iqr_multi_m4", "gemm_iqr_gated", "gemm_i8a8h_gated_nt_m16", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind
          * the routed gather (the exact wire's kernels; the rotated wire's stay plain) */
         "ar_hc_write", "ar_gather_hc_write",
+        "ar_hc_write_3rank", "ar_gather_hc_write_3rank",
         "ar_hc_write_4rank", "ar_gather_hc_write_4rank",
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
         "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
@@ -7304,8 +7812,8 @@ extern "C" int rad_kernel_chain(int i) {
         "hc_enter_bf16", "rope_table_f32", "ngram_ids_i32", "logits_gemm_i8",
         "add_bf16", "mul_bf16",
         /* Gemma 3's decode layer: the GELU product, the bf16 cache's store, and its decode
-         * attention and merge at two query heads a KV head */
-        "gelu_mul_bf16", "kv_store_bf16", "attn_decode_h128_gqa2_bf16kv",
+         * attention and merge at two query heads a KV head; Gemma 4's drafter's layer scalar */
+        "gelu_mul_bf16", "scale_bf16", "kv_store_bf16", "attn_decode_h128_gqa2_bf16kv",
         "attn_decode_h128_gqa2_i8",
         /* the draft head's pass: its entry, the two-bit vocabulary GEMM (the quantiser with the
          * group sums it reads is quant_act_i8's other form) and the candidates' rescoring */
@@ -7342,13 +7850,23 @@ extern "C" int rad_kernel_chain(int i) {
     /* libr2d's own beyond libr4d's list: rows whose libr2d launch has a chained form where
      * libr4d's has none or folds the op elsewhere (the tp1 hc_write, the rotated int8 quantiser's
      * row beside quant_act_i8g's, the grouped GEMM's gather). */
-    static const char* const kChainedR2d[] = { "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
-                                                "had_quant_act_i8g", "moe_gather_bf16" };
+    static const char* const kChainedR2d[] = {
+        "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
+        "had_quant_act_i8g", "moe_gather_bf16",
+        /* Hy4.1-flash decode chain (all implement r4dchain wait/done): */
+        "mla_attn_paged_sink_bf16", "mla_attn_sel_sink_bf16",
+        "ihc_pre_bf16", "ihc_post_bf16", "rmsnorm_ihc_junction_bf16", "gate_mul_bf16",
+        "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
+        "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16",
+        "engram_gate_bf16", "engram_gate_ihc_attn_bf16",
+        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16_cols", "dfly_sel_i32"
+    };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;
     static const char* const kChainedHostTwins[] = {
         "ar_mhc_post_3rank_host", "ar_hc_write_host", "ar_gather_hc_write_host",
-        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host",
+        "ar_hc_write_3rank_host", "ar_gather_hc_write_3rank_host",
+        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host", "ar_rmsnorm_ihc_junction_4rank_host",
     };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;
@@ -7387,14 +7905,16 @@ extern "C" int rad_kernel_collective(int i) {
     if (!k || !k->init) return 0;
     const bool coll = host_init_for(k->init) != nullptr || k->init == r2d_rad_ar_host_init ||
                       k->init == r2d_rad_ar_ln_host_init || k->init == r2d_rad_ar_hc_wide_host_init ||
-                      k->init == r2d_rad_ar_mhc_wide_host_init;
+                      k->init == r2d_rad_ar_mhc_wide_host_init || k->init == r2d_rad_hc_wread_init ||
+                      k->init == r2d_rad_ar_coarse_init;
     if (!coll) return 0;
     /* The rows that end the engine's link hold themselves, through `link_gate`, as soon as the
      * peers' pushes have landed over P2P (RAD_LINK_ENDED); through the host mailbox they leave it
      * to the engine (`in->host` keeps `early` 0, so the launch returns RAD_OK and the barrier
      * release stands).
      *
-     * Invariant: a launch joins this list only if its device kernel calls r2d_ar_link_landed on
+     * Invariant: a launch joins this list only if its device kernel calls r2d_ar_link_landed (or
+     * an inlined 1-block coarse barrier helper performing the same odd-gate decrement) on
      * every path after its last handshake. A row answering 2 whose kernel does not decrement
      * leaves the gate odd, and every yielding DMA list on that card waits forever. The one-shot
      * family releases after its single handshake, the two-shot family after its second (its
@@ -7404,9 +7924,12 @@ extern "C" int rad_kernel_collective(int i) {
         r2d_rad_ar_hc_write, r2d_rad_ar_gather_hc_write,
         r2d_rad_ar_oneshot_4rank_exact, r2d_rad_ar_twoshot_4rank_exact,
         r2d_rad_ar_twoshot_4rank_ti8, r2d_rad_ar_gather_4rank,
+        r2d_rad_ar_gather_pack_4rank, r2d_rad_ar_rs_4rank_exact,
         r2d_rad_ar_hc_write_4rank, r2d_rad_ar_gather_hc_write_4rank,
         r2d_rad_ar_rmsnorm_quant_i8_4rank,
         r2d_rad_ar_mhc_post_collapse_rmsnorm, r2d_rad_ar_mhc_post_4rank,
+        r2d_rad_hc_wread_ar,
+        r2d_rad_hc_gwread_ar,
     };
     for (RadLaunchFn f : kReleasing)
         if (k->launch == f) return 2;

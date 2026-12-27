@@ -577,3 +577,84 @@ AVX_KERNEL(all_gather) {
     for (int64_t i = 0; i < nel; ++i) stt(y, offlin(y, i), ldt(x, offlin(x, i)));
     return RAD_OK;
 }
+
+AVX_KERNEL(ar_reduce_scatter) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t nel = band_rows(numel(x), p_int(a, "numel", 0));
+    const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (nel <= 0 || world <= 0 || (nel % world) != 0) return RAD_E_SHAPE;
+    const int64_t col_off   = p_int(a, "col_off", 0);
+    const int64_t col_n     = p_int(a, "col_n", 0);
+    const int64_t row_pitch = p_int(a, "row_pitch", 0);
+    const bool stripped = (col_off != 0 || col_n != 0 || row_pitch != 0);
+    int64_t srows = 0;
+    if (stripped) {
+        if (row_pitch <= 0 || col_n <= 0 || col_off < 0 ||
+            col_n > row_pitch || col_off > row_pitch - col_n ||
+            (nel % ((int64_t)world * row_pitch)) != 0)
+            return RAD_E_SHAPE;
+        srows = (nel / row_pitch) / world;
+    }
+    const int64_t shard = nel / world;
+    if (numel(y) < shard) return RAD_E_SHAPE;
+    if (y->dtype != x->dtype) return RAD_E_DTYPE;
+    if (world > 1) return RAD_E_UNSUPPORTED;
+
+    const int64_t esz = rad_dtype_bytes(x->dtype, 1);
+    if (esz > 0 && rad_tensor_is_contiguous(x) && rad_tensor_is_contiguous(y)) {
+        if (y->data != x->data) {
+            if (stripped) {
+                for (int64_t r_loc = 0; r_loc < srows; ++r_loc) {
+                    const size_t off = (size_t)(r_loc * row_pitch + col_off) * (size_t)esz;
+                    std::memcpy((char*)y->data + off, (const char*)x->data + off,
+                                (size_t)(col_n * esz));
+                }
+            } else {
+                std::memcpy(y->data, x->data, (size_t)(shard * esz));
+            }
+        }
+        return RAD_OK;
+    }
+    if (stripped) {
+        for (int64_t r_loc = 0; r_loc < srows; ++r_loc)
+            for (int64_t c = col_off; c < col_off + col_n; ++c) {
+                const int64_t idx = r_loc * row_pitch + c;
+                stt(y, offlin(y, idx), ldt(x, offlin(x, idx)));
+            }
+    } else {
+        for (int64_t i = 0; i < shard; ++i) stt(y, offlin(y, i), ldt(x, offlin(x, i)));
+    }
+    return RAD_OK;
+}
+
+AVX_KERNEL(all_gather_pack) {
+    const int nseg = (int)p_int(a, "n_seg", 0);
+    if (nseg < 1 || nseg > 6 || !rad_args_have(a, 2 * nseg)) return RAD_E_INVAL;
+    const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (world <= 0) return RAD_E_SHAPE;
+    if (world > 1) return RAD_E_UNSUPPORTED;
+
+    for (int s = 0; s < nseg; ++s) {
+        const RadTensor *x = &a->t[2 * s], *y = &a->t[2 * s + 1];
+        const int64_t nel = numel(x);
+        const int64_t esz = rad_dtype_bytes(x->dtype, 1);
+        if (nel <= 0 || numel(y) < nel * world) return RAD_E_SHAPE;
+        if (esz <= 0 || y->dtype != x->dtype) return RAD_E_DTYPE;
+    }
+    for (int s = 0; s < nseg; ++s) {
+        const RadTensor *x = &a->t[2 * s], *y = &a->t[2 * s + 1];
+        const int64_t nel = numel(x);
+        const int64_t esz = rad_dtype_bytes(x->dtype, 1);
+        if (rad_tensor_is_contiguous(x) && rad_tensor_is_contiguous(y)) {
+            if (y->data != x->data) std::memcpy(y->data, x->data, (size_t)(nel * esz));
+            continue;
+        }
+        for (int64_t i = 0; i < nel; ++i) {
+            void* dst = (char*)y->data + offlin(y, i) * esz;
+            const void* src = (const char*)x->data + offlin(x, i) * esz;
+            if (dst != src) std::memcpy(dst, src, (size_t)esz);
+        }
+    }
+    return RAD_OK;
+}

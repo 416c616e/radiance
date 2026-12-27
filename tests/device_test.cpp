@@ -27,6 +27,7 @@
 #include <functional>
 #include <random>
 #include <vector>
+#include <dlfcn.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -153,6 +154,31 @@ TEST(chained_launches_follow_the_plugins_ask_on_the_aql_backend_only) {
     rad_dev_chain_infer(0);
     CHECK_EQ(rad_dev_chain_enabled(), 0);
     CHECK_EQ(rad_dev_chain_unfenced(), 0);
+}
+
+/* A thread that launched before the last unload must resolve fresh kernel objects on reuse. */
+TEST(idle_card_reclaims_queues_and_reloads_kernel_code) {
+    if (rad::device_is_host()) SKIP("requires hardware queues");
+    REQUIRE_EQ(rad_dev_set(0), RAD_OK);
+    for (int pass = 0; pass < 2; ++pass) {
+        {
+            Stream st;
+            REQUIRE(st.s != nullptr);
+            CHECK(!rad::dev_trim_idle(0));
+            DevBuf<unsigned> x(64 * sizeof(unsigned), RAD_MEM_DEVICE);
+            DevBuf<unsigned> seen(sizeof(unsigned), RAD_MEM_DEVICE);
+            REQUIRE(x && seen);
+            CHECK_OK(rad::aql::chain_probe(st.s, x, seen, 1, 1));
+            unsigned got = 0;
+            CHECK_OK(rad_memcpy_async(&got, seen, sizeof(got), st.s));
+            CHECK_OK(rad_stream_sync(st.s));
+            CHECK_EQ(got, 1u);
+        }
+        REQUIRE(rad::dev_trim_idle(0));
+        int open = -1;
+        rad::dev_stream_counts(0, &open, nullptr);
+        CHECK_EQ(open, 0);
+    }
 }
 
 /* A chained kernel reads behind its wait what the launch in front of it wrote, a value all its
@@ -292,6 +318,144 @@ TEST(a_copy_issued_after_a_pause_finds_the_record_written_for_it) {
         rad_dev_chain_infer(0);
     }
     rad_dev_set(0);
+}
+
+/* A tape dispatch of a chain-capable (r4dchain*) kernel that is NOT chained at launch time (for
+ * example because kFenceReleaseSystem is set on a peer collective like
+ * r2d_r4dchain_ar_twoshot_wide_exact or a host-pinned memset/copy) still reads RAD_CHAIN_KARG_OFF
+ * in its recycled argument ring slot. On tape playback, PlayRun::put() must clear that slot's
+ * tail even though r.chain == 0; otherwise a stale valid RadChainRec from a prior ring lap lets
+ * the kernel increment *s->chain_ctr without s->chain_issued advancing, so later chained kernels
+ * skip their waits. */
+TEST(a_tape_nonchained_r4dchain_clears_recycled_chain_record) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("launches chain on the AQL backend only");
+    constexpr unsigned kLap = 4096 + 64;
+    constexpr int64_t kFillBytes = 256 * 1024;
+    constexpr unsigned kPairs = 32, kBlocks = 64;
+    for (int fenced = 0; fenced < 2; ++fenced) {
+        Stream st;
+        rad_dev_chain_infer(fenced ? 1 : 2);
+        if (!rad::aql::chains(st.s)) {
+            rad_dev_chain_infer(0);
+            SKIP("the card keeps kernel arguments in host memory, where launches do not chain");
+        }
+        DevBuf<unsigned> prime((int64_t)kLap * sizeof(unsigned), RAD_MEM_DEVICE);
+        DevBuf<uint8_t> dev_buf(kFillBytes, RAD_MEM_DEVICE);
+        DevBuf<uint8_t> host_buf(kFillBytes, RAD_MEM_HOST_PINNED);
+        DevBuf<unsigned> x(64 * sizeof(unsigned), RAD_MEM_DEVICE);
+        DevBuf<unsigned> seen((int64_t)kPairs * kBlocks * sizeof(unsigned), RAD_MEM_DEVICE);
+        REQUIRE(prime && dev_buf && host_buf && x && seen);
+
+        /* Prime every slot of the 4096-entry argument ring with valid RadChainRecs. */
+        CHECK_OK(rad::aql::chain_marks(st.s, prime, kLap));
+        uint64_t iss0 = 0, ctr0 = 0;
+        CHECK_OK(rad::aql::chain_counters(st.s, &iss0, &ctr0));
+        CHECK(iss0 >= 4096u);
+        CHECK_EQ(ctr0, iss0);
+
+        CHECK_OK(rad::tape_begin());
+        rad_dev_peer_launch(1);
+        CHECK_OK(rad_memset_async(dev_buf, 0x5a, kFillBytes, st.s));
+        rad_dev_peer_launch(0);
+        CHECK_OK(rad_memset_async(host_buf, 0xa5, kFillBytes, st.s));
+        CHECK_OK(rad::aql::chain_probe(st.s, x, seen, kPairs, kBlocks));
+        rad::RadTape t = rad::tape_end(true);
+        REQUIRE(t != nullptr);
+        uint64_t iss1 = 0, ctr1 = 0;
+        CHECK_OK(rad::aql::chain_counters(st.s, &iss1, &ctr1));
+        CHECK_EQ(ctr1, iss1);
+        CHECK(iss1 > iss0);
+
+        std::vector<uint8_t> dev_got((size_t)kFillBytes);
+        std::vector<unsigned> seen_got((size_t)kPairs * kBlocks);
+        for (int play = 0; play < 16; ++play) {
+            void* gate = nullptr;
+            if (play == 15) {
+                std::memset(host_buf, 0, (size_t)kFillBytes);
+                CHECK_OK(rad_memset_async(dev_buf, 0, kFillBytes, st.s));
+                CHECK_OK(rad_memset_async(x, 0, 64 * sizeof(unsigned), st.s));
+                CHECK_OK(rad_memset_async(seen, 0, (int64_t)kPairs * kBlocks * sizeof(unsigned), st.s));
+                CHECK_OK(rad_stream_sync(st.s));
+                REQUIRE_EQ(rad_stream_gate(st.s, &gate), RAD_OK);
+                REQUIRE(rad_gate_room(st.s) >= rad::tape_len(t));
+            }
+            CHECK_OK(rad::tape_play(t, 0, rad::tape_len(t)));
+            if (gate) CHECK_OK(rad_gate_open(gate));
+            if (play == 0 || play == 15) {
+                uint64_t iss = 0, ctr = 0;
+                CHECK_OK(rad::aql::chain_counters(st.s, &iss, &ctr));
+                CHECK_EQ(ctr, iss);
+            }
+        }
+
+        CHECK_OK(rad_memcpy_async(dev_got.data(), dev_buf, kFillBytes, st.s));
+        CHECK_OK(rad_memcpy_async(seen_got.data(), seen, (int64_t)kPairs * kBlocks * sizeof(unsigned), st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+
+        int64_t bad_host = 0, bad_dev = 0, stale = 0;
+        for (int64_t i = 0; i < kFillBytes; ++i) {
+            bad_host += host_buf[i] != 0xa5;
+            bad_dev += dev_got[(size_t)i] != 0x5a;
+        }
+        for (unsigned i = 0; i < kPairs; ++i)
+            for (unsigned b = 0; b < kBlocks; ++b)
+                stale += seen_got[(size_t)i * kBlocks + b] != i + 1u;
+        CHECK_EQ(bad_host, 0);
+        CHECK_EQ(bad_dev, 0);
+        CHECK_EQ(stale, 0);
+        rad::tape_destroy(t);
+    }
+    rad_dev_peer_launch(0);
+    rad_dev_chain_infer(0);
+}
+
+/* A tape of r4dchain* dispatches captured while chaining is off (r.chain == 0, r.k_chained == 1)
+ * and replayed after chaining has been turned on and primed every ring slot must clear those
+ * recycled slot tails and leave s->chain_issued and *s->chain_ctr untouched. */
+TEST(a_tape_captured_unchained_r4dchain_clears_recycled_chain_record) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("launches chain on the AQL backend only");
+    constexpr unsigned kLap = 4096 + 64;
+    constexpr unsigned kMarks = 32;
+    Stream st;
+    DevBuf<unsigned> prime((int64_t)kLap * sizeof(unsigned), RAD_MEM_DEVICE);
+    DevBuf<unsigned> marks((int64_t)kMarks * sizeof(unsigned), RAD_MEM_DEVICE);
+    REQUIRE(prime && marks);
+
+    rad_dev_chain_infer(0);
+    CHECK_OK(rad::tape_begin());
+    CHECK_OK(rad::aql::chain_marks(st.s, marks, kMarks));
+    rad::RadTape t = rad::tape_end(true);
+    CHECK_OK(rad_stream_sync(st.s));
+    REQUIRE(t != nullptr);
+
+    rad_dev_chain_infer(2);
+    if (!rad::aql::chains(st.s)) {
+        rad::tape_destroy(t);
+        rad_dev_chain_infer(0);
+        SKIP("the card keeps kernel arguments in host memory, where launches do not chain");
+    }
+
+    CHECK_OK(rad::aql::chain_marks(st.s, prime, kLap));
+    CHECK_OK(rad_memset_async(marks, 0, (int64_t)kMarks * sizeof(unsigned), st.s));
+    uint64_t iss0 = 0, ctr0 = 0;
+    CHECK_OK(rad::aql::chain_counters(st.s, &iss0, &ctr0));
+    CHECK(iss0 >= 4096u);
+    CHECK_EQ(ctr0, iss0);
+    for (int play = 0; play < 4; ++play) CHECK_OK(rad::tape_play(t, 0, rad::tape_len(t)));
+    uint64_t iss1 = 0, ctr1 = 0;
+    CHECK_OK(rad::aql::chain_counters(st.s, &iss1, &ctr1));
+    CHECK_EQ(iss1, iss0);
+    CHECK_EQ(ctr1, iss0);
+
+    std::vector<unsigned> got(kMarks);
+    CHECK_OK(rad_memcpy_async(got.data(), marks, (int64_t)kMarks * sizeof(unsigned), st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    unsigned wrong = 0;
+    for (unsigned i = 0; i < kMarks; ++i) wrong += got[i] != i + 1u;
+    CHECK_EQ(wrong, 0u);
+
+    rad::tape_destroy(t);
+    rad_dev_chain_infer(0);
 }
 
 /* An engine of more than one rank claims its cards (rad_dev_cards_claim). The claim that makes a
@@ -2379,13 +2543,15 @@ struct Paged {
     /* Index of the first byte that differs from `want`, -1 when none does, -2 when the copy back
      * fails. */
     int64_t first_bad() {
-        std::vector<uint8_t> got((size_t)n);
+        /* Compared in the pinned buffer itself: a copy of it would be another n bytes of first
+         * touches, which is most of what these cases cost on a host whose page faults are slow. */
         void* h = rad_dev_alloc(n, RAD_MEM_HOST_PINNED);
         if (!h) return -2;
-        const bool ok = rad_memcpy_async(h, d, n, s) >= 0 && rad_stream_sync(s) >= 0;
-        if (ok) std::memcpy(got.data(), h, (size_t)n);
-        rad_dev_free(h, RAD_MEM_HOST_PINNED);
-        if (!ok) return -2;
+        if (rad_memcpy_async(h, d, n, s) < 0 || rad_stream_sync(s) < 0) {
+            rad_dev_free(h, RAD_MEM_HOST_PINNED);
+            return -2;
+        }
+        const uint8_t* got = static_cast<const uint8_t*>(h);
         int64_t first = -1, count = 0;
         for (int64_t i = 0; i < n; ++i)
             if (got[(size_t)i] != want[(size_t)i]) {
@@ -2403,6 +2569,7 @@ struct Paged {
             }
             std::fprintf(stderr, "\n");
         }
+        rad_dev_free(h, RAD_MEM_HOST_PINNED);
         return first;
     }
 };
@@ -2668,6 +2835,89 @@ TEST(an_allocation_its_owner_refills_parks_with_no_copy_and_comes_back_to_be_fil
     CHECK(spans[0].p > (char*)a.d);
     CHECK_OK(a.upload());
     CHECK_EQ(a.first_bad(), -1);
+}
+
+/* With a refill budget (park: {weights: ram}), an allocation its owner refills takes host copies
+ * instead of leaving with an unmap: the page-in copies it back and hands nothing to the owner; the
+ * kept copy makes the next park a swap, and a write since is patched in. Past the budget, chunks
+ * leave with an unmap as without one, and come back to be filled. */
+TEST(a_refilled_allocation_with_a_refill_budget_parks_to_host_memory) {
+    if (!need_vmem_host()) return;
+    Paged a(9126, kParkBytes, 67u);
+    CHECK_OK(a.upload());
+    rad::dev_page_seal(a.d);
+    rad::dev_page_refilled(a.d);
+    rad::PageOut req;
+    req.refill_budget = (int64_t)1 << 30;
+    rad::PageResult res = page_out_ok(a, req);
+    CHECK(res.host >= kParkBytes);
+    CHECK_EQ(res.file, 0);
+    CHECK_EQ(res.disk, 0);
+    CHECK_EQ(rad::dev_page_fillable(a.owner), 0);
+    std::vector<rad::PageSpan> spans;
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(spans.empty());
+    CHECK_EQ(a.first_bad(), -1);
+    /* Kept: the next park copies nothing. */
+    res = page_out_ok(a, req);
+    CHECK_EQ(res.reused, res.freed[0]);
+    CHECK_EQ(res.host, 0);
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(spans.empty());
+    CHECK_EQ(a.first_bad(), -1);
+    /* A write since: only its block moves into the kept copy. */
+    a.want[(size_t)(70 << 20)] ^= 0x33;
+    CHECK_OK(a.upload());
+    rad::dev_page_invalidate((char*)a.d + (70 << 20), 1);
+    res = page_out_ok(a, req);
+    CHECK_EQ(res.host, (int64_t)64 << 10);
+    CHECK_EQ(res.file, 0);
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(spans.empty());
+    CHECK_EQ(a.first_bad(), -1);
+    /* Without a budget the kept copy still serves an exact chunk (the swap), as before. */
+    res = page_out_ok(a);
+    CHECK_EQ(res.reused, res.freed[0]);
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK_EQ(a.first_bad(), -1);
+}
+
+TEST(a_refill_budget_short_of_the_allocation_copies_what_fits_and_unmaps_the_rest) {
+    if (!need_vmem_host()) return;
+    Paged a(9127, kParkBytes, 71u);
+    CHECK_OK(a.upload());
+    rad::dev_page_seal(a.d);
+    rad::dev_page_refilled(a.d);
+    rad::PageOut req;
+    req.refill_budget = 2 * kParkChunk;
+    rad::PageResult res = page_out_ok(a, req);
+    /* From the top down: the short last chunk (its span rounded up to the mapping granularity)
+     * and one whole one fit, the next does not. */
+    CHECK(res.host > kParkChunk && res.host < 2 * kParkChunk);
+    CHECK(res.file > 0);
+    CHECK_EQ(res.host + res.file, res.freed[0]);
+    std::vector<rad::PageSpan> spans;
+    CHECK_OK(rad::dev_page_in(a.owner, &spans));
+    CHECK(!spans.empty());
+    int64_t handed = 0;
+    for (const auto& s : spans) handed += s.bytes;
+    CHECK_EQ(handed, res.file);
+    CHECK_OK(a.upload());   /* the owner fills what it was handed (here: all of it, as the test can) */
+    CHECK_EQ(a.first_bad(), -1);
+    /* The host budget bounds the refill budget too. */
+    Paged b(9128, kParkBytes, 73u);
+    CHECK_OK(b.upload());
+    rad::dev_page_seal(b.d);
+    rad::dev_page_refilled(b.d);
+    rad::PageOut tight;
+    tight.refill_budget = (int64_t)1 << 30;
+    tight.host_budget = kParkChunk;
+    res = page_out_ok(b, tight);
+    CHECK(res.host > 0 && res.host < kParkChunk);   /* the short chunk alone */
+    spans.clear();
+    CHECK_OK(rad::dev_page_in(b.owner, &spans));
+    CHECK_OK(b.upload());
+    CHECK_EQ(b.first_bad(), -1);
 }
 
 /* Runtime LoRA state is a mutable arena allocation, separate from the container-backed base
@@ -3122,6 +3372,290 @@ TEST(a_stalled_engine_trips_stuck_ms_while_another_advances) {
     rad_stream_destroy(sb);
     rad::dev_engine_ready.store(saved_ready, std::memory_order_release);
     rad::dev_stuck_exit_ms.store(saved_exit, std::memory_order_release);
+}
+
+/* Regression test for issue #95: hc_read_e4m3 with HcWCache enabled must record identical AQL
+ * tapes on cache miss and cache hit (so replay never fails tape_diff), replay both miss and hit
+ * tapes identically (including after input mutation), and keep cross-stream hit tapes identical. */
+TEST(hc_read_e4m3_hcwcache_miss_and_hit_record_identical_tapes) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0)
+        SKIP("tapes run on the AQL backend only");
+    const char* home = std::getenv("RADIANCE_HOME");
+    const std::string so = home ? (std::string(home) + "/kernels/libgfx1030.so") : std::string();
+    if (so.empty() || access(so.c_str(), R_OK) != 0)
+        SKIP("libgfx1030.so absent under RADIANCE_HOME");
+
+    void* dl = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(dl != nullptr);
+    auto kcount = reinterpret_cast<int (*)(void)>(dlsym(dl, "rad_kernel_count"));
+    auto kat    = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(dl, "rad_kernel_at"));
+    REQUIRE(kcount != nullptr);
+    REQUIRE(kat != nullptr);
+    const RadKernelInfo* r = nullptr;
+    for (int i = 0, n = kcount(); i < n; ++i) {
+        const RadKernelInfo* k = kat(i);
+        if (k && k->name && std::strcmp(k->name, "hc_read_e4m3") == 0) { r = k; break; }
+    }
+    REQUIRE(r && r->launch && r->init && r->fini && r->scratch);
+
+    constexpr int64_t n = 2560, hc = 4, lr = 320, HN = hc * n, grp = 128, nkb = n / grp;
+    constexpr int64_t dld = (HN + 4 * (HN / 128) + 15) & ~(int64_t)15;
+    constexpr int64_t uld = (lr + 4 * 4 + 15) & ~(int64_t)15;
+    auto f32_to_bf16 = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof u);
+        return (uint16_t)(u >> 16);
+    };
+    auto make_t2 = [](void* data, uint32_t dt, int64_t r0, int64_t r1) {
+        RadTensor t{};
+        t.data = data; t.dtype = dt; t.rank = 2;
+        t.shape[0] = r0; t.shape[1] = r1;
+        t.stride[0] = r1; t.stride[1] = 1;
+        return t;
+    };
+    auto make_t1 = [](void* data, uint32_t dt, int64_t r0) {
+        RadTensor t{};
+        t.data = data; t.dtype = dt; t.rank = 1;
+        t.shape[0] = r0; t.stride[0] = 1;
+        return t;
+    };
+    struct Out {
+        std::vector<uint8_t> x, inj, q, qs, rq, rs;
+        Out(int64_t xb, int64_t ib, int64_t qb, int64_t sb)
+            : x((size_t)xb), inj((size_t)ib), q((size_t)qb),
+              qs((size_t)sb), rq((size_t)qb), rs((size_t)sb) {}
+        bool operator==(const Out& o) const {
+            return x == o.x && inj == o.inj && q == o.q &&
+                   qs == o.qs && rq == o.rq && rs == o.rs;
+        }
+    };
+
+    auto check_row_count = [&](int64_t M) {
+        uint64_t rs = 0x517CC1B727220A95ull ^ (uint64_t)(M * 0x9E3779B97F4A7C15ull);
+        auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+
+        std::vector<uint16_t> hh1((size_t)(M * HN)), hh2((size_t)(M * HN));
+        for (size_t i = 0; i < hh1.size(); ++i) {
+            const float v1 = (float)((int)(rnd() % 2001) - 1000) / 400.0f;
+            const float v2 = -0.75f * v1 + (float)((int)(rnd() % 1001) - 500) / 500.0f;
+            hh1[i] = f32_to_bf16(v1);
+            hh2[i] = f32_to_bf16(v2);
+        }
+        std::vector<float> wg((size_t)HN);
+        for (auto& v : wg) v = (float)((int)(rnd() % 201) - 100) / 1000.0f;
+        auto plane = [&](int64_t rows, int64_t K, int64_t G, int64_t ld) {
+            std::vector<uint8_t> b((size_t)(rows * ld), 0);
+            for (int64_t r0 = 0; r0 < rows; ++r0) {
+                uint8_t* row = b.data() + r0 * ld;
+                for (int64_t k = 0; k < K; ++k)
+                    row[k] = (uint8_t)(8 + rnd() % 111) | ((rnd() & 1) ? 0x80u : 0u);
+                float* sc = reinterpret_cast<float*>(row + K);
+                for (int64_t g = 0; g < K / G; ++g)
+                    sc[g] = 0.002f + 0.004f * (float)(rnd() % 1000) / 1000.0f;
+            }
+            return b;
+        };
+        const std::vector<uint8_t> down = plane(lr, HN, 128, dld);
+        const std::vector<uint8_t> up   = plane(HN, lr, lr / 4, uld);
+        std::vector<uint16_t> injw((size_t)(hc * HN));
+        for (auto& v : injw) v = f32_to_bf16((float)((int)(rnd() % 201) - 100) / 50000.0f);
+
+        const int64_t xb = M * n * 2, ib = M * hc * 2, qb = M * n, sb = M * nkb * 4;
+        Stream st, st2;
+        DevBuf<uint16_t> d_h((int64_t)(hh1.size() * 2), RAD_MEM_DEVICE);
+        DevBuf<float>    d_w((int64_t)(wg.size() * 4), RAD_MEM_DEVICE);
+        DevBuf<uint8_t>  d_dn((int64_t)down.size(), RAD_MEM_DEVICE);
+        DevBuf<uint8_t>  d_up((int64_t)up.size(), RAD_MEM_DEVICE);
+        DevBuf<uint16_t> d_iw((int64_t)(injw.size() * 2), RAD_MEM_DEVICE);
+        DevBuf<uint8_t>  d_x(xb, RAD_MEM_DEVICE);
+        DevBuf<uint8_t>  d_inj(ib, RAD_MEM_DEVICE);
+        DevBuf<uint8_t>  d_q(qb, RAD_MEM_DEVICE);
+        DevBuf<uint8_t>  d_qs(sb, RAD_MEM_DEVICE);
+        DevBuf<uint8_t>  d_rq(qb, RAD_MEM_DEVICE);
+        DevBuf<uint8_t>  d_rs(sb, RAD_MEM_DEVICE);
+        REQUIRE(d_h && d_w && d_dn && d_up && d_iw && d_x && d_inj && d_q && d_qs && d_rq && d_rs);
+
+        CHECK_OK(rad_memcpy_async(d_h, hh1.data(), (int64_t)(hh1.size() * 2), st.s));
+        CHECK_OK(rad_memcpy_async(d_w, wg.data(), (int64_t)(wg.size() * 4), st.s));
+        CHECK_OK(rad_memcpy_async(d_dn, down.data(), (int64_t)down.size(), st.s));
+        CHECK_OK(rad_memcpy_async(d_up, up.data(), (int64_t)up.size(), st.s));
+        CHECK_OK(rad_memcpy_async(d_iw, injw.data(), (int64_t)(injw.size() * 2), st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+
+        RadTensor ts[11] = {
+            make_t2(d_h,   RAD_BF16,   M,  HN),  make_t1(d_w,   RAD_F32, HN),
+            make_t2(d_dn,  RAD_F8E4M3, lr, HN),  make_t2(d_up,  RAD_F8E4M3, HN, lr),
+            make_t2(d_iw,  RAD_BF16,   hc, HN),  make_t2(d_x,   RAD_BF16, M, n),
+            make_t2(d_inj, RAD_BF16,   M,  hc),  make_t2(d_q,   RAD_I8, M, n),
+            make_t2(d_qs,  RAD_F32,    M,  nkb), make_t2(d_rq,  RAD_I8, M, n),
+            make_t2(d_rs,  RAD_F32,    M,  nkb),
+        };
+        RadParam ps[11] = {
+            { "M",       RAD_P_INT, M,   0, nullptr, 0.0  },
+            { "n",       RAD_P_INT, n,   0, nullptr, 0.0  },
+            { "hc",      RAD_P_INT, hc,  0, nullptr, 0.0  },
+            { "lowrank", RAD_P_INT, lr,  0, nullptr, 0.0  },
+            { "eps",     RAD_P_F64, 0,   0, nullptr, 1e-6 },
+            { "dtype",   RAD_P_STR, 0,   0, "bf16",  0.0  },
+            { "wadd",    RAD_P_F64, 0,   0, nullptr, 1.0  },
+            { "inject",  RAD_P_INT, 1,   0, nullptr, 0.0  },
+            { "group",   RAD_P_INT, grp, 0, nullptr, 0.0  },
+            { "rotate",  RAD_P_INT, 1,   0, nullptr, 0.0  },
+            { "mix",     RAD_P_STR, 0,   0, "e4m3",  0.0  },
+        };
+        RadArgs a{};
+        a.t = ts; a.n_t = 11;
+        a.p = ps; a.n_p = 11;
+        a.world_size = 1;
+        const int64_t need = r->scratch(&a);
+        REQUIRE(need > 0);
+        DevBuf<uint8_t> d_scr(need, RAD_MEM_DEVICE);
+        REQUIRE(d_scr);
+        a.scratch = d_scr;
+        a.scratch_bytes = need;
+
+        Out ref1(xb, ib, qb, sb), ref2(xb, ib, qb, sb), got(xb, ib, qb, sb);
+        auto zero_out = [&](RadStream s) {
+            CHECK_OK(rad_memset_async(d_x,   0, xb, s));
+            CHECK_OK(rad_memset_async(d_inj, 0, ib, s));
+            CHECK_OK(rad_memset_async(d_q,   0, qb, s));
+            CHECK_OK(rad_memset_async(d_qs,  0, sb, s));
+            CHECK_OK(rad_memset_async(d_rq,  0, qb, s));
+            CHECK_OK(rad_memset_async(d_rs,  0, sb, s));
+            CHECK_OK(rad_stream_sync(s));
+        };
+        auto read_out = [&](Out& o, RadStream s) {
+            CHECK_OK(rad_memcpy_async(o.x.data(),   d_x,   xb, s));
+            CHECK_OK(rad_memcpy_async(o.inj.data(), d_inj, ib, s));
+            CHECK_OK(rad_memcpy_async(o.q.data(),   d_q,   qb, s));
+            CHECK_OK(rad_memcpy_async(o.qs.data(),  d_qs,  sb, s));
+            CHECK_OK(rad_memcpy_async(o.rq.data(),  d_rq,  qb, s));
+            CHECK_OK(rad_memcpy_async(o.rs.data(),  d_rs,  sb, s));
+            CHECK_OK(rad_stream_sync(s));
+        };
+
+        /* Reference uncached launch on hh1. */
+        a.instance = nullptr;
+        zero_out(st.s);
+        CHECK_OK(r->launch(&a, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        read_out(ref1, st.s);
+        int64_t nz = 0;
+        for (uint8_t v : ref1.q) nz += v != 0;
+        CHECK(nz > qb / 2);
+
+        void* inst = nullptr;
+        REQUIRE_EQ(r->init(nullptr, 0, 0, 1, &inst), RAD_OK);
+        REQUIRE(inst != nullptr);
+        a.instance = inst;
+
+        /* Pass 0: HcWCache miss recorded on AQL tape. */
+        zero_out(st.s);
+        CHECK_OK(rad::tape_begin());
+        CHECK_OK(r->launch(&a, st.s));
+        rad::RadTape t_miss = rad::tape_end(true);
+        CHECK_OK(rad_stream_sync(st.s));
+        REQUIRE(t_miss != nullptr);
+        read_out(got, st.s);
+        CHECK(got == ref1);
+
+        /* Pass 1: HcWCache hit recorded on AQL tape. */
+        zero_out(st.s);
+        CHECK_OK(rad::tape_begin());
+        CHECK_OK(r->launch(&a, st.s));
+        rad::RadTape t_hit = rad::tape_end(true);
+        CHECK_OK(rad_stream_sync(st.s));
+        REQUIRE(t_hit != nullptr);
+        read_out(got, st.s);
+        CHECK(got == ref1);
+
+        CHECK(rad::tape_len(t_miss) > 0);
+        CHECK_EQ(rad::tape_len(t_miss), rad::tape_len(t_hit));
+        std::string why;
+        int diff_at = rad::tape_diff(t_miss, t_hit, &why);
+        if (diff_at >= 0) std::fprintf(stderr, "M=%lld tape_diff(%d): %s\n", (long long)M, diff_at, why.c_str());
+        CHECK_EQ(diff_at, -1);
+
+        /* Pass 2: replay BOTH miss and hit tapes after done_flag is set. */
+        zero_out(st.s);
+        CHECK_OK(rad::tape_play(t_miss, 0, rad::tape_len(t_miss)));
+        CHECK_OK(rad_stream_sync(st.s));
+        read_out(got, st.s);
+        CHECK(got == ref1);
+
+        zero_out(st.s);
+        CHECK_OK(rad::tape_play(t_hit, 0, rad::tape_len(t_hit)));
+        CHECK_OK(rad_stream_sync(st.s));
+        read_out(got, st.s);
+        CHECK(got == ref1);
+
+        /* Pass 3: mutate activations in place and replay both miss and hit tapes without
+         * re-recording; done_flag early exit must still compute fresh outputs on hh2. */
+        CHECK_OK(rad_memcpy_async(d_h, hh2.data(), (int64_t)(hh2.size() * 2), st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        a.instance = nullptr;
+        zero_out(st.s);
+        CHECK_OK(r->launch(&a, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        read_out(ref2, st.s);
+        CHECK(ref2.x != ref1.x);
+        CHECK(ref2.q != ref1.q);
+        a.instance = inst;
+
+        zero_out(st.s);
+        CHECK_OK(rad::tape_play(t_miss, 0, rad::tape_len(t_miss)));
+        CHECK_OK(rad_stream_sync(st.s));
+        read_out(got, st.s);
+        CHECK(got == ref2);
+
+        zero_out(st.s);
+        CHECK_OK(rad::tape_play(t_hit, 0, rad::tape_len(t_hit)));
+        CHECK_OK(rad_stream_sync(st.s));
+        read_out(got, st.s);
+        CHECK(got == ref2);
+
+        /* Pass 4: cross-stream HcWCache hit recording and replay on st2. */
+        zero_out(st2.s);
+        CHECK_OK(rad::tape_begin());
+        CHECK_OK(r->launch(&a, st2.s));
+        rad::RadTape t_st2_a = rad::tape_end(true);
+        CHECK_OK(rad_stream_sync(st2.s));
+        REQUIRE(t_st2_a != nullptr);
+        read_out(got, st2.s);
+        CHECK(got == ref2);
+
+        zero_out(st2.s);
+        CHECK_OK(rad::tape_begin());
+        CHECK_OK(r->launch(&a, st2.s));
+        rad::RadTape t_st2_b = rad::tape_end(true);
+        CHECK_OK(rad_stream_sync(st2.s));
+        REQUIRE(t_st2_b != nullptr);
+        read_out(got, st2.s);
+        CHECK(got == ref2);
+
+        CHECK_EQ(rad::tape_len(t_st2_a), rad::tape_len(t_miss));
+        why.clear();
+        diff_at = rad::tape_diff(t_st2_a, t_st2_b, &why);
+        if (diff_at >= 0) std::fprintf(stderr, "M=%lld st2 tape_diff(%d): %s\n", (long long)M, diff_at, why.c_str());
+        CHECK_EQ(diff_at, -1);
+
+        zero_out(st2.s);
+        CHECK_OK(rad::tape_play(t_st2_a, 0, rad::tape_len(t_st2_a)));
+        CHECK_OK(rad_stream_sync(st2.s));
+        read_out(got, st2.s);
+        CHECK(got == ref2);
+
+        rad::tape_destroy(t_st2_b);
+        rad::tape_destroy(t_st2_a);
+        rad::tape_destroy(t_hit);
+        rad::tape_destroy(t_miss);
+        r->fini(inst);
+    };
+
+    for (int64_t M : { (int64_t)1, (int64_t)4, (int64_t)65 })
+        check_row_count(M);
+
+    dlclose(dl);
 }
 
 RAD_TEST_MAIN_HOST_KARGS()

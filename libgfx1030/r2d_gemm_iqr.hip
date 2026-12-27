@@ -6,20 +6,19 @@
 //   gemm_iqr_nt_m64   M <= 64 (decode and speculative verify)
 //   gemm_iqr_tiled    any M (prefill)
 //
-// Both run one launcher. At one token (two for 2- and 3-bit codes) a GEMV, libr4d's unchanged: a
-// block a 16-row tile, its waves across K, each lane's decoded values one sudot4 against the
-// activation -- no matrix instruction, so it ports as it is. Above, the 16-token tile, libr4d's
-// iqr_m16_kernel moved to gfx11's fragments (r2d_wmma.h): each 128-K unit is decoded once, written
-// row by row into the wave's LDS tile and read back as eight A fragments (a lane's sixteen
-// consecutive k of row lane & 15, one 16-byte read); the activation's B fragment is a lane's token's
-// sixteen consecutive bytes, read from global memory where the M x K activation sits in L2; and
-// accumulator slot t is weight row 2t + (lane >> 4) of token lane & 15. A block serves up to four
-// token tiles (64 tokens) against its decoded unit, and grid.y takes further groups of 64 tokens,
-// so the prefill row is the same kernel over more groups: each group decodes the weight again,
-// which at a 2048-token chunk is 32 decodes a unit -- the cost libr4d's int8 prefill tile avoids
-// by decoding into a scratch plane once. Not ported (yet): that tile, the 16 < M <= 64 narrow tile
-// and the gated fold; libr2d's minimal IQR-V4 port serves the computed trellis under one f32 scale
-// a row (r2d_iqr.h's R2D_IQR_FORMS), the trunk form of IQR-V4.
+// Both run one launcher across three tiers (r2d_gemm_iqr_impl.h):
+//   M <= 4     iqr_gemv_kernel: a block a 16-row tile, its waves across K, each lane's decoded
+//              values one dot product against the activation (no matrix instruction).
+//   M = 5..32  iqr_tile_kernel: each 128-K unit is decoded once into LDS and reused across up to
+//              eight 16-token tiles (four on narrow weights) with wave32 dot/fragment ops. Also
+//              handles M >= 33 as fallback when N % 128 != 0 or scratch is smaller than
+//              align256(128 * K).
+//   M >= 33    (including chained M = 33..64 and all prefill chunks): when N is a multiple of 128
+//              and K is a multiple of kFK, reads a persistent per-rank pre-tiled INT8 cache in
+//              VRAM (IqrWCacheInst) or decodes once into scratch via iqr_decode_to_i8_kernel, then
+//              runs non-DPP v_dot4c_i32_i8 tiles (iqr_pf_dot4_kernel, iqr_pf_dot4_128_kernel,
+//              iqr_pf_dot4_k128_kernel) and split-K fused gated quant
+//              (iqr_pf_splitk_reduce_gated_kernel).
 //
 // Every product is the one libr4d's tiles compute from the same int8 values (the unit's int32 sums
 // biased so one fma folds them, flushed every kRbFlush units, the waves' partials summed through LDS
@@ -99,8 +98,56 @@ int multi_launch(const RadArgs* a, RadStream stream) {
         kw[i] = kernel_word(op[i].word);
         n_slices = i + 1;
     }
-    if (n_slices == 0 || M < 1 || M > 8) return R2D_NO(RAD_E_SHAPE);
+    if (n_slices == 0 || M < 1) return R2D_NO(RAD_E_SHAPE);
     const bool chain = r2d_geti_or(a, "chain", 0) != 0;
+    if (M > 8) {
+        bool ok = true;
+        uint32_t nt = 0u;
+        IqrMultiSlices S{};
+        IqrWSlot slots[kIqrMultiMax]{};
+        const uint32_t kw0 = kw[0];
+        IqrWCacheInst* inst = a->instance ? static_cast<IqrWCacheInst*>(a->instance) : nullptr;
+        if (inst && iqr_wcache_enabled()) {
+            std::unique_lock<std::mutex> lk(inst->mu);
+            for (uint32_t i = 0; i < n_slices; ++i) {
+                if (kw[i] != kw0 || (op[i].N % 128) != 0 || (op[i].K % kFK) != 0 ||
+                    !op[i].instance) { ok = false; break; }
+                const Ctx c = ctx_of(op[i]);
+                slots[i] = iqr_wcache_get_locked(static_cast<IqrWCacheInst*>(op[i].instance),
+                                                 nullptr, c, stream, (uint32_t)op[i].N, op[i].K,
+                                                 op[i].word);
+                if (!slots[i].ptr) { ok = false; break; }
+                const uint32_t s = S.n++;
+                S.c[s] = c;
+                S.x[s] = (const int8_t*)op[i].a->data;
+                S.xs[s] = (const float*)op[i].as->data;
+                S.y[s] = (uint16_t*)op[i].y->data;
+                S.N[s] = (uint32_t)op[i].N;
+                S.x_ld[s] = (uint32_t)op[i].a_ld;
+                S.xs_ld[s] = (uint32_t)op[i].sa_ld;
+                S.w[s] = slots[i].ptr;
+                S.wflag[s] = slots[i].flag;
+                nt += S.N[s] / 128u;
+                S.end_tiles[s] = nt;
+            }
+            if (ok && S.n >= 2u) {
+                const int rc = iqr_multi_form(kw0, S, nt, (uint32_t)M, false, stream);
+                for (uint32_t i = 0; i < n_slices; ++i)
+                    iqr_wcache_finish_locked(slots[i], rc);
+                if (rc == RAD_OK) return RAD_OK;
+            } else {
+                for (uint32_t i = 0; i < n_slices; ++i)
+                    iqr_wcache_finish_locked(slots[i], RAD_E_DEVICE);
+            }
+        }
+        for (uint32_t i = 0; i < n_slices; ++i) {
+            sub_a[i].scratch = a->scratch;
+            sub_a[i].scratch_bytes = a->scratch_bytes;
+            const int rc = iqr_launch(&sub_a[i], stream);
+            if (rc != RAD_OK) return rc;
+        }
+        return RAD_OK;
+    }
     bool done[kIqrMultiMax]{};
     uint32_t n_groups = 0;
     for (uint32_t i = 0; i < n_slices; ++i) {
@@ -202,6 +249,38 @@ int gated_launch(const RadArgs* a, RadStream stream) {
 
 }  // namespace
 
+extern "C" int r2d_init_iqr_wcache(const RadParam*, int, int rank, int, void** out) {
+    if (!out) return RAD_E_INVAL;
+    auto* inst = new (std::nothrow) IqrWCacheInst();
+    if (!inst) return RAD_E_NOMEM;
+    inst->rank = rank;
+    *out = inst;
+    return RAD_OK;
+}
+
+extern "C" void r2d_fini_iqr_wcache(void* inst_v) {
+    auto* inst = static_cast<IqrWCacheInst*>(inst_v);
+    if (!inst) return;
+    int prev_dev = 0;
+    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+    int cur_dev = have_prev ? prev_dev : -1;
+    {
+        std::lock_guard<std::mutex> lk(inst->mu);
+        for (const auto& kv : inst->map) {
+            if (kv.second.ptr) {
+                if (kv.second.dev != cur_dev) {
+                    if (hipSetDevice(kv.second.dev) != hipSuccess) continue;
+                    cur_dev = kv.second.dev;
+                }
+                (void)hipFree(kv.second.ptr);
+            }
+        }
+        inst->map.clear();
+    }
+    if (have_prev && cur_dev != prev_dev) (void)hipSetDevice(prev_dev);
+    delete inst;
+}
+
 extern "C" int r2d_rad_gemm_iqr_gated(const RadArgs* a, RadStream s) { return gated_launch(a, s); }
 extern "C" int64_t r2d_rad_gemm_iqr_scratch(const RadArgs* a);
 extern "C" int64_t r2d_rad_gemm_iqr_gated_scratch(const RadArgs* a) {
@@ -212,6 +291,26 @@ extern "C" int64_t r2d_rad_gemm_iqr_gated_scratch(const RadArgs* a) {
 extern "C" int r2d_rad_gemm_iqr_m64(const RadArgs* a, RadStream s) { return iqr_launch(a, s); }
 extern "C" int r2d_rad_gemm_iqr_multi(const RadArgs* a, RadStream s) { return multi_launch(a, s); }
 extern "C" int r2d_rad_gemm_iqr_tiled(const RadArgs* a, RadStream s) { return iqr_launch(a, s); }
+extern "C" int64_t r2d_rad_gemm_iqr_multi_scratch(const RadArgs* a) {
+    static const char* const kN[kIqrMultiMax] = { "N0", "N1", "N2", "N3", "N4" };
+    const long long M = r2d_geti_or(a, "M", 0);
+    if (M < 33) return 0;
+    const long long K = r2d_geti_or(a, "K", 0);
+    if (K < kFK || (K % kFK) != 0) return 0;
+    long long need = 0;
+    for (uint32_t i = 0; i < kIqrMultiMax; ++i) {
+        const long long N = r2d_geti_or(a, kN[i], 0);
+        if (N <= 0) break;
+        if (N < 128 || (N % 128) != 0) continue;
+        const size_t w_need = std::min((size_t)N * (size_t)K, (size_t)(64ull << 20));
+        const uint32_t ns_max = (uint32_t)std::min<size_t>((size_t)N, (w_need / (size_t)K) & ~127ull);
+        const uint32_t sk = iqr_pf_sk((uint32_t)M, ns_max, (uint32_t)(K / kBlock));
+        const size_t p_need = sk > 1u ? (size_t)sk * (size_t)M * (size_t)ns_max * sizeof(float) : 0u;
+        const long long cur = (long long)align256((long long)w_need) + (long long)align256((long long)p_need);
+        if (cur > need) need = cur;
+    }
+    return need;
+}
 extern "C" int64_t r2d_rad_gemm_iqr_scratch(const RadArgs* a) {
     const long long M = r2d_geti_or(a, "M", 0);
     const long long N = r2d_geti_or(a, "N", 0);

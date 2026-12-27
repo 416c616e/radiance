@@ -393,12 +393,7 @@ void hc_glp_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
     }
 }
 
-// A wave's dot product of the LDS vector with a contiguous bf16 row, using 512-byte loads but
-
-/* hc_read, its scratch sizing and mtp_enter are the rest of libr4d's r4d_hc_bf16.hip:
- * the split-K down product, the tiled up product, the fused mix/quantise finisher and the
- * fp8 trunk (kHcReadAStaticLds' 64 KiB LDS budget is a gfx12 figure). They are not ported
- * yet, so their entries (and mtp_enter's) stay in r2d_stubs.cpp. */
+/* hc_read and mtp_enter live in r2d_hc_read.hip and r2d_mtp_enter.hip. */
 
 }  // namespace
 

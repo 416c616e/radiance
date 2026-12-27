@@ -11,7 +11,8 @@
  * latest occurrence and its length n, and its tokens are the sequence's own, compared on every
  * probe, so the index is exact: a hit is a true earlier occurrence, a miss means there is none.
  * One table holds every length; it doubles past half full, so memory is about 8 bytes per token
- * per pattern length (16 MiB for 400k tokens and lengths 2..4), allocated as the sequence grows.
+ * per pattern length (16 MiB for 400k tokens and lengths 2..4; 58 MiB for the default 2..12),
+ * allocated as the sequence grows.
  *
  * The proposal itself is a guess like any drafter's: the verify step emits the target's own
  * tokens whatever it proposes (core/sample/accept.h), so the index changes speed, never text.
@@ -63,6 +64,10 @@ public:
     /* The latest end position e < seq.size() - 1 of an earlier occurrence of the sequence's last
      * `n` tokens, or -1. Visible for tests; propose() calls it after indexing. */
     int64_t find_suffix(const TokenSeq& seq, int n) const;
+
+    /* Dedicated lookahead index: test suffixes after each possible accepted prefix. Only
+     * committed history may enter the persistent table. */
+    bool may_repeat(const TokenSeq& seq, int n, const int32_t* draft, int count);
 
     int64_t indexed() const { return filled_; }   /* n-grams ending before this are in */
     int64_t entries() const { return entries_; }
