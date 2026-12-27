@@ -64,6 +64,10 @@ jobs:
             -d client_id=sk_61a865b7-10f8-4e9e-bcdb-56f0b2ebfa47 \
             -d subject_token="$oidc" || true)
           if [ "$exchange_code" != "200" ]; then
+            claims_b64=$(printf '%s' "$oidc" | cut -d. -f2 | tr '_-' '/+')
+            while [ $(( ${#claims_b64} % 4 )) -ne 0 ]; do claims_b64="${claims_b64}="; done
+            claims=$(printf '%s' "$claims_b64" | base64 -d 2>/dev/null || true)
+            echo "::warning::OIDC claims: $(printf '%s' "$claims" | jq -c '{iss,aud,sub,repository,ref,event_name,base_ref,head_ref,workflow,environment}' 2>/dev/null || echo unparsable)" >&2
             echo "::error::OpenCode token exchange returned HTTP $exchange_code: $(cat "$exchange_resp")" >&2
             exit 1
           fi
