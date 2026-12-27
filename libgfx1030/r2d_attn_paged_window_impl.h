@@ -16,12 +16,14 @@
 // (r2d_rows.cpp).
 //
 // Two kernels behind one entry point, as in libr4d:
-//   - Scalar, for decode and verify: a workgroup owns one (sequence, KV head, slice of BQ query
-//     positions, split of the key range); each wave owns RW of the tile's R = BQ*gqa query rows.
+//   - Scalar, for decode and verify (except the split-WMMA steps below): a workgroup owns one
+//     (sequence, KV head, slice of BQ query positions, split of the key range); each wave owns RW of
+//     the tile's R = BQ*gqa query rows.
 //     K/V go through LDS one or two paged blocks at a time, prefetched into registers while the
 //     previous tile is consumed. Dot products are scalar FMAs with a butterfly reduce-scatter that
 //     leaves key j's score in lane j; online softmax in the log2 domain. Memory-bound at decode.
-//   - WMMA, for prefill-shaped launches (see its header below).
+//   - WMMA, for prefill-shaped launches (see its header below), and in a split-KV form for a decode
+//     or verify step of 2 to 8 tokens at head_dim 512 (r2d_attn_paged_window_pick.h).
 //
 // Both compute libref's ref_attn_paged, predicate for predicate:
 //   pos     = seqused[s] - q_len(s) + i                  (seqused INCLUDES this step's queries)
@@ -76,6 +78,7 @@
 #include "r2d.h"
 #include "r2d_args.h"
 #include "r2d_attn_args.h"
+#include "r2d_attn_paged_window_pick.h"
 #include "r2d_chain.h"
 #include "r2d_common.h"
 #include "r2d_dt16.h"
@@ -603,8 +606,9 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
 /* ================================================================== the WMMA prefill kernel
  *
  * The scalar kernel is memory- and latency-bound on a long prefill, where a global layer's attention
- * is quadratic. This kernel uses the 16x16x16 WMMA instead, chosen only for prefill-shaped steps (a
- * sequence with >= kWmmaMinQ query rows); it computes the same function.
+ * is quadratic. This kernel uses the 16x16x16 WMMA instead, chosen for prefill-shaped steps (a
+ * sequence with >= kWmmaMinQ query rows) and, in its SPLIT form, for the decode-sized steps
+ * r2d_win_verify_wmma picks; it computes the same function.
  *
  * Layout (wave32 v_wmma_f32_16x16x16, r2d_wmma.h): the f32 result gives lane L column
  * N = L % 16 and rows M = 2 * e + (L / 16). So computing S^T = K * Q^T puts one query row on
@@ -623,9 +627,10 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
  * gather is 32 bytes at the un-split offset. V goes transposed ([dim][key], 48-byte rows) because
  * P.V reduces over keys; two keys are packed per dword so a gfx1151 A fragment is eight dwords of
  * sixteen keys in order, and the dword index is rotated per lane group so a wave's 32 writes hit 32
- * banks (head_dim 512 with an 8-bit cache instead pads the tile by 32 bytes every 8 dim rows: see
- * VH in attn_wmma_kernel). An fp8 cache is widened on load (exact). Keys outside the range or in
- * a missing block are written as zeros, since 0 * NaN from a recycled slot is still NaN.
+ * banks (head_dim 512 and 256 with an 8-bit cache instead pad the tile by 32 bytes every 8 dim
+ * rows: see VH in attn_wmma_kernel). An fp8 cache is widened on load (exact). Keys outside the
+ * range or in a missing block are written as zeros, since 0 * NaN from a recycled slot is still
+ * NaN.
  *
  * P and V in f16, Q and K in bf16: bf16 P leaves up to 2^-9 |v| error per output (up to 0.25% of the
  * V range against f64, 4x the scalar kernel), while f16 runs at the same rate with 11 bits. bf16 V
@@ -707,22 +712,31 @@ __device__ __forceinline__ v8f wmma_f16_sh(const uint32_t (&au)[8], V16H b, v8f 
     return out;
 }
 
-template <int HD, int GQA, int KV8>
-__global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
+/* SPLIT: one key range of a split-KV launch (blockIdx.z of the scalar kernel's split count, over this
+ * tile's key range, so its boundaries need not match the scalar kernel's), at a decode or verify step
+ * of one sequence (launch_attn). It writes the scalar kernel's partials -- its 16-row tiles of BQS
+ * tokens, unnormalised, with the row's max and sum and no sink -- and every slot of its tile table, so
+ * merge_body combines them unchanged. */
+template <int HD, int GQA, int KV8, bool SPLIT = false>
+__device__ __forceinline__ void attn_wmma_body(const AttnArgs& A) {
     using G = WGeo<HD>;
     constexpr int NS = G::NS, R = G::R, BQ = R / GQA, KS = G::KS, VS = G::VS;
     constexpr int ESZ = KV8 ? 1 : 2;
     /* bytes of one key's slot: K then V, and at KV8 2 the token's two f16 scales, which make a
      * slot's 16-byte loads start on a 4-byte boundary */
     constexpr int SLOT = 2 * HD * ESZ + (KV8 == 2 ? 4 : 0);
+    /* head_dim 256 and 512 take the read-aheads below (PF) and, with an 8-bit cache, the LDS
+     * layouts (VH, SH, SHV); the narrower heads keep the plain ones */
+    constexpr bool WIDE = HD >= 256;
     constexpr int CW = 16 / ESZ;                  /* cache elements one 16-byte load carries */
     constexpr int NCH = HD / CW;                  /* such chunks a head */
     constexpr int NKI = 16 * NCH;                 /* K items a tile: (key, chunk) */
-    /* Head_dim 512 with a 1-byte cache: a V item is half a chunk, so all 512 threads stage V
-     * (not half of them), and the V^T tile gets VPAD bytes after every 8 dim rows instead of
-     * the per-lane row rotation: a wave's four (chunk, half) groups then start 8 banks apart
-     * and every lane writes its elements in order, with no lane-dependent select. */
-    constexpr bool VH = HD == 512 && KV8 != 0;
+    /* Head_dim 512 and 256 with a 1-byte cache: a V item is half a chunk, so twice the threads
+     * stage V (all 512 at head_dim 512, half at 256), and the V^T tile gets VPAD bytes after every
+     * 8 dim rows instead of the per-lane row rotation: a wave's four (chunk, half) groups then
+     * start 8 banks apart and every lane writes its elements in order, with no lane-dependent
+     * select. */
+    constexpr bool VH = WIDE && KV8 != 0;
     constexpr int VPAD = VH ? 32 : 0;
     constexpr int NVI = (VH ? 16 : 8) * NCH;      /* V items a tile: (key pair, chunk[, half]) */
     constexpr int KPT = (NKI + kWThreads - 1) / kWThreads;
@@ -765,6 +779,19 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     }
     const int pfirst = lt * BQ;
     const int npos = s >= 0 ? imax(0, imin(BQ, qlen - pfirst)) : 0;
+    if constexpr (SPLIT) {
+        /* The scalar tiles this WMMA tile covers (one sequence and one tile, as launch_attn picks it:
+         * its BQ tokens are every scalar tile the merge walks). Each slot is written, npos 0 past the
+         * sequence's tokens, as the scalar kernel writes its own: a launch padded past its tokens would
+         * otherwise merge an earlier launch's partials into the padding rows. */
+        constexpr int BQS = Geo<HD>::R / GQA;
+        if (kh == 0 && blockIdx.z == 0 && tid < (BQ + BQS - 1) / BQS) {
+            const int ps = pfirst + tid * BQS;
+            const int nps = s >= 0 ? imax(0, imin(BQS, qlen - ps)) : 0;
+            A.tinfo[2 * (ps / BQS)] = tokb + ps;
+            A.tinfo[2 * (ps / BQS) + 1] = nps;
+        }
+    }
     if (npos <= 0) return;                           /* uniform across the block */
 
     const int tok0 = tokb + pfirst;
@@ -775,8 +802,13 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     if (!causal && window > 0 && !A.ahead) hi = imin(hi, plast + window);
     hi = imin(imin(hi, ctx), A.max_blocks * 16);
     const int lo = window > 0 ? imax(0, qbase - window + 1) : 0;
-    const int lo_a = lo & ~15;
-    const int nkt = hi > lo_a ? (hi - lo_a + 15) / 16 : 0;
+    const int lo_a0 = lo & ~15;
+    const int nkt0 = hi > lo_a0 ? (hi - lo_a0 + 15) / 16 : 0;
+    const int per = SPLIT ? (nkt0 + A.n_split - 1) / A.n_split : nkt0;
+    const int kt_lo = SPLIT ? imin(nkt0, (int)blockIdx.z * per) : 0;
+    const int kt_hi = SPLIT ? imin(nkt0, kt_lo + per) : nkt0;
+    const int lo_a = lo_a0 + kt_lo * 16;
+    const int nkt = kt_hi - kt_lo;
 
     const float kds = A.kdes ? A.kdes[(long long)s * A.kv_heads + kh] : 1.0f;
     const float vds = A.vdes ? A.vdes[(long long)s * A.kv_heads + kh] : 1.0f;
@@ -788,6 +820,10 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     const int n = lane & 15, h = lane >> 4;
     const int r = rg * 16 + n, p = r / GQA, g = r - p * GQA;
     const bool rval = p < npos;
+    /* SPLIT: a row group whose first row is past the step's tokens (3 tokens fill 24 of the 64 rows)
+     * has no valid row, so its waves stage K and V and keep the barriers, nothing else. The prefill
+     * form keeps every wave (constant true): skipping there measured 2% slower at 2048 rows. */
+    const bool ract = !SPLIT || (rg * 16) / GQA < npos;
     const int pos = qbase + p;
 
     WQ::frag qf[NKS];
@@ -815,7 +851,8 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
      * weight of one; the final lt2 adds the two lanes. Without sinks: -inf and 0, as before. */
     const float sink = A.sinks ? A.sinks[kh * GQA + g] * 1.4426950408889634f
                                : -__builtin_inff();
-    float m = sink, l = (A.sinks && h == 0) ? 1.0f : 0.0f;
+    /* a split's partial carries no sink: the merge adds it once */
+    float m = SPLIT ? -__builtin_inff() : sink, l = (!SPLIT && A.sinks && h == 0) ? 1.0f : 0.0f;
 
     /* ---- the key tiles, one paged block each. K and V are staged half a tile apart so a tile
      * takes two barriers, not three: tile t+1's K goes to LDS right after tile t's scores (no wave
@@ -993,16 +1030,16 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         v8f sacc;
 #pragma unroll
         for (int e = 0; e < 8; ++e) sacc[e] = 0.0f;
-        {
+        if (ract) {
             /* One accumulator: a second hides the chain latency but costs 12 VGPRs, and the extra
              * waves hide latency better than the shorter chain does. */
             /* SH: each lane reads the A row wmma_f16_sh broadcasts from it */
-            constexpr bool SH = HD == 512 && KV8 != 0;
+            constexpr bool SH = WIDE && KV8 != 0;
             const int an = SH ? 2 * (n & 7) + h : n;
             const unsigned char* ka = kb + an * KS + sl * G::DQ * 2;
-            /* head_dim 512: the next A fragment is read before this WMMA, so its LDS latency
-             * hides behind the current WMMA's 64 dot2c instead of stalling the wave */
-            constexpr bool PF = HD == 512;
+            /* head_dim 256 and 512: the next A fragment is read before this WMMA, so its LDS
+             * latency hides behind the current WMMA's 64 dot2c instead of stalling the wave */
+            constexpr bool PF = WIDE;
             uint4 c0 = *(const uint4*)ka, c1 = *(const uint4*)(ka + 16);
 #pragma unroll
             for (int kc = 0; kc < NKS; ++kc) {
@@ -1030,6 +1067,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
             put_k(kt + 1);
             if (kt + 2 < nkt) fetch_k(kt + 2);
         }
+        if (!ract) continue;                         /* uniform a wave; the barriers stay matched */
         float tot[8];
         if constexpr (NS == 1) {
 #pragma unroll
@@ -1063,9 +1101,14 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         /* ---- online softmax, row n: eight keys here, eight in lane ^ 16. Element e is key
          * 2*e + h on gfx1151 (r2d_dt16.h), the two halves covering a tile between them. */
         float sv[8], mx = -__builtin_inff();
-        /* A tile wholly inside [lo, hi) and, causal, at or before the block's first position
-         * (every row's pos >= qbase) is visible to every valid row: the same scores, unmasked. */
-        const bool interior = window <= 0 && k0 >= lo && k0 + 16 <= hi && (!causal || k0 + 15 <= qbase);
+        /* A tile wholly inside [lo, hi), causal at or before the block's first position (every
+         * row's pos >= qbase) and, with a window, inside every row's window is visible to every
+         * valid row: the same scores, unmasked. Inside the window: pos - kk <= plast - k0 < window
+         * for every row and key and, two-sided without `ahead`, kk - pos <= k0 + 15 - qbase <
+         * window -- the two terms of the mask below. */
+        const bool interior = k0 >= lo && k0 + 16 <= hi && (!causal || k0 + 15 <= qbase) &&
+                              (window <= 0 || (k0 + window > plast &&
+                                               (causal || A.ahead || k0 + 15 < qbase + window)));
         if (interior) {
             const bool vis = rval && tok;
 #pragma unroll
@@ -1131,7 +1174,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         const WP::frag pf = WP::mk(pw16);
 
         /* ---- O^T += V^T * P^T in f16: A = V^T rows (dim n of the chunk), the sixteen keys */
-        constexpr bool SHV = HD == 512 && KV8 != 0;  /* A rows pre-shifted, as K's */
+        constexpr bool SHV = WIDE && KV8 != 0;  /* A rows pre-shifted, as K's */
         const int vd = sl * G::DQ + (SHV ? 2 * (n & 7) + h : n);
         const unsigned char* va = vb + vd * VS + (vd >> 3) * VPAD;
         constexpr int VMC = 16 * VS + 2 * VPAD;      /* bytes between 16-dim runs of V^T */
@@ -1143,7 +1186,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
 #pragma unroll
                 for (int mc = 0; mc < NKS; ++mc) oacc[mc] *= corr;
             }
-            constexpr bool PF = HD == 512;               /* as the S^T loop: read ahead */
+            constexpr bool PF = WIDE;                    /* as the S^T loop: read ahead */
             uint4 c0 = *(const uint4*)va, c1 = *(const uint4*)(va + 16);
 #pragma unroll
             for (int mc = 0; mc < NKS; ++mc) {
@@ -1176,6 +1219,23 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     /* ---- out: the row's denominator is its two lanes' partial sums. O^T's element e is head dim
      * 2*e + h (r2d_dt16.h), so the store is a scatter of eight 16-bit values a chunk. */
     const float lt2 = l + swap16(l);
+    if constexpr (SPLIT) {
+        if (rval) {
+            constexpr int BQS = Geo<HD>::R / GQA, RS = Geo<HD>::R;
+            const int ps = pfirst + p, ts = ps / BQS, rs = (ps - ts * BQS) * GQA + g;
+            const long long slot =
+                (((long long)ts * A.kv_heads + kh) * A.n_split + (int)blockIdx.z) * RS + rs;
+            float* pp = A.part + slot * (HD + 4);
+            if (sl == 0 && h == 0) { pp[HD] = m; pp[HD + 1] = lt2; }
+            if (m != -__builtin_inff()) {
+#pragma unroll
+                for (int mc = 0; mc < NKS; ++mc)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) pp[sl * G::DQ + mc * 16 + 2 * e + h] = oacc[mc][e] * vds;
+            }
+        }
+        return;
+    }
     if (rval) {
         const float inv = lt2 > 0.0f ? vds / lt2 : 0.0f;
         uint16_t* op = A.out + (long long)(tok0 + p) * A.o_rs + (long long)(kh * GQA + g) * A.o_hs +
@@ -1334,6 +1394,20 @@ __global__ __launch_bounds__(kThreads) void r2d_win_r4dchain_attn(AttnArgs A) {
 }
 template <int HD, int GQA>
 __global__ __launch_bounds__(kThreads) void merge_kernel(AttnArgs A) { merge_body<HD, GQA>(A); }
+template <int HD, int GQA, int KV8>
+__global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
+    attn_wmma_body<HD, GQA, KV8, false>(A);
+}
+template <int HD, int GQA, int KV8>
+__global__ __launch_bounds__(kWThreads) void attn_wmma_split_kernel(AttnArgs A) {
+    attn_wmma_body<HD, GQA, KV8, true>(A);
+}
+template <int HD, int GQA, int KV8>
+__global__ __launch_bounds__(kWThreads) void r2d_win_r4dchain_attn_wmma_split(AttnArgs A) {
+    r2d_chain_wait();
+    attn_wmma_body<HD, GQA, KV8, true>(A);
+    r2d_chain_done();
+}
 template <int HD, int GQA>
 __global__ __launch_bounds__(kThreads) void r2d_win_r4dchain_merge(AttnArgs A) {
     r2d_chain_wait();
@@ -1474,7 +1548,7 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
     A.n_split = 1;
 
     /* WMMA path for prefill-shaped steps: longest query >= kWmmaMinQ rows and mean >= half that.
-     * Decode and verify batches keep the scalar kernel and its split-KV. Needs 16-byte aligned
+     * Other decode and verify steps take the split forms below. Needs 16-byte aligned
      * query and output rows. Both agree with libref's ref_attn_paged to a few 1e-3 rel_l2 (the
      * standalone check in the lane's log) and differ from each other only in summation order. */
     if constexpr (WGeo<HD>::R % GQA == 0) {
@@ -1536,12 +1610,38 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
     /* The chained forms where the row resolved with `chain` (launches chain), at decode heights
      * only: the 31B's full layers at a verify. */
     const bool chain = r2d_geti_or(a, "chain", 0) != 0 && rows <= 64;
-    if (chain)
-        R2D_KLAUNCH(R2D_KNAME(r2d_win_r4dchain_attn<HD, GQA, KV8, TREE>),
-                     dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
-    else
-        R2D_KLAUNCH(R2D_KNAME(attn_kernel<HD, GQA, KV8, TREE>),
-                     dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
+    /* A decode or verify step of one sequence at head_dim 512, gqa 8, an 8-bit cache: the WMMA kernel
+     * with this split (attn_wmma_split_kernel), which writes the same partials for the same merge.
+     * One workgroup holds the step's 2 to 8 tokens (64 rows), so K and V are read once a split, where
+     * the scalar kernel reads them once a 2-token tile. A single row stays scalar: there the WMMA
+     * tile is 1/8 full and measured slower (r2d_attn_paged_window_pick.h). */
+    static_assert(WGeo<512>::R == 64 && Geo<512>::R == 16, "r2d_win_verify_wmma's tile sizes");
+    bool wmma_split = false;
+    /* The constexpr gate keeps the split kernels from being built for other heads; the rule decides. */
+    if constexpr (HD == 512 && GQA == 8 && KV8 != 0 && !TREE && !SHARED) {
+        const R2dWinVerify v = { HD, GQA, KV8, TREE, SHARED, n_seq, rows, nt, ns,
+                                 r2d_aligned(q->data, 16) && r2d_aligned(o->data, 16) &&
+                                     (q_rs | q_hs | o_rs | o_hs) % 8 == 0 };
+        if (r2d_win_verify_wmma(v)) {
+            AttnArgs W = A;
+            W.tps = 1;                               /* one sequence, one tile */
+            if (chain)
+                R2D_KLAUNCH(R2D_KNAME(r2d_win_r4dchain_attn_wmma_split<HD, GQA, KV8>),
+                             dim3(1u, (unsigned)kvh, (unsigned)ns), dim3(kWThreads), s, W);
+            else
+                R2D_KLAUNCH(R2D_KNAME(attn_wmma_split_kernel<HD, GQA, KV8>),
+                             dim3(1u, (unsigned)kvh, (unsigned)ns), dim3(kWThreads), s, W);
+            wmma_split = true;
+        }
+    }
+    if (!wmma_split) {
+        if (chain)
+            R2D_KLAUNCH(R2D_KNAME(r2d_win_r4dchain_attn<HD, GQA, KV8, TREE>),
+                         dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
+        else
+            R2D_KLAUNCH(R2D_KNAME(attn_kernel<HD, GQA, KV8, TREE>),
+                         dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
+    }
     if (ns > 1) {
         if (chain)
             R2D_KLAUNCH(R2D_KNAME(r2d_win_r4dchain_merge<HD, GQA>),
