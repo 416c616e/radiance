@@ -207,6 +207,14 @@ extern "C" int64_t rad_xp_behind(int device);
  * lists another way. */
 extern "C" int     rad_xp_after(int device, RadEvent ev);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);
+/* Opt-in (RADIANCE_HOST_POOL_COARSE=1, Pools::configure): while set on this thread, a pinned or
+ * mapped allocation is locked to the coarse-grained system pool instead of the fine-grained one,
+ * so a card may keep its lines in L2 and reads the range at the link's full rate. Only for memory
+ * the host does not rewrite while kernels may read it: the weight host pool under
+ * copyless-residents, whose slots are seeded once. Where the coarse lock is refused the
+ * fine-grained one is used, with one warning. */
+extern "C" void    rad_dev_pin_coarse(int on);
+extern "C" int     rad_dev_pin_coarse_on(void);
 extern "C" void    rad_dev_free_uncached(void* p);
 
 /* [foff, foff + bytes) of the open file `fd`, mapped MAP_SHARED and pinned for every card as a
@@ -482,6 +490,9 @@ struct DeviceBackend {
     bool    (*trim_idle)(int device);
     /* Like vram_used, but only this process's allocations. Null without a process counter. */
     int     (*process_vram)(int device, int64_t* out);
+    /* Eagerly load and freeze registered device code modules onto the given cards while idle
+     * (avoids lazy hsa_executable_freeze() during live TP > 1 collectives). Null if unused. */
+    int     (*code_preload)(const int* cards, int n);
 };
 
 
@@ -511,6 +522,7 @@ int     dev_process_vram(int device, int64_t* out);
  * every plugin runs (1). */
 size_t  dev_code_mark();
 int     dev_code_runs(size_t from, size_t to, int device, std::string* why);
+int     dev_code_preload(const int* cards, int n);
 
 /* The current backend's DeviceBackend::integrated. */
 bool    dev_integrated(int device);

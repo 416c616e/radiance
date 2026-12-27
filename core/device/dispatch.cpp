@@ -874,6 +874,10 @@ int  rad_dev_set(int device) {
 int  rad_dev_props(int device, RadDeviceProps* o)  { return dev()->props(device, o); }
 int  rad_dev_enable_peer(int self, int peer)      { return dev()->enable_peer(self, peer); }
 
+static thread_local int t_pin_coarse = 0;
+void rad_dev_pin_coarse(int on) { t_pin_coarse = on ? 1 : 0; }
+int  rad_dev_pin_coarse_on(void) { return t_pin_coarse; }
+
 void* rad_dev_alloc(int64_t bytes, int kind) {
     /* Poison ordinals are per thread: each rank allocates in a fixed order on its own thread, but
      * threads interleave, so a process-wide ordinal would not be repeatable. */
@@ -1018,6 +1022,9 @@ int     dev_code_runs(size_t from, size_t to, int device, std::string* why) {
     const int r = dev()->code_runs(from, to, device, buf, (int)sizeof buf);
     if (why) *why = buf;
     return r;
+}
+int     dev_code_preload(const int* cards, int n) {
+    return dev()->code_preload ? dev()->code_preload(cards, n) : RAD_OK;
 }
 
 }  /* namespace rad */

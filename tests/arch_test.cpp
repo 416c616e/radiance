@@ -1938,8 +1938,8 @@ const char* q4_vals[] = {
     "4", "4", "320", "8",
     "silu", "2048", "4", "128",
     "4",
-    "linear_attention linear_attention linear_attention full_attention "
-    "linear_attention linear_attention linear_attention full_attention",
+    ("linear_attention linear_attention linear_attention full_attention "
+     "linear_attention linear_attention linear_attention full_attention"),
     "4", "128",
     "16", "48", "128", "128",
     "640", "1", "3", "20000000",
@@ -7393,6 +7393,9 @@ void check_gemma4_q2_head(RadBuilder& b, StepFn step, const char* gemm_dtype = "
     CHECK_EQ(mdh->src[0], std::string("draft.model.embed_tokens.weight"));
 
     CHECK_EQ(count_op(b, "logits_gemm"), 1);      /* the trunk's only */
+    /* Without --draft-coupling nothing of it is declared (and the step tail below issues none). */
+    CHECK_EQ(count_op(b, "mtp_couple_propose"), 0);
+    CHECK(find_b(b, "mtp_couple_state") == nullptr && find_b(b, "mtp_couple_draws") == nullptr);
     const RecOp* q = nullptr;
     for (const auto& o : b.ops)
         if (o.op == "gemm_nt_q" && param(&o, "dtype") && param(&o, "dtype")->sval == gemm_dtype) q = &o;
@@ -7669,8 +7672,8 @@ const char* k_g4moe_vals[] = {
     "2816", "16", "8", "256", "512",
     "2", "true", "262144", "2112",
     "1e-06", "1024", "30.0", "gelu_pytorch_tanh",
-    "[\"sliding_attention\", \"sliding_attention\", \"sliding_attention\", \"sliding_attention\", "
-    "\"sliding_attention\", \"full_attention\"]",
+    ("[\"sliding_attention\", \"sliding_attention\", \"sliding_attention\", \"sliding_attention\", "
+     "\"sliding_attention\", \"full_attention\"]"),
     "10000.0", "default",
     "1000000.0", "proportional",
     "0.25", "true", "128",
@@ -7727,12 +7730,12 @@ TEST(a_gemma4_moe_trunk_declares_both_arms_and_the_joins) {
     check_ops_and_weights(b);
 }
 
-/* The 26B-A4B with its assistant (Google's gemma-4-26B-A4B-it-assistant: width 1024, four layers,
- * the trunk's 8 / 2 kv heads of 256 / 512): the same 2-bit shortlist head as the dense plugin. */
-TEST(a_gemma4_moe_assistant_with_a_2bit_head_proposes_a_reranked_shortlist) {
-    std::vector<const char*> keys(std::begin(k_g4moe_keys), std::end(k_g4moe_keys));
-    std::vector<const char*> vals(std::begin(k_g4moe_vals), std::end(k_g4moe_vals));
-    const char* dk[] = {
+namespace {
+/* The 26B-A4B's metadata with its assistant's keys appended. */
+void g4moe_assistant_kv(std::vector<const char*>& keys, std::vector<const char*>& vals) {
+    keys.assign(std::begin(k_g4moe_keys), std::end(k_g4moe_keys));
+    vals.assign(std::begin(k_g4moe_vals), std::end(k_g4moe_vals));
+    static const char* dk[] = {
         "draft.architectures", "draft.backbone_hidden_size", "draft.use_ordered_embeddings",
         "draft.text_config.hidden_size", "draft.text_config.num_hidden_layers",
         "draft.text_config.layer_types", "draft.text_config.num_attention_heads",
@@ -7744,7 +7747,7 @@ TEST(a_gemma4_moe_assistant_with_a_2bit_head_proposes_a_reranked_shortlist) {
         "draft.text_config.rope_parameters.full_attention.rope_theta",
         "draft.text_config.rope_parameters.full_attention.partial_rotary_factor",
     };
-    const char* dv[] = {
+    static const char* dv[] = {
         "Gemma4AssistantForCausalLM", "2816", "0", "1024", "4",
         "sliding_attention sliding_attention sliding_attention full_attention", "16",
         "8", "2", "256", "512", "8192", "1024", "262144", "1e-06",
@@ -7752,6 +7755,14 @@ TEST(a_gemma4_moe_assistant_with_a_2bit_head_proposes_a_reranked_shortlist) {
     };
     keys.insert(keys.end(), std::begin(dk), std::end(dk));
     vals.insert(vals.end(), std::begin(dv), std::end(dv));
+}
+}  /* namespace */
+
+/* The 26B-A4B with its assistant (Google's gemma-4-26B-A4B-it-assistant: width 1024, four layers,
+ * the trunk's 8 / 2 kv heads of 256 / 512): the same 2-bit shortlist head as the dense plugin. */
+TEST(a_gemma4_moe_assistant_with_a_2bit_head_proposes_a_reranked_shortlist) {
+    std::vector<const char*> keys, vals;
+    g4moe_assistant_kv(keys, vals);
     RadModelMeta meta = gemma4_moe_meta();
     attach_kv(meta, keys, vals);
 
@@ -7768,6 +7779,11 @@ TEST(a_gemma4_moe_assistant_with_a_2bit_head_proposes_a_reranked_shortlist) {
                { "mtp.output.", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
     declare_ok_spec(gemma4::declare, b, meta, 2);
     check_gemma4_q2_head(b, gemma4::step);
+    CHECK_EQ(count_op(b, "logit_softcap"), 1);    /* the trunk's only */
+    {   /* the coupled round guard is off: a pass 1 runs as before */
+        RadBatch batch = head_batch(1);
+        run_step_ok(b, gemma4::step, batch);
+    }
 }
 
 /* The head reads the tied table, unless the container (or a recipe) holds output.weight as int8
@@ -7862,6 +7878,210 @@ TEST(gemma4_bf16_declares_a_plain_bf16_or_f32_head_at_bf16) {
         const RecWeight* w = find_w(b, "output.weight");
         REQUIRE(w != nullptr);
         CHECK_EQ(w->d.dtype, dt == RAD_I8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16);
+    }
+}
+
+/* --draft-coupling with the low-bit head: one mtp_couple_propose a round over the reranked shortlist,
+ * after the rerank, so the coupled verify reads the law the draft was sampled from. The history pass
+ * carries round 1. Google's assistants set no final_logit_softcapping, so the head takes no softcap;
+ * an assistant whose config sets one caps the eight reranked logits between the rerank and the
+ * proposal. */
+TEST(a_gemma4_moe_assistant_couples_each_round_after_the_rerank) {
+    for (bool capped : { false, true }) {
+        std::vector<const char*> keys, vals;
+        g4moe_assistant_kv(keys, vals);
+        if (capped) {
+            keys.push_back("draft.text_config.final_logit_softcapping");
+            vals.push_back("30.0");
+        }
+        RadModelMeta meta = gemma4_moe_meta();
+        attach_kv(meta, keys, vals);
+        RadBuilder b;
+        b.encs = { { "mtp.draft_head", gemma4_u2_head() },
+                   { "mtp.output.", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
+        RadBuildCtx ctx = spec_ctx(0, 1, 3);
+        ctx.draft_coupling = 1;
+        REQUIRE_EQ(gemma4::declare(&b, &meta, &ctx), RAD_OK);
+        const RecBuf* st = find_b(b, "mtp_couple_state");
+        const RecBuf* dr = find_b(b, "mtp_couple_draws");
+        REQUIRE(st != nullptr && dr != nullptr);
+        CHECK_EQ(st->d.kind, (int)RAD_BUF_PERSIST);
+        CHECK_EQ(st->d.shape[0], 3);
+        CHECK_EQ(st->d.shape[1], ctx.max_seqs);
+        CHECK_EQ(st->d.shape[2], (int64_t)RAD_MTP_COUPLE_STATE_WORDS);
+        CHECK_EQ(dr->d.kind, (int)RAD_BUF_PERSIST);
+        CHECK_EQ(dr->d.shape[0], ctx.max_seqs);
+        CHECK_EQ(dr->d.shape[1], (int64_t)RAD_MTP_COUPLE_DRAW_WORDS);
+        CHECK_EQ(count_op(b, "mtp_couple_propose"), 3);
+        CHECK(b.asked_undeclared.empty());
+        for (const auto& o : b.ops)
+            if (o.resolved) CHECK(o.uses_declared);
+        bool noted = false;
+        for (const auto& n : b.notes)
+            noted = noted || n.find(capped ? "coupled proposals from the reranked top8 after the "
+                                             "assistant's softcap, 3 round(s)"
+                                           : "coupled proposals from the reranked top8, 3 round(s)") !=
+                                 std::string::npos;
+        CHECK(noted);
+        /* The trunk's softcap, plus the head's over its eight when the assistant sets one. */
+        CHECK_EQ(count_op(b, "logit_softcap"), capped ? 2 : 1);
+        for (int pass : { -1, 2, 3 }) {
+            static const int32_t kSeqs[4] = { 0, 1, 2, 3 };
+            RadBatch batch = head_batch(pass);
+            batch.seq_ids = kSeqs;
+            RadCtx c = run_step_ok(b, gemma4::step, batch);
+            const RecIssue* rr = issue_of(b, c, "logit_rerank");
+            const RecIssue* prop = issue_of(b, c, "mtp_couple_propose");
+            const RecIssue* cap = nullptr;
+            for (const auto& i : c.issues) {
+                const RecOp* o = b.op_of(i.op);
+                if (o && o->op == "logit_softcap" && pint(o, "n") == 8) cap = &i;
+            }
+            REQUIRE(rr && prop);
+            CHECK(rr < prop);
+            CHECK_EQ(cap != nullptr, capped);
+            if (cap) CHECK(rr < cap && cap < prop);
+            CHECK_EQ(pint(b.op_of(prop->op), "round"), pass < 0 ? 1 : pass);
+            CHECK_EQ(pint(b.op_of(prop->op), "n_vocab"), 262144);
+            CHECK_EQ(pint(b.op_of(prop->op), "max_rounds"), 3);
+            /* It reads the reranked shortlist and the staged draws, and writes the proposal and
+             * this round's coupled state. */
+            const RecOp* po = b.op_of(prop->op);
+            /* The issued operands: the shortlist's T rows, the batch's sequence ids, the draws'
+             * T rows, and the whole state plane. */
+            REQUIRE_EQ((int)prop->opd.size(), 5);
+            auto buf_of = [&](const char* name) {
+                const RecBuf* f = find_b(b, name);
+                return f ? (uint32_t)(f - b.bufs.data() + 1) : 0u;
+            };
+            CHECK(prop->opd[0].kind == RAD_OPK_BUF && prop->opd[0].handle == buf_of("mtp_didx") &&
+                  prop->opd[0].rows == 4);
+            CHECK(prop->opd[1].kind == RAD_OPK_BUF && prop->opd[1].handle == buf_of("mtp_dval") &&
+                  prop->opd[1].rows == 4);
+            CHECK(prop->opd[2].kind == RAD_OPK_RAW && prop->opd[2].raw == (void*)batch.seq_ids);
+            CHECK(prop->opd[3].kind == RAD_OPK_BUF && prop->opd[3].handle == buf_of("mtp_couple_draws") &&
+                  prop->opd[3].rows == 4);
+            CHECK(prop->opd[4].kind == RAD_OPK_BUF && prop->opd[4].handle == buf_of("mtp_couple_state") &&
+                  prop->opd[4].rows == 0);
+            if (cap) {
+                CHECK_EQ(pflt(b.op_of(cap->op), "cap"), 30.0);
+                CHECK_EQ(pstr(b.op_of(cap->op), "dtype"), std::string("f32"));
+            }
+            auto has = [&](const std::vector<rad_buf>& v, const char* name) {
+                const RecBuf* f = find_b(b, name);   /* handles are 1-based indices */
+                const rad_buf h = f ? (rad_buf)(f - b.bufs.data() + 1) : 0;
+                return h && std::find(v.begin(), v.end(), h) != v.end();
+            };
+            CHECK(has(po->reads, "mtp_didx") && has(po->reads, "mtp_dval") &&
+                  has(po->reads, "mtp_couple_draws"));
+            CHECK(has(po->writes, "mtp_didx") && has(po->writes, "mtp_couple_state"));
+        }
+        {   /* A whole engine step (verify, history, rounds 2 and 3) is clean under the lint. */
+            const auto ver = kit(b, {4, 4}, {});
+            const auto hist = history_pass(b, *kit(b, {1, 1}, {}));   /* one row a sequence: the head shares the trunk's KV */
+            const auto r2 = round_pass(b, 2, 2), r3 = round_pass(b, 2, 3);
+            const auto v = run_passes(b, gemma4::step, {ver.get(), hist.get(), r2.get(), r3.get()});
+            CHECK_PASSES(b, v);
+            for (int rd = 1; rd <= 3; ++rd) CHECK(issue_of(b, *v[rd], "mtp_couple_propose") != nullptr);
+        }
+        /* No pass 1 (the history pass carries it), and none past the declared depth. */
+        for (int pass : { 1, 4 }) {
+            RadBatch batch = head_batch(pass);
+            RadCtx c{};
+            c.b = &b;
+            c.batch = &batch;
+            gemma4::step(&c, &batch);
+            CHECK(!c.step_fail.empty());
+            CHECK(c.issues.empty());   /* refused before the head runs */
+        }
+    }
+}
+
+/* Coupling needs the low-bit head's shortlist (the full head leaves one candidate; the low-bit head
+ * is one rank's), the spechub kernel, a logit_softcap kernel when the assistant sets a softcap, and a
+ * depth the coupled state can hold. Each refusal says why on stderr. */
+TEST(a_gemma4_moe_assistant_rejects_unservable_coupling) {
+    struct Got { int rc; std::string err; };
+    auto check = [&](bool head, bool kernels, int depth, int world = 1, bool capped = false,
+                     bool cap_kernel = true) {
+        std::vector<const char*> keys, vals;
+        g4moe_assistant_kv(keys, vals);
+        if (capped) {
+            keys.push_back("draft.text_config.final_logit_softcapping");
+            vals.push_back("30.0");
+        }
+        RadModelMeta meta = gemma4_moe_meta();
+        attach_kv(meta, keys, vals);
+        RadBuilder b;
+        if (head) b.encs = { { "mtp.draft_head", gemma4_u2_head() },
+                             { "mtp.output.", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
+        if (!kernels) b.undeclared.insert("mtp_couple_propose");
+        if (!cap_kernel) b.undeclared.insert("logit_softcap");
+        RadBuildCtx ctx = spec_ctx(0, world, depth);
+        ctx.draft_coupling = 1;
+        Got g{};
+        g.err = stderr_of([&] { g.rc = gemma4::declare(&b, &meta, &ctx); });
+        return g;
+    };
+    const std::string need_head = "requires the low-bit draft head";
+    Got g = check(false, true, 3);
+    CHECK_EQ(g.rc, RAD_E_UNSUPPORTED);
+    CHECK(g.err.find(need_head) != std::string::npos);
+    g = check(true, true, 3, 2);   /* the low-bit head is one rank's */
+    CHECK_EQ(g.rc, RAD_E_UNSUPPORTED);
+    CHECK(g.err.find(need_head) != std::string::npos);
+    g = check(true, false, 3);
+    CHECK_EQ(g.rc, RAD_E_UNSUPPORTED);
+    CHECK(g.err.find("mtp_couple_propose") != std::string::npos);
+    g = check(true, true, RAD_MTP_COUPLE_MAX_ROUNDS + 1);
+    CHECK_EQ(g.rc, RAD_E_UNSUPPORTED);
+    CHECK(g.err.find("a draft depth in 1..15 (got 16)") != std::string::npos);
+    CHECK(g.err.find(need_head) == std::string::npos);   /* a valid head is not blamed */
+    g = check(true, true, 3, 1, true, false);
+    CHECK_EQ(g.rc, RAD_E_UNSUPPORTED);
+    CHECK(g.err.find("serves logit_softcap") != std::string::npos);
+    CHECK_EQ(check(true, true, RAD_MTP_COUPLE_MAX_ROUNDS).rc, RAD_OK);   /* the deepest it holds */
+}
+
+/* The dense plugin shares the head template, so it couples the same way. */
+TEST(gemma4_bf16_assistant_couples_each_round_after_the_rerank) {
+    RadModelMeta meta = gemma4_draft_meta();
+    RadBuilder b;
+    b.encs = { { "mtp.draft_head", gemma4_u2_head() },
+               { "mtp.output.", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
+    RadBuildCtx ctx = spec_ctx(0, 1, 3);
+    ctx.draft_coupling = 1;
+    REQUIRE_EQ(gemma4_bf16::declare(&b, &meta, &ctx), RAD_OK);
+    const RecBuf* st = find_b(b, "mtp_couple_state");
+    const RecBuf* dr = find_b(b, "mtp_couple_draws");
+    REQUIRE(st != nullptr && dr != nullptr);
+    CHECK_EQ(st->d.kind, (int)RAD_BUF_PERSIST);
+    CHECK_EQ(st->d.shape[0], 3);
+    CHECK_EQ(st->d.shape[1], ctx.max_seqs);
+    CHECK_EQ(st->d.shape[2], (int64_t)RAD_MTP_COUPLE_STATE_WORDS);
+    CHECK_EQ(dr->d.shape[0], ctx.max_seqs);
+    CHECK_EQ(dr->d.shape[1], (int64_t)RAD_MTP_COUPLE_DRAW_WORDS);
+    CHECK_EQ(count_op(b, "mtp_couple_propose"), 3);
+    CHECK(b.asked_undeclared.empty());
+    for (const auto& o : b.ops)
+        if (o.resolved) CHECK(o.uses_declared);
+    for (int pass : { -1, 2, 3 }) {
+        RadBatch batch = head_batch(pass);
+        RadCtx c = run_step_ok(b, gemma4_bf16::step, batch);
+        const RecIssue* rr = issue_of(b, c, "logit_rerank");
+        const RecIssue* prop = issue_of(b, c, "mtp_couple_propose");
+        REQUIRE(rr && prop);
+        CHECK(rr < prop);
+        CHECK_EQ(pint(b.op_of(prop->op), "round"), pass < 0 ? 1 : pass);
+        CHECK_EQ(pint(b.op_of(prop->op), "max_rounds"), 3);
+    }
+    {   /* A whole engine step (verify, history, rounds 2 and 3) is clean under the lint. */
+        const auto ver = kit(b, {4, 4}, {});
+        const auto hist = history_pass(b, *kit(b, {1, 1}, {}));   /* one row a sequence: the head shares the trunk's KV */
+        const auto r2 = round_pass(b, 2, 2), r3 = round_pass(b, 2, 3);
+        const auto v = run_passes(b, gemma4_bf16::step, {ver.get(), hist.get(), r2.get(), r3.get()});
+        CHECK_PASSES(b, v);
+        for (int rd = 1; rd <= 3; ++rd) CHECK(issue_of(b, *v[rd], "mtp_couple_propose") != nullptr);
     }
 }
 
@@ -11744,7 +11964,7 @@ TEST(qwen35_fp8_dflash2_drafter_grows_a_tree_over_its_trained_block) {
             n_tree += o.op == "attn_paged_tree" || o.op == "gdn_conv_recurrent_update_tree" ||
                       o.op == "dflash_tree";
         CHECK_EQ(n_tree, 0);
-        CHECK_EQ(b.drafter_parents, 0);
+        CHECK_EQ(b.drafter_parents, 0u);
         CHECK_EQ(b.drafter.depth, 7);
     }
     {   /* The probe asks for trees; RADIANCE_QWEN_TREE=0 is the way out. */
@@ -15688,10 +15908,10 @@ struct ArchCases {
             qwen35_fp8::step, 7, {}, 0x5b4a14eac0380cdeull);
         add("qwen35_w8a8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            qwen35_w8a8::step, 7, {}, 0xbfbaabc079e75e8dull);
+            qwen35_w8a8::step, 7, {}, 0xf75edf5e347c3e95ull);
         add("qwen35_w8a8 + DFlash2, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0xff180668b1a52a7full);
+            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0x3f16eaac5ffb3a23ull);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
             qwen35moe_fp8::step, 3, {}, 0xdeb8983786368468ull);
@@ -15700,7 +15920,7 @@ struct ArchCases {
             qwen4exp_fp8::step, 3, {}, 0x904973e255f28982ull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, {}, 0x8a3b7cc629950669ull);
+            nullptr, 3, {}, 0x683dcccfbf9bddddull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -16265,7 +16485,6 @@ struct OrderedRig {
 TEST(moe_serves_a_layer_of_two_rates_under_the_order_its_caller_gave) {
     RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
     rad_enc_copy_str(w4.transform, "fwht128");
-    const RadEncoding tq = iqr_v4(RAD_U4);
     const RadEncoding tq3 = iqr_v4(RAD_U3);
     const int32_t rate_first[8] = { 0, 1, 3, 4, 6, 7, 2, 5 };   /* u4s first, the u3 pair last */
     RadBuilder b;
@@ -17751,10 +17970,10 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
         { "qwen4exp_fp8", 1, 0, 0xcc225bca8b74e21bull, 0xc2fb94434806ab12ull },
-        { "qwen4exp_fp8", 2, 0, 0x43e2a2752c28e839ull, 0xf4a6574a1a2bb827ull },
-        { "qwen4exp_fp8", 2, 1, 0x03555fb7e3ad2784ull, 0x86d201f4c4c02b41ull },
-        { "qwen4exp_fp8", 4, 0, 0x82148dc48b60afefull, 0xbc166146db2dcb5full },
-        { "qwen4exp_fp8", 4, 3, 0x75f471c3b8ed6c9full, 0x59344d5c2c598f57ull },
+        { "qwen4exp_fp8", 2, 0, 0xb2a32e0a103d68a9ull, 0xc43d4e04ac7b120full },
+        { "qwen4exp_fp8", 2, 1, 0xf9a09e4d39b473e8ull, 0x07bc95d18db85d3dull },
+        { "qwen4exp_fp8", 4, 0, 0x751ff7d94ea3c035ull, 0x0996e833ac5c79fbull },
+        { "qwen4exp_fp8", 4, 3, 0xa3dfaee04540705dull, 0x1ad5c5c87e378413ull },
         { "qwen35_fp8", 1, 0, 0x12f757a21edc7f3aull, 0xdcc3a0892096c121ull },
         { "qwen35_fp8", 2, 1, 0x8b54c809b041ec4bull, 0x24c007eb23168116ull },
         { "qwen35moe_fp8", 1, 0, 0xe1739e0bf227675aull, 0x9e124ecfc9578bbfull },

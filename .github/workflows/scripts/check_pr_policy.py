@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import pathlib
 import re
 import subprocess
 import sys
@@ -22,6 +23,13 @@ HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.M)
 CHECKED_BOX_RE = re.compile(r"^\s*(?:-\s+)*-\s*\[[xX]\]", re.M)
 PLACEHOLDER_RE = re.compile(r"^(n/?a|none|tbd|todo|-+|—)$", re.I)
+
+RUNS_ON_LINE_RE = re.compile(r"^(\s*)runs-on\s*:\s*(.*)$")
+BLOCK_SCALAR_HEADER_RE = re.compile(r"^[|>][+-]?\d*$")
+BLOCK_SCALAR_START_RE = re.compile(r"^(\s*)(?:-\s+)?[^#\n]+:\s*[|>][+-]?\d*\s*(?:#.*)?$")
+ALLOWED_RUNS_ON_RE = re.compile(
+    r"^\$\{\{\s*vars\.(?:RADIANCE_RUNNER|RADIANCE_IMAGE_RUNNER)\b[^}]*\}\}$"
+)
 
 ALLOWED_WITHOUT_DIFF_NOTE = ("libgfx1030/", "docs/", ".github/")
 ALLOWED_EXACT_WITHOUT_DIFF_NOTE = {"CONTRIBUTING.md", "README.md"}
@@ -76,12 +84,108 @@ def get_changed_files(base_sha: str, changed_files_env: str | None = None) -> li
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
+def strip_yaml_comment(value: str) -> str:
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(value):
+        ch = value[i]
+        if ch == "'" and not in_double:
+            if in_single and i + 1 < len(value) and value[i + 1] == "'":
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            if ch == '"' and i > 0 and value[i - 1] == "\\":
+                i += 1
+                continue
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if i == 0 or value[i - 1].isspace():
+                return value[:i].rstrip()
+        i += 1
+    return value.rstrip()
+
+
+def _unquote_yaml_scalar(value: str) -> str:
+    s = value.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1].strip()
+    return s
+
+
+def find_disallowed_runs_on(workflow_text: str) -> list[tuple[int, str]]:
+    """Return (1-based line_no, effective_value) for non-compliant runs-on entries."""
+    lines = workflow_text.splitlines()
+    violations: list[tuple[int, str]] = []
+    block_indent: int | None = None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+
+        indent = len(line) - len(line.lstrip(" \t"))
+        if block_indent is not None:
+            if indent > block_indent:
+                i += 1
+                continue
+            block_indent = None
+
+        if stripped.startswith("#"):
+            i += 1
+            continue
+
+        m = RUNS_ON_LINE_RE.match(line)
+        if m:
+            line_no = i + 1
+            key_indent = len(m.group(1))
+            rest = strip_yaml_comment(m.group(2)).strip()
+            if not rest or BLOCK_SCALAR_HEADER_RE.match(rest):
+                parts: list[str] = []
+                j = i + 1
+                while j < len(lines):
+                    nxt = lines[j]
+                    nxt_stripped = nxt.strip()
+                    if not nxt_stripped:
+                        j += 1
+                        continue
+                    nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
+                    if nxt_indent <= key_indent:
+                        break
+                    cleaned = strip_yaml_comment(nxt_stripped).strip()
+                    if cleaned:
+                        parts.append(cleaned)
+                    j += 1
+                effective = " ".join(parts)
+                i = j
+            else:
+                effective = rest
+                i += 1
+
+            normalized = _unquote_yaml_scalar(effective)
+            if not ALLOWED_RUNS_ON_RE.match(normalized):
+                violations.append((line_no, effective or "<empty>"))
+            continue
+
+        bm = BLOCK_SCALAR_START_RE.match(line)
+        if bm:
+            block_indent = len(bm.group(1))
+        i += 1
+
+    return violations
+
+
 def evaluate_pr(
     base: str,
     title: str,
     body: str,
     labels: set[str],
     changed_files: list[str],
+    *,
+    workflow_contents: dict[str, str] | None = None,
 ) -> list[CheckResult]:
     results: list[CheckResult] = []
     sections = parse_sections(body)
@@ -204,6 +308,50 @@ def evaluate_pr(
             )
         else:
             results.append(CheckResult("gpu_verification", True, "Hardware & r2d_selftest reported"))
+
+    # 6. Workflow runner policy
+    workflow_files = [
+        f
+        for f in changed_files
+        if f.startswith(".github/workflows/") and f.endswith((".yml", ".yaml"))
+    ]
+    if not workflow_files:
+        results.append(CheckResult("workflow_runners", True, "No workflow files modified"))
+    else:
+        violations: list[str] = []
+        checked = 0
+        for wf in workflow_files:
+            if workflow_contents is not None:
+                content = workflow_contents.get(wf)
+                if content is None:
+                    continue
+            else:
+                wf_path = pathlib.Path(wf)
+                if not wf_path.is_file():
+                    continue
+                content = wf_path.read_text(encoding="utf-8")
+            checked += 1
+            for line_no, val in find_disallowed_runs_on(content):
+                violations.append(f"{wf}:{line_no} ({val})")
+        if violations:
+            results.append(
+                CheckResult(
+                    "workflow_runners",
+                    False,
+                    "Workflow runs-on must use vars.RADIANCE_RUNNER or vars.RADIANCE_IMAGE_RUNNER; disallowed: "
+                    + "; ".join(violations),
+                )
+            )
+        elif checked == 0:
+            results.append(CheckResult("workflow_runners", True, "No existing workflow files modified"))
+        else:
+            results.append(
+                CheckResult(
+                    "workflow_runners",
+                    True,
+                    f"All runs-on entries in {checked} workflow file(s) use allowed runner vars",
+                )
+            )
 
     return results
 
