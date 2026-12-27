@@ -655,11 +655,12 @@ extern "C" int r2d_rad_ar_ln_host_init(const RadParam* p, int n_p, int rank, int
     return ar_ln_init(p, n_p, rank, world, 1, out);
 }
 
-/* The four-rank ar_hc_write, ar_gather_hc_write and ar_rmsnorm_quant_i8 (the norm declares no
- * `wire`). The key is {rank, 4, bf16, M_hi * n}, shared with a standalone all_reduce band only where
- * the bounds agree. Either way is safe on one stream: every wide kernel advances the instance's seq
- * counters once per all-reduce and writes only its (parity, source) slot (r2d_ar_wide.h), so ops on
- * one instance interleave in any order all ranks share. Exact wire only; `wire` 6 is refused. */
+/* The three- and four-rank ar_hc_write, ar_gather_hc_write and the four-rank ar_rmsnorm_quant_i8
+ * (the norm declares no `wire`). The key is {rank, world, bf16, M_hi * n}, shared with a standalone
+ * all_reduce band only where the bounds agree. Either way is safe on one stream: every wide kernel
+ * advances the instance's seq counters once per all-reduce and writes only its (parity, source)
+ * slot (r2d_ar_wide.h), so ops on one instance interleave in any order all ranks share. Exact wire
+ * only; `wire` 6 is refused. */
 static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int host,
                            void** out) {
     if (!out) return RAD_E_INVAL;
@@ -667,7 +668,7 @@ static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int 
 
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
     if (ws_param != world) return RAD_E_SHAPE;
-    if (world != 4) return RAD_E_SHAPE;   /* the peer bundle is compiled for four */
+    if (world != 3 && world != 4) return RAD_E_SHAPE;   /* compiled for three and four */
     if (pgeti_hi(p, n_p, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
 
     return ar_mn_acquire(p, n_p, rank, world, host, out);
@@ -2279,6 +2280,53 @@ extern "C" int r2d_rad_ar_gather_hc_write(const RadArgs* a, RadStream s) {
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
+/* Three ranks, exact wire only: r2d_rad_ar_gather_hc_write_3rank with the gather in front, on an
+ * instance from r2d_rad_ar_hc_wide_init. Issued on the same steps as the four-rank row; the
+ * three-rank launch takes no gate, so the engine releases by barrier. */
+extern "C" int r2d_rad_ar_gather_hc_write_3rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 3) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+
+    GatherHcWriteArgs g;
+    const int arc = ar_gather_hc_write_args(a, in, &g);
+    if (arc != RAD_OK) return arc;
+    if (g.wire != 0) return RAD_E_UNSUPPORTED;
+
+    R2dArCfg cfgv;
+    r2d_cfg_ar(a, &cfgv);
+    const long words16 = (long)(g.M * g.n * 2 / 16);
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
+                             (long)(g.M * g.n * 2) <= in->host_slot_bytes;
+    int nt = cfgv.nthreads;
+    if (use_host_mb && cfgv.nblocks <= 0 && words16 <= 512) {
+        nblocks = 1;
+        nt = 512;
+    }
+    ar3_assert_plane_symmetry(in, (long)(g.M * g.n * 2), use_host_mb);
+    R2dChainScope cs(r2d_geti_or(a, "chain", 0) != 0 && g.M <= 64);
+    R2D_TRY("ar_gather_hc_write_3rank",
+        r2d_ar_gather_hc_write_3rank(
+            use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
+            use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
+            use_host_mb ? in->peer_flags_host[0] : in->peer_flags[0],
+            use_host_mb ? in->peer_flags_host[1] : in->peer_flags[1],
+            use_host_mb ? in->my_scratch_host : in->my_scratch,
+            use_host_mb ? in->my_flags_host : in->my_flags,
+            use_host_mb ? in->my_seq_host : in->my_seq,
+            use_host_mb ? in->host_slot16 : in->slot16,
+            r2d_addr(g.y), r2d_addr(g.inj), r2d_addr(g.h), (long)g.M, (long)g.n, (long)g.hc,
+            (long)g.irow, (long)g.hrow, r2d_addr(g.ye), r2d_addr(g.ew), r2d_addr(g.so),
+            g.sh ? r2d_addr(g.sh) : 0L, g.sh ? r2d_addr(g.sg) : 0L, (long)g.ye_ld,
+            (long)g.ew_ld, (long)g.sh_ld, (long)g.sg_ld, (long)g.top_k, (long)g.sig,
+            (long)in->rank, (long)(uintptr_t)s, nblocks, nt, cfgv.drain, cfgv.acq, cfgv.pub,
+            g.has_inv ? (long)(uintptr_t)a->scratch : 0L));
+    return RAD_OK;
+}
+
 /* Four ranks, exact wire only: r2d_rad_ar_hc_write_4rank with the gather in front, on an instance
  * from r2d_rad_ar_hc_wide_init. Issued only on steps whose write takes the exact fused form
  * (ar_exact_write_takes, arch/common/rad_fp8.h) and whose gather is a single pass. The block count
@@ -2423,10 +2471,62 @@ extern "C" int r2d_rad_ar_hc_write(const RadArgs* a, RadStream s) {
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
+/* Three ranks, exact wire only: the wide one-shot with the write as its epilogue. The three-rank
+ * lossy wire (the ti8 two-shot) has no fused form, so `wire` 6 is refused. Any message up to the
+ * instance's bound is correct here as a one-shot; the architecture issues it on decode and verify
+ * steps (ar_wide_write_exact, arch/common/rad_linear.h), since a message the standalone bands would
+ * send as a two-shot costs more traffic here. The three-rank launch takes no gate, so the engine
+ * releases by barrier.
+ *
+ * Block count follows the plain one-shot's rule (nb_for over the whole message under nb_cap);
+ * words, flags and slot match the one-shot's, so the two can share an instance. */
+extern "C" int r2d_rad_ar_hc_write_3rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 3) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+
+    HcWriteArgs w;
+    const int arc = ar_hc_write_args(a, in, &w);
+    if (arc != RAD_OK) return arc;
+    if (w.wire != 0) return RAD_E_UNSUPPORTED;
+
+    R2dArCfg cfgv;
+    r2d_cfg_ar(a, &cfgv);
+    const long words16 = (long)(w.M * w.n * 2 / 16);
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
+                             (long)(w.M * w.n * 2) <= in->host_slot_bytes;
+    int nt = cfgv.nthreads;
+    if (use_host_mb && cfgv.nblocks <= 0 && words16 <= 512) {
+        nblocks = 1;
+        nt = 512;
+    }
+    ar3_assert_plane_symmetry(in, (long)(w.M * w.n * 2), use_host_mb);
+    R2dChainScope cs(r2d_geti_or(a, "chain", 0) != 0 && w.M <= 64);
+
+    R2D_TRY("ar_hc_write_3rank",
+        r2d_ar_hc_write_3rank(
+            use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
+            use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
+            use_host_mb ? in->peer_flags_host[0] : in->peer_flags[0],
+            use_host_mb ? in->peer_flags_host[1] : in->peer_flags[1],
+            use_host_mb ? in->my_scratch_host : in->my_scratch,
+            use_host_mb ? in->my_flags_host : in->my_flags,
+            use_host_mb ? in->my_seq_host : in->my_seq,
+            use_host_mb ? in->host_slot16 : in->slot16,
+            r2d_addr(w.y), r2d_addr(w.inj), r2d_addr(w.h),
+            (long)w.M, (long)w.n, (long)w.hc, (long)w.irow, (long)w.hrow,
+            (long)in->rank, (long)(uintptr_t)s, nblocks, nt,
+            cfgv.drain, cfgv.acq, cfgv.pub));
+    return RAD_OK;
+}
+
 /* Four ranks, exact wire only: the wide one-shot with the write as its epilogue. The four-rank
  * lossy wire (the ti8 two-shot) has no fused form, so `wire` 6 is refused. Any message up to the
  * instance's bound is correct here as a one-shot; the architecture issues it on decode and verify
- * steps (ar_wide_write_exact, arch/common/rad_fp8.h), since a message the standalone bands would
+ * steps (ar_wide_write_exact, arch/common/rad_linear.h), since a message the standalone bands would
  * send as a two-shot costs more traffic here.
  *
  * Block count follows the plain one-shot's rule (nb_for over the whole message under nb_cap);

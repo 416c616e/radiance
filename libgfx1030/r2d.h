@@ -375,6 +375,29 @@ void r2d_ar_oneshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long my_flags, long seq_ctrs, long slot_stride16, long inp,
                                 long out, long n_elem, long dtype, long rank, long stream,
                                 long nblocks, long nthreads, long drain, long acq, long pub);
+// r2d_ar_hc_write at three ranks: the 3-rank exact one-shot of `y` [M][n] bf16, in place, with
+// hc_write as its epilogue, byte-identical to that all-reduce then hc_write. Buffers, peer order,
+// flag values and slots match r2d_ar_oneshot_3rank_exact, so the two (and the two-shots) may share
+// one instance. `irow`/`hrow` as r2d_ar_hc_write; y is tight. The three-rank launch takes no gate.
+void r2d_ar_hc_write_3rank(long peer_scratch0, long peer_scratch1,
+                           long peer_flags0, long peer_flags1,
+                           long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+                           long y, long inj, long h, long M, long n, long hc, long irow,
+                           long hrow, long rank, long stream, long nblocks, long nthreads,
+                           long drain, long acq, long pub);
+// r2d_ar_hc_write_3rank with the MoE gather as its prologue, byte-identical to moe_gather, the
+// 3-rank exact all-reduce, then hc_write. Gather operands, `inv` and the grid rule are
+// r2d_ar_gather_hc_write's; buffers, peer order, flag values and slots are
+// r2d_ar_oneshot_3rank_exact's. Exact wire only.
+void r2d_ar_gather_hc_write_3rank(long peer_scratch0, long peer_scratch1,
+                                  long peer_flags0, long peer_flags1,
+                                  long my_scratch, long my_flags, long seq_ctrs,
+                                  long slot_stride16, long y, long inj, long h, long M, long n,
+                                  long hc, long irow, long hrow, long ye, long ew, long sorted,
+                                  long sh, long sg, long ye_ld, long ew_ld, long sh_ld,
+                                  long sg_ld, long top_k, long sig, long rank, long stream,
+                                  long nblocks, long nthreads, long drain, long acq, long pub,
+                                  long inv);
 // r2d_ar_hc_write at four ranks: the 4-rank exact one-shot of `y` [M][n] bf16, in place, with
 // hc_write as its epilogue, byte-identical to that all-reduce then hc_write. Buffers, peer order,
 // flag values and slots match r2d_ar_oneshot_4rank_exact, so the two (and the two-shots) may share

@@ -4266,10 +4266,10 @@ TEST(qwen4exp_cast_pid_pipelines_pure_prefill_and_serializes_decode) {
  *     the grouped GEMM takes two equal parity tables (the recipe protects experts in pairs).
  *   - Fused all-reduces are world-2 kernels (`ar_wire_is_exact` and `ar_fused_ok` return false
  *     otherwise), except the gated residual's write: `ar_hc_write` and `ar_gather_hc_write` also
- *     exist at four, on the exact wire only (`wire` 0) and over a decode or verify step's rows,
- *     max_seqs * (1 + max_spec). Every block still declares its standalone `all_reduce`, and every
- *     MoE block its `moe_gather`, for the steps the fused write declines. The world-2 contrast
- *     below catches a fused declare gated on the wrong condition.
+ *     exist at three and four, on the exact wire only (`wire` 0) and over a decode or verify
+ *     step's rows, max_seqs * (1 + max_spec). Every block still declares its standalone
+ *     `all_reduce`, and every MoE block its `moe_gather`, for the steps the fused write declines.
+ *     The world-2 contrast below catches a fused declare gated on the wrong condition.
  *
  * Expected numbers derive from this file's meta (n_head 24, n_head_kv 2, head_dim 256,
  * num_experts 512); the production container's unsharded k_proj height (512 rows) is asserted as a
@@ -4540,6 +4540,42 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
         CHECK_EQ(rad::arch::ar_wide_write_rows(g4), (int64_t)128);
         CHECK(rad::arch::ar_exact_write_takes(g4, 128));
         CHECK(!rad::arch::ar_exact_write_takes(g4, 129));
+        /* Three ranks take the same decode and verify steps, and on the lossy wire the
+         * three-rank ti8 row's 32-element group tile decides exactness (the four-rank tile is
+         * 128). 25 rows of 2560 is 125 KiB, under the floor; 26 is 130 KiB, on the wire. */
+        rad::arch::Geom g3{};
+        g3.world = 3; g3.n_embd = 2560; g3.wire_exact = 1; g3.wire_min_bytes = 128 * 1024;
+        g3.max_tok = 2048; g3.max_seqs = 8; g3.max_spec = 3;
+        CHECK_EQ(rad::arch::ar_wide_write_rows(g3), (int64_t)32);
+        CHECK_EQ(rad::arch::ar_exact_write_rows(g3), (int64_t)32);
+        CHECK(!rad::arch::ar_exact_write_takes(g3, 0));
+        CHECK(rad::arch::ar_exact_write_takes(g3, 1));
+        CHECK(rad::arch::ar_exact_write_takes(g3, 8));
+        CHECK(rad::arch::ar_exact_write_takes(g3, 32));
+        CHECK(!rad::arch::ar_exact_write_takes(g3, 33));
+        CHECK(!rad::arch::ar_exact_write_takes(g3, 2048));
+        CHECK(!rad::arch::ar_wire_is_exact(g3, 8));
+        g3.wire_exact = 0;
+        CHECK(rad::arch::ar_exact_write_takes(g3, 25));     /* 125 KiB, under the floor */
+        CHECK(!rad::arch::ar_exact_write_takes(g3, 26));    /* 130 KiB, goes on the ti8 wire */
+        CHECK(!rad::arch::ar_exact_write_takes(g3, 32));
+        /* Off the 32-element group tile: 2568 is 8 mod 32, so 21 rows are 8 mod 32 above the
+         * floor and still go exact; 32 rows are whole groups and go on the ti8 wire. */
+        g3.n_embd = 2568; g3.wire_min_bytes = 1024;
+        CHECK(rad::arch::ar_exact_write_takes(g3, 21));
+        CHECK(!rad::arch::ar_exact_write_takes(g3, 32));
+        g3.wire_exact = 1; g3.n_embd = 2560; g3.wire_min_bytes = 128 * 1024;
+        g3.max_spec = 0;                                    /* one row per sequence */
+        CHECK_EQ(rad::arch::ar_wide_write_rows(g3), (int64_t)8);
+        CHECK(rad::arch::ar_exact_write_takes(g3, 8));
+        CHECK(!rad::arch::ar_exact_write_takes(g3, 9));
+        g3.max_seqs = 64; g3.max_spec = 3;
+        CHECK(rad::arch::ar_exact_write_takes(g3, 256));
+        CHECK(!rad::arch::ar_exact_write_takes(g3, 257));
+        g3.max_tok = 128;
+        CHECK_EQ(rad::arch::ar_wide_write_rows(g3), (int64_t)128);
+        CHECK(rad::arch::ar_exact_write_takes(g3, 128));
+        CHECK(!rad::arch::ar_exact_write_takes(g3, 129));
         rad::arch::Geom g8 = g4;
         g8.world = 8;
         CHECK_EQ(rad::arch::ar_exact_write_rows(g8), (int64_t)0);
@@ -4568,6 +4604,16 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
         g4.wire_exact = 0;
         CHECK(rad::arch::gather_taken(g4, 25, 32, 0));       /* under the floor */
         CHECK(!rad::arch::gather_taken(g4, 26, 32, 0));      /* goes on the ti8 wire */
+        rad::arch::Geom g3 = g4;
+        g3.world = 3; g3.wire_exact = 1;
+        CHECK(rad::arch::gather_taken(g3, 8, 32, 0));        /* a decode step */
+        CHECK(rad::arch::gather_taken(g3, 32, 32, 0));       /* a verify step, one pass */
+        CHECK(!rad::arch::gather_taken(g3, 33, 2048, 0));    /* the write declines it */
+        CHECK(!rad::arch::gather_taken(g3, 8, 0, 0));        /* not declared */
+        CHECK(!rad::arch::gather_taken(g3, 20, 16, 0));      /* two passes */
+        g3.wire_exact = 0;
+        CHECK(rad::arch::gather_taken(g3, 25, 32, 0));       /* under the floor */
+        CHECK(!rad::arch::gather_taken(g3, 26, 32, 0));      /* goes on the ti8 wire */
         rad::arch::Geom g2 = g4;
         g2.world = 2;
         for (int64_t T : { 1, 8, 25, 26, 205, 4096 })
@@ -5025,6 +5071,41 @@ TEST(flashnext_tp3_zeroes_the_third_ranks_attention_and_splits_gdn_heads_unevenl
                 owner[(size_t)h] = r;
             }
         for (int64_t h = 0; h < nk; ++h) CHECK(owner[(size_t)h] >= 0);
+    }
+    /* (4) The exact three-rank fused write and gather resolve over a decode or verify step's
+     * rows, 8 * (1 + 3) = 32, stating the exact wire; the gather is taken on at most the MoE
+     * block's own gathers. */
+    for (int r = 0; r < world; ++r) {
+        CHECK(count_op(b[r], "ar_hc_write") > 0);
+        CHECK(count_op(b[r], "ar_gather_hc_write") > 0);
+        CHECK(count_op(b[r], "ar_gather_hc_write") <= count_op(b[r], "moe_gather"));
+        for (const RecOp& o : b[r].ops) {
+            if (o.op != "ar_hc_write" && o.op != "ar_gather_hc_write") continue;
+            CHECK_EQ(pint(&o, "world_size"), world);
+            CHECK_EQ(pint(&o, "wire"), 0);
+            const RecParam* m = param(&o, "M");
+            REQUIRE(m != nullptr);
+            CHECK_EQ(m->kind, (int)RAD_P_RANGE);
+            CHECK_EQ(m->ihi, c[r].max_seqs * (1 + c[r].max_spec));
+        }
+    }
+    /* On the lossy wire the exact forms stay the only fused forms declared (wire 0), over the
+     * same decode and verify rows; steps above the floor keep their ti8 all-reduce. */
+    {
+        RadBuilder b3;
+        RadBuildCtx c3 = qwen4exp_ctx(0, world, 2048, 8, 3, 200000);
+        c3.tp_wire_lossy = 1;
+        c3.tp_wire_min_bytes = 128 * 1024;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b3, &meta, &c3), RAD_OK);
+        CHECK(count_op(b3, "ar_hc_write") > 0);
+        CHECK(count_op(b3, "ar_gather_hc_write") > 0);
+        for (const RecOp& o : b3.ops) {
+            if (o.op != "ar_hc_write" && o.op != "ar_gather_hc_write") continue;
+            CHECK_EQ(pint(&o, "wire"), 0);
+            const RecParam* m = param(&o, "M");
+            REQUIRE(m != nullptr);
+            CHECK_EQ(m->ihi, c3.max_seqs * (1 + c3.max_spec));
+        }
     }
 }
 
