@@ -38213,13 +38213,15 @@ static int ar3_nb_rule(int64_t n, int esz, bool overlap) {
 
 static void ar3_perf_run(const Plugin& pl, const std::vector<int>& devs,
                          const std::vector<int64_t>& sizes, int iters, const char* dtype,
-                         int overlap, const std::vector<int>& nbs, const char* tag) {
+                         bool host, int overlap, const std::vector<int>& nbs, const char* tag) {
     constexpr int W = 3;
     const bool bf = !std::strcmp(dtype, "bf16");
     const int esz = bf ? 2 : 4;
-    const RadKernelInfo* two = find(pl, overlap ? "ar_twoshot_3rank_exact_lane"
-                                                : "ar_twoshot_3rank_exact");
-    if (!two) { std::printf("--perfar3: a three-rank exact row is absent\n"); return; }
+    const char* rn = overlap
+        ? (host ? "ar_twoshot_3rank_exact_lane_host" : "ar_twoshot_3rank_exact_lane")
+        : (host ? "ar_twoshot_3rank_exact_host" : "ar_twoshot_3rank_exact");
+    const RadKernelInfo* two = find(pl, rn);
+    if (!two) { std::printf("--perfar3: %s is absent\n", rn); return; }
     std::vector<const RadKernelInfo*> rows;
     std::vector<int> ks, forms, overlaps;
     for (int k : { -1, 1, 2, 4, 8, 16 }) {
@@ -38228,7 +38230,8 @@ static void ar3_perf_run(const Plugin& pl, const std::vector<int>& devs,
         forms.push_back(-1);
         overlaps.push_back(overlap);
     }
-    std::printf("three-rank exact all-reduce (%s), %s, %d launches a point, %s\n", tag, dtype, iters,
+    std::printf("three-rank exact all-reduce (%s, %s), %s, %d launches a point, %s\n", tag,
+                host ? "host" : "device", dtype, iters,
                 g_cold > 0 ? fmt("cold (%lld MiB read before each; last arriver / with skew, "
                                  "medians)", (long long)(g_cold >> 20)).c_str()
                            : "warm (back to back, period over the span, slowest rank)");
@@ -38314,7 +38317,7 @@ static void ar3_perf_run(const Plugin& pl, const std::vector<int>& devs,
     }
 }
 
-static void ar3_perf(const Plugin& pl, int64_t numel, int iters, const char* dtype) {
+static void ar3_perf(const Plugin& pl, int64_t numel, int iters, const char* dtype, bool host) {
     constexpr int W = 3;
     if (iters <= 0) iters = 100;
     const bool bf = !std::strcmp(dtype, "bf16");
@@ -38324,8 +38327,8 @@ static void ar3_perf(const Plugin& pl, int64_t numel, int iters, const char* dty
     }
     const int esz = bf ? 2 : 4;
     std::vector<int64_t> sizes = numel > 0 ? std::vector<int64_t>{ numel }
-        : std::vector<int64_t>{ 524288, 1048576, 2097152, 4194304, 5242880, 10485760, 20971520,
-                                41943040 };
+        : std::vector<int64_t>{ 524288, 1048576, 2097152, 2621440, 4194304, 5242880, 10485760,
+                                20971520, 41943040 };
     for (int64_t n : sizes)
         if (n <= 0 || n * esz % 16) {
             std::printf("--perfar3: numel %lld not whole 16-byte words\n", (long long)n);
@@ -38348,10 +38351,10 @@ static void ar3_perf(const Plugin& pl, int64_t numel, int iters, const char* dty
     const bool shared = st_has_shared_dev(devs, W);
     const int per_card = st_max_ranks_per_card(devs, W);
     const int shared_nb = st_shared_nblocks(per_card, 1024, 4);
-    ar3_perf_run(pl, devs, sizes, iters, dtype, 0,
+    ar3_perf_run(pl, devs, sizes, iters, dtype, host, 0,
                  shared ? std::vector<int>{ shared_nb } : std::vector<int>{ 0, 4, 8, 16 },
                  "plain");
-    ar3_perf_run(pl, devs, sizes, iters, dtype, 1,
+    ar3_perf_run(pl, devs, sizes, iters, dtype, host, 1,
                  shared ? std::vector<int>{ shared_nb } : std::vector<int>{ 0, 4 }, "lane");
 }
 
@@ -46939,11 +46942,12 @@ static void usage(void) {
                 "             or runs (S contiguous runs). a=bf16 (default) or a=fp8_e4m3 (scale\n"
                 "             every 128); y=bf16 (default), y=f16 or y=f32. Each row's t and y are\n"
                 "             compared with the first row's; --cold applies.\n"
-                "  --perfar3 numel [iters] [dtype]:  the three-rank exact all-reduce, one thread a\n"
-                "             card: plain and lane (overlap 1) rows across piece counts (auto, 1, 2,\n"
-                "             4, 8, 16) and block counts, each checked against the rank-order fold;\n"
-                "             numel 0 runs the band edges and served prefill chunks (bf16 default or\n"
-                "             fp32).\n"
+                "  --perfar3 numel [iters] [dtype] [mode]:  the three-rank exact all-reduce, one\n"
+                "             thread a card: plain and lane (overlap 1) rows across piece counts\n"
+                "             (auto, 1, 2, 4, 8, 16) and block counts, each checked against the\n"
+                "             rank-order fold; numel 0 runs the band edges and served prefill chunks\n"
+                "             (bf16 default or fp32). mode host (default) or device picks the\n"
+                "             pinned-host twin or the P2P device row.\n"
                 "  --perfar4 numel [iters]:  time 4-rank exact host-staged AR across weights, pieces,\n"
                 "             host_bcast and nblocks, checking bf16 bit-exactness with coded spill.\n"
                 "  --perfar8 numel [iters] [dtype] [forms]:  the eight-rank exact all-reduce, one thread\n"
@@ -47062,6 +47066,7 @@ int main(int argc, char** argv) {
     long long ar3_n = -1;
     int ar3_it = 100;
     const char* ar3_dt = "bf16";
+    bool ar3_host = true;
     long long ar4_n = -1;
     int ar4_it = 15;
     long long ar8_n = -1;
@@ -47272,6 +47277,12 @@ int main(int argc, char** argv) {
             ar3_n = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar3_it = (int)std::strtol(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar3_dt = argv[++i];
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) {
+                const char* m = argv[++i];
+                if (!std::strcmp(m, "host")) ar3_host = true;
+                else if (!std::strcmp(m, "device")) ar3_host = false;
+                else { std::printf("--perfar3: mode '%s' is not host or device\n", m); return 2; }
+            }
         } else if (!std::strcmp(argv[i], "--perfar4")) {
             if (i + 1 >= argc) { usage(); return 2; }
             ar4_n = std::strtoll(argv[++i], nullptr, 0);
@@ -47554,7 +47565,7 @@ int main(int argc, char** argv) {
     if (ar3_n >= 0) {
         if (!load(&pl, path)) return 1;
 #ifdef RAD_HAVE_HIP
-        ar3_perf(pl, ar3_n, ar3_it, ar3_dt);
+        ar3_perf(pl, ar3_n, ar3_it, ar3_dt, ar3_host);
         dfree_all();
 #else
         skip("three-rank all-reduce timing", "built without HIP");
