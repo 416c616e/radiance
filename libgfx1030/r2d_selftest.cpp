@@ -37479,7 +37479,8 @@ static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, cons
             /* bf16, the residual: words = numel / 8. 2048 x 2048 rows is words % 3 == 2, x 2049 is
              * 0, x 2050 is 1; 128 is 16 words (1), 24008 is 3001 (1); 20971520 the old ceiling
              * (1); 46137344, Gemma 4's feed-forward reduce at an 8192-token chunk, past it (1). */
-            { "bf16", { 4194304, 128, 4196352, 24008, 4198400, 20971520, 46137344, 4194304 }, 2 },
+            { "bf16", { 4194304, 128, 4196352, 24008, 4198400, 20971520, 46137344, 4194304,
+                        524352 }, 2 },
             /* fp32: words = numel / 4. 8196 -> 2049 (0), 4100 -> 1025 (2), 1048580 -> 262145 (2). */
             { "fp32", { 8196, 4100, 1048580 }, 0 },
             /* Explicit piece counts: the default run above already takes the auto rule (2, 8 or
@@ -38189,8 +38190,9 @@ static void ar8_perf(const Plugin& pl, int64_t numel, int iters, const char* dty
  * grid the entry clamps to 4 blocks) at the rule and at 4. Every point is checked against the
  * fp32 ascending-rank fold bit for bit; the auto rule row carries no `pieces` parameter, the
  * others pin 1, 2, 4, 8 and 16. The defaults are the two-shot band's edge, the auto rule's
- * thresholds and the served prefill chunks: 2048 rows at width 2560 (5242880 elements), 2048 at
- * 5120 (10485760), 8192 at 2560 (20971520) and 8192 at 5120 (41943040). */
+ * thresholds and the served prefill chunks: a 1024-row Flash-Next span piece (2621440
+ * elements), 2048 rows at width 2560 (5242880), 2048 at 5120 (10485760), 8192 at 2560
+ * (20971520) and 8192 at 5120 (41943040). */
 static int ar3_nb_rule(int64_t n, int esz, bool overlap) {
     constexpr long kTsDecodeShard = 43008;   /* r2d_ar_entry.hip nb_for_shard's band edge */
     constexpr int kNbDesign = 16;            /* r2d_ar_wide.h R2D_AR_NB_DESIGN */
@@ -38235,7 +38237,8 @@ static void ar3_perf_run(const Plugin& pl, const std::vector<int>& devs,
                 g_cold > 0 ? fmt("cold (%lld MiB read before each; last arriver / with skew, "
                                  "medians)", (long long)(g_cold >> 20)).c_str()
                            : "warm (back to back, period over the span, slowest rank)");
-    std::printf("  auto piece rule: 1 / 2 / 8 / 16 from 0 / 262144 / 1048576 / 4194304 elements\n");
+    std::printf("  auto piece rule: 1 / 2 / %d / 16 from 0 / 262144 / 524288 / 1048576 elements\n",
+                overlap ? 4 : 8);
     StBarrier bar(W);
     std::vector<Ar8Perf> t((size_t)W);
     std::vector<std::thread> th;
@@ -38271,7 +38274,7 @@ static void ar3_perf_run(const Plugin& pl, const std::vector<int>& devs,
         std::printf("    two-shot shard words by rank:%s\n", shards.c_str());
         for (size_t j = 0; j < rows.size(); ++j) {
             const int keff = n < R2D_AR8_MIN_ELEMS_DEFAULT ? 1
-                           : ks[j] > 0 ? ks[j] : r2d_ar3_auto_pieces(n);
+                           : ks[j] > 0 ? ks[j] : r2d_ar3_auto_pieces(n, overlap != 0);
             const std::string rname = ks[j] < 0 ? fmt("auto K%d", keff)
                                     : keff != ks[j] ? fmt("K%d>%d", ks[j], keff)
                                                     : fmt("K%d", ks[j]);
