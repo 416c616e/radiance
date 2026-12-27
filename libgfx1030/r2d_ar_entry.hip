@@ -139,8 +139,8 @@ struct ArInst {
      * scratch was sized for them and a recorded launch keeps its table. */
     int  shard_weighted = 0;
     int  shard_w[R2D_MAX_RANKS] = { 0 };
-    /* Its piece count, 0 for the size rule (r2d_ar8_auto_pieces); a launch's `pieces` parameter
-     * overrides it. */
+    /* Its piece count, 0 for the size rule (r2d_ar3/4/8_auto_pieces); a launch's `pieces`
+     * parameter overrides it. */
     int  pieces = 0;
     /* Messages under these sizes (elements) run even and in one piece, whatever is configured. */
     long long weights_min = R2D_AR8_MIN_ELEMS_DEFAULT;
@@ -185,16 +185,17 @@ bool ar8_own_link(R2dArLink* l) {
     return r2d_ar_link_bottleneck("", bdf, l);
 }
 
-/* The eight-rank two-shot's choice for one message, a function of its size and the instance
- * alone: a recorded launch keeps the table and piece count it was recorded with, and replays of
- * the same size agree with it. */
+/* The wide two-shots' (three, four, eight ranks) choice for one message, a function of its size
+ * and the instance alone: a recorded launch keeps the table and piece count it was recorded
+ * with, and replays of the same size agree with it. */
 const int* ar8_weights_for(const ArInst* in, long numel) {
     return in->shard_weighted && numel >= in->weights_min ? in->shard_w : nullptr;
 }
 long long ar8_pieces_for(const ArInst* in, long numel, long long asked) {
     if (numel < in->pieces_min) return 1;
     if (asked > 0) return asked;
-    return in->world == 4 ? r2d_ar4_auto_pieces(numel) : r2d_ar8_auto_pieces(numel);
+    return in->world == 4 ? r2d_ar4_auto_pieces(numel)
+         : in->world == 3 ? r2d_ar3_auto_pieces(numel) : r2d_ar8_auto_pieces(numel);
 }
 
 /* The eight-rank two-shot's settings, fixed before anything is sized: each rank publishes its own
@@ -1528,6 +1529,12 @@ extern "C" int r2d_rad_ar_twoshot_3rank_exact(const RadArgs* a, RadStream s) {
     const long sh_max = (words16 + c.in->world - 1) / c.in->world;
     if (2 * sh_max * 16 > c.in->slot_bytes) return RAD_E_SCRATCH;
     const ArInst* in = c.in;
+    /* The pieces run pipelined: each block's words in K runs so phase 1 of one piece shares the
+     * link with phase 2 of the previous (r2d_ar_twoshot_Nrank_exact.hip). Default from the size
+     * rule; a launch's `pieces` parameter overrides it. */
+    const long long asked = r2d_pgeti_or(a->p, a->n_p, "pieces", in->pieces);
+    if (asked < 0 || asked > R2D_AR_TS_MAX_PIECES) return RAD_E_INVAL;
+    const long long pieces = ar8_pieces_for(in, c.numel, asked);
     /* The lane row (overlap 1) shares this entry point: the resolved point is 4 blocks of
      * 1024 and nothing here runs a wider grid than 16 blocks, so a stale tune cache that
      * names the wide ws3 rule's count (24 blocks) cannot re-widen this launch beside the
@@ -1546,7 +1553,7 @@ extern "C" int r2d_rad_ar_twoshot_3rank_exact(const RadArgs* a, RadStream s) {
                                    in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                    c.inp, c.out, c.numel, in->dtype, in->rank,
                                    (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                   c.pub));
+                                   c.pub, (long)pieces));
     return RAD_OK;
 }
 

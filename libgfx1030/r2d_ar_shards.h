@@ -62,6 +62,17 @@ inline int r2d_ar4_auto_pieces(long long numel) {
   return 16;
 }
 
+// Three ranks: the two-shot only takes messages above the one-shot band, so the small-message
+// floor is never reached by a resolved row; the thresholds follow the four-rank rule until a
+// three-card sweep says otherwise (two peers make a handshake cheaper and the same (K+1)/K
+// first/last-step bound holds). A launch's `pieces` parameter overrides it.
+inline int r2d_ar3_auto_pieces(long long numel) {
+  if (numel < 262144) return 1;
+  if (numel < 1048576) return 2;
+  if (numel < 4194304) return 8;
+  return 16;
+}
+
 // "lockstep", "ring" or "split" as R2D_AR8_FORM_*; -1 for anything else.
 inline int r2d_ar8_form_parse(const char* s) {
   if (!s) return -1;

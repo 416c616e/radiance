@@ -36895,6 +36895,10 @@ static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, cons
             { "bf16", { 4194304, 128, 4196352, 24008, 4198400, 20971520, 46137344, 4194304 }, 2 },
             /* fp32: words = numel / 4. 8196 -> 2049 (0), 4100 -> 1025 (2), 1048580 -> 262145 (2). */
             { "fp32", { 8196, 4100, 1048580 }, 0 },
+            /* Explicit piece counts: the default run above already takes the auto rule (2, 8 or
+             * 16 pieces by size); this run pins per-launch counts, including 16 on 524352 and on
+             * 128, whose block count clamps the pieces to one. */
+            { "bf16", { 524352, 4196352, 20971520, 128 }, 1, { 2, 8, 16, 16 } },
         };
     } else {
         runs = {
@@ -36929,6 +36933,27 @@ static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, cons
     }
     for (const Run& run : runs)
         if (!ar_pattern_check(row, devs, name, world, run)) return;
+    /* The three-rank row's piece count is bounded by R2D_AR_TS_MAX_PIECES (16, r2d.h): one past
+     * the cap must be refused (RAD_E_INVAL), not clamped or launched. */
+    if (world == 3 && std::strstr(name, "twoshot")) {
+        constexpr int kArTsMaxPieces = 16;   /* r2d.h R2D_AR_TS_MAX_PIECES */
+        std::vector<ArPattern> t((size_t)world);
+        for (ArPattern& x : t) {
+            x.row = row; x.dtype = "bf16"; x.sizes = { 4196352 }; x.out_of_place = 0;
+            x.pieces = { kArTsMaxPieces + 1 };
+        }
+        ar_pattern_run(t, devs);
+        int refused = 0;
+        for (const ArPattern& x : t) {
+            if (x.rc_init == RAD_OK && x.rc_launch == RAD_E_INVAL) ++refused;
+            if (x.inst) row->fini(x.inst);
+        }
+        ok((std::string(name) + " refuses a " +
+            std::to_string(kArTsMaxPieces + 1) + "-piece launch (RAD_E_INVAL)").c_str(),
+           refused == world,
+           std::to_string(refused) + " of " + std::to_string(world) + " ranks refused, rc " +
+               std::to_string(t[0].rc_launch));
+    }
     /* The four- and eight-rank rows' even-shard rule, checked from the one place that can: a
      * message whose 16-byte words do not divide by the world must be REFUSED, not launched with a
      * truncated tail. The three-rank row has no such rule -- it splits unevenly by design -- and
