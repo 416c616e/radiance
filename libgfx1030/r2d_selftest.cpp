@@ -28954,6 +28954,225 @@ static void w2a8_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K) {
     std::snprintf(d, sizeof d, "rel_l2 %.3e, %lld outputs off", rel, (long long)bad);
     ok(nm, rel < 1e-2 && bad == 0, d);
 }
+/* Host-oracle check for w4a8, w4a8_asym and w8a8 GEMM rows with activations in quant_act_i8's
+ * [Q0, Q2, Q1, Q3] step order (issue #90). Covers ragged M so PART=true tiled arms are checked. */
+static void w4a8_w8a8_numeric(const Plugin& pl, const char* row, const char* dtype, bool asym,
+                              int64_t M, int64_t N, int64_t K) {
+    if (!sel(row)) return;
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "%s %s numeric M=%lld N=%lld K=%lld", row, dtype, (long long)M,
+                  (long long)N, (long long)K);
+    const RadKernelInfo* r = find(pl, row);
+    if (!r || !r->layout || !r->relayout) { ok(nm, false, "row or hooks absent"); return; }
+    const int64_t G = K / 128, mpad = ((M + 15) / 16) * 16;
+    const bool is_w4 = std::strncmp(dtype, "w4", 2) == 0;
+    Planes p;
+    if (asym) {
+        p = asym_planes(4, N, K);
+    } else {
+        std::vector<float> hw((size_t)(N * K));
+        for (size_t i = 0; i < hw.size(); ++i)
+            hw[i] = ((int)(st_mix32((uint32_t)i ^ 0x5eedu) % 2001) - 1000) * 0.001f;
+        p = is_w4 ? int4_planes(hw, N, K, 128, RAD_F16, false) : int8_planes(hw, N, K, RAD_F16);
+    }
+    const int ic = p.find("codes"), is = p.find("scale"), iz = asym ? p.find("zero") : -1;
+    const int64_t rb = p.row_bytes(ic);
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", dtype) };
+    std::vector<uint8_t> wq, ws;
+    const int rw = stored(r, lp, 2, p, { "codes" }, &wq);
+    const int rs = asym ? stored(r, lp, 3, p, { "scale", "zero" }, &ws)
+                        : stored(r, lp, 3, p, { "scale" }, &ws);
+    if (rw != RAD_OK || rs != RAD_OK) {
+        ok(nm, false, "relayout rc " + std::to_string(rw) + "/" + std::to_string(rs));
+        return;
+    }
+    std::vector<int8_t> ha((size_t)(M * K));
+    for (int64_t i = 0; i < M; ++i)
+        for (int64_t k = 0; k < K; ++k)
+            ha[(size_t)(i * K + k)] =
+                (int8_t)((int)(st_mix32((uint32_t)(i * 0x10001 + k) ^ 0x77u) % 255) - 127);
+    std::vector<float> as((size_t)M), su((size_t)(G * mpad), 0.0f);
+    for (int64_t i = 0; i < M; ++i) {
+        as[(size_t)i] = 0.004f * (float)(1 + (i % 7));
+        for (int64_t g = 0; g < G; ++g) {
+            int sum = 0;
+            for (int64_t j = 0; j < 128; ++j) sum += ha[(size_t)(i * K + g * 128 + j)];
+            su[(size_t)(g * mpad + i)] = (float)sum;
+        }
+    }
+    /* The device copy in quant_act_i8's step order: the middle two dwords of every 16 bytes
+     * swapped. */
+    std::vector<int8_t> hs(ha.size());
+    for (size_t i = 0; i < ha.size(); ++i) {
+        const size_t dw = (i % 16) / 4, sw = dw == 1 ? 2 : dw == 2 ? 1 : dw;
+        hs[i - (i % 16) + sw * 4 + i % 4] = ha[i];
+    }
+    std::vector<uint16_t> hy((size_t)(M * N), 0);
+    void* d_a = dput(hs);
+    void* d_as = dput(as);
+    void* d_w = dput(wq);
+    void* d_s = dput(ws);
+    void* d_su = asym ? dput(su) : nullptr;
+    void* d_y = dalloc(hy.size() * 2);
+    if (!d_a || !d_as || !d_w || !d_s || (asym && !d_su) || !d_y) {
+        ok(nm, false, "hipMalloc failed");
+        return;
+    }
+    std::vector<RadTensor> ts = {
+        T(d_a, RAD_I8, { M, K }), T(d_as, RAD_F32, { M }),
+        T(d_w, RAD_U8, { (int64_t)wq.size() }), T(d_s, RAD_U8, { (int64_t)ws.size() }),
+        T(d_y, RAD_BF16, { M, N }), T(d_su, RAD_F32, { G * mpad }), T(nullptr, RAD_U8, { 1 }),
+    };
+    if (!asym) absent(ts[5]);
+    absent(ts[6]);
+    std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", 128),
+                                 PS("dtype", dtype) };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.world_size = 1;
+    const int rc = r->launch(&a, (RadStream)nullptr);
+    if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+        ok(nm, false, "rc=" + std::to_string(rc));
+        return;
+    }
+    st_memcpy(hy.data(), d_y, hy.size() * 2, hipMemcpyDeviceToHost);
+    std::vector<double> wd((size_t)(N * K));
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t k = 0; k < K; ++k) {
+            const double q =
+                rad_load_f32(p.data[(size_t)ic].data() + n * rb, p.enc.plane[ic].dtype, k);
+            const double z = asym ? zero_at(p, iz, n, k / 128) : 0.0;
+            const double sc = rad_load_f32(p.data[(size_t)is].data(), RAD_F16, n * G + k / 128);
+            wd[(size_t)(n * K + k)] = (q - z) * sc;
+        }
+    double num = 0, den = 0;
+    int64_t bad = 0;
+    for (int64_t i = 0; i < M; ++i)
+        for (int64_t n = 0; n < N; ++n) {
+            double acc = 0;
+            for (int64_t k = 0; k < K; ++k)
+                acc += (double)ha[(size_t)(i * K + k)] * wd[(size_t)(n * K + k)];
+            acc *= as[(size_t)i];
+            const double d = (double)h_bf16(hy[(size_t)(i * N + n)]) - acc;
+            num += d * d;
+            den += acc * acc;
+            if (std::fabs(d) > 8e-3 * std::fabs(acc) + 1e-3) ++bad;
+        }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    char d[80];
+    std::snprintf(d, sizeof d, "rel_l2 %.3e, %lld outputs off", rel, (long long)bad);
+    ok(nm, den > 0 && rel < 1e-2 && bad == 0, d);
+}
+/* End-to-end producer->consumer check: run rmsnorm_quant_i8 on bf16 input (producing int8 codes in
+ * quant_act_i8's [Q0, Q2, Q1, Q3] fragment order, per-row scale, and normalized bf16 y) and feed
+ * its device buffers directly into each symmetric w4a8 / w8a8 GEMM row (issue #90). */
+static void w4a8_w8a8_e2e_rmsnorm_quant_i8(const Plugin& pl, const char* row, const char* dtype,
+                                           int64_t M, int64_t N, int64_t K) {
+    if (!sel(row)) return;
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "%s %s e2e rmsnorm_quant_i8 M=%lld N=%lld K=%lld", row, dtype,
+                  (long long)M, (long long)N, (long long)K);
+    const RadKernelInfo* r  = find(pl, row);
+    const RadKernelInfo* rq = find(pl, "rmsnorm_quant_i8");
+    if (!r || !r->layout || !r->relayout || !rq) { ok(nm, false, "row or hooks absent"); return; }
+    const int64_t G = K / 128;
+    const bool is_w4 = std::strncmp(dtype, "w4", 2) == 0;
+    std::vector<float> hw((size_t)(N * K));
+    for (size_t i = 0; i < hw.size(); ++i)
+        hw[i] = ((int)(st_mix32((uint32_t)i ^ 0x5eedu) % 2001) - 1000) * 0.001f;
+    Planes p = is_w4 ? int4_planes(hw, N, K, 128, RAD_F16, false) : int8_planes(hw, N, K, RAD_F16);
+    const int ic = p.find("codes"), is = p.find("scale");
+    const int64_t rb = p.row_bytes(ic);
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", dtype) };
+    std::vector<uint8_t> wq, ws;
+    const int rw = stored(r, lp, 2, p, { "codes" }, &wq);
+    const int rs = stored(r, lp, 3, p, { "scale" }, &ws);
+    if (rw != RAD_OK || rs != RAD_OK) {
+        ok(nm, false, "relayout rc " + std::to_string(rw) + "/" + std::to_string(rs));
+        return;
+    }
+    std::vector<uint16_t> hx((size_t)(M * K)), hyn((size_t)(M * K), 0), hy((size_t)(M * N), 0);
+    std::vector<float> hgw((size_t)K);
+    for (int64_t i = 0; i < M; ++i) {
+        const float mag = 0.25f + 0.15f * (float)(i % 7);
+        for (int64_t k = 0; k < K; ++k) {
+            const float v = ((int)(st_mix32((uint32_t)(i * 0x10001 + k) ^ 0xa53u) % 2001) - 1000) *
+                            0.002f * mag;
+            hx[(size_t)(i * K + k)] = h_to_bf16(v);
+        }
+    }
+    for (int64_t k = 0; k < K; ++k) hgw[(size_t)k] = 0.5f + 0.01f * (float)((k * 17) % 101);
+    void* d_x  = dput(hx);
+    void* d_gw = dput(hgw);
+    void* d_q  = dalloc((size_t)(M * K));
+    void* d_as = dalloc((size_t)M * 4);
+    void* d_yn = dalloc(hyn.size() * 2);
+    void* d_w  = dput(wq);
+    void* d_s  = dput(ws);
+    void* d_y  = dalloc(hy.size() * 2);
+    if (!d_x || !d_gw || !d_q || !d_as || !d_yn || !d_w || !d_s || !d_y) {
+        ok(nm, false, "hipMalloc failed");
+        return;
+    }
+    const int qrc = launch_row(rq, {
+        T(d_x, RAD_BF16, { M, K }),
+        T(nullptr, RAD_BF16, {}),
+        T(d_gw, RAD_F32, { K }),
+        T(d_q, RAD_I8, { M, K }),
+        T(d_as, RAD_F32, { M }),
+        T(d_yn, RAD_BF16, { M, K }),
+        T(nullptr, RAD_BF16, {}),
+        T(nullptr, RAD_BF16, {}),
+    }, { PI("M", M), PI("n", K), PF("eps", 1e-6), PS("dtype", "bf16"), PF("wadd", 0.0) });
+    if (qrc != RAD_OK) { ok(nm, false, "rmsnorm_quant_i8 rc=" + std::to_string(qrc)); return; }
+    std::vector<RadTensor> ts = {
+        T(d_q, RAD_I8, { M, K }), T(d_as, RAD_F32, { M }),
+        T(d_w, RAD_U8, { (int64_t)wq.size() }), T(d_s, RAD_U8, { (int64_t)ws.size() }),
+        T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }), T(nullptr, RAD_U8, { 1 }),
+    };
+    absent(ts[5]);
+    absent(ts[6]);
+    std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", 128),
+                                 PS("dtype", dtype) };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.world_size = 1;
+    const int64_t need = r->scratch ? r->scratch(&a) : 0;
+    if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
+    const int rc = r->launch(&a, (RadStream)nullptr);
+    if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+        ok(nm, false, "rc=" + std::to_string(rc));
+        return;
+    }
+    st_memcpy(hyn.data(), d_yn, hyn.size() * 2, hipMemcpyDeviceToHost);
+    st_memcpy(hy.data(),  d_y,  hy.size() * 2,  hipMemcpyDeviceToHost);
+    std::vector<double> wd((size_t)(N * K));
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t k = 0; k < K; ++k) {
+            const double q =
+                rad_load_f32(p.data[(size_t)ic].data() + n * rb, p.enc.plane[ic].dtype, k);
+            const double sc = rad_load_f32(p.data[(size_t)is].data(), RAD_F16, n * G + k / 128);
+            wd[(size_t)(n * K + k)] = q * sc;
+        }
+    double num = 0, den = 0;
+    for (int64_t i = 0; i < M; ++i)
+        for (int64_t n = 0; n < N; ++n) {
+            double acc = 0;
+            for (int64_t k = 0; k < K; ++k)
+                acc += (double)h_bf16(hyn[(size_t)(i * K + k)]) * wd[(size_t)(n * K + k)];
+            const double d = (double)h_bf16(hy[(size_t)(i * N + n)]) - acc;
+            num += d * d;
+            den += acc * acc;
+        }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    char d[64];
+    std::snprintf(d, sizeof d, "rel_l2 %.3e", rel);
+    ok(nm, den > 0 && rel < 2e-2, d);
+}
 /* The int2 draft head at every variant. rad-tune never reaches this row (on the DFlash2
  * container its requests are `gemm_nt` and `all_reduce`), and it runs well under the part's
  * 638 GB/s. Tuning it is safe: the head only proposes, and greedy verify takes the trunk's argmax,
@@ -44195,6 +44414,22 @@ static void device_phase(const Plugin& pl) {
         gemm_case(pl, "gemm_w4a8_nt_m64",    "w4a8_asym", M, N, K, RAD_I8, 1, 1, 0, N*K/2, N*(K/128)*4);
         w4a8_multi_user_exact(pl);
         gemm_case(pl, "gemm_w8a8_nt_m64",    "w8a8",    M, N, K, RAD_I8,  1, 0, 0, N*K,   N*(K/128)*2);
+        w4a8_w8a8_numeric(pl, "gemm_w4a8_nt_m64",  "w4a8",      false, 33,  256, 256);
+        w4a8_w8a8_numeric(pl, "gemm_w4a8_nt_m64",  "w4a8_asym", true,  33,  256, 256);
+        w4a8_w8a8_numeric(pl, "gemm_w4a8_tiled",   "w4a8",      false, 64,  256, 256);
+        w4a8_w8a8_numeric(pl, "gemm_w4a8_tiled",   "w4a8",      false, 137, 256, 512);
+        w4a8_w8a8_numeric(pl, "gemm_w4a8_tiled",   "w4a8_asym", true,  64,  256, 256);
+        w4a8_w8a8_numeric(pl, "gemm_w4a8_tiled",   "w4a8_asym", true,  137, 256, 512);
+        w4a8_w8a8_numeric(pl, "gemm_w4a8_prefill", "w4a8",      false, 64,  256, 256);
+        w4a8_w8a8_numeric(pl, "gemm_w4a8_prefill", "w4a8",      false, 137, 256, 512);
+        w4a8_w8a8_numeric(pl, "gemm_w8a8_nt_m64",  "w8a8",      false, 33,  256, 256);
+        w4a8_w8a8_numeric(pl, "gemm_w8a8_tiled",   "w8a8",      false, 64,  256, 256);
+        w4a8_w8a8_numeric(pl, "gemm_w8a8_tiled",   "w8a8",      false, 137, 256, 512);
+        w4a8_w8a8_e2e_rmsnorm_quant_i8(pl, "gemm_w4a8_nt_m64",  "w4a8", 33,  256, 256);
+        w4a8_w8a8_e2e_rmsnorm_quant_i8(pl, "gemm_w4a8_tiled",   "w4a8", 137, 256, 512);
+        w4a8_w8a8_e2e_rmsnorm_quant_i8(pl, "gemm_w4a8_prefill", "w4a8", 137, 256, 512);
+        w4a8_w8a8_e2e_rmsnorm_quant_i8(pl, "gemm_w8a8_nt_m64",  "w8a8", 33,  256, 256);
+        w4a8_w8a8_e2e_rmsnorm_quant_i8(pl, "gemm_w8a8_tiled",   "w8a8", 137, 256, 512);
         gemm_case(pl, "gemm_w2a8_nt",        "w2a8",    M, N, K, RAD_I8,  1, 1, 0, N*K/4, N*(K/128)*4);
         for (const int64_t gm : { 1, 2, 3, 4, 5, 8, 16 })
             for (const int64_t gk : { 128, 640, 2048 }) w2a8_numeric(pl, gm, 400, gk);
