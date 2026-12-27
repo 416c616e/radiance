@@ -1835,7 +1835,7 @@ double Scheduler::head_expect(const SchedReq& s, int n_head) const {
     return e;
 }
 
-void Scheduler::hybrid_head_observe(SchedReq& s, int drafted, int accepted) {
+void Scheduler::hybrid_head_observe(SchedReq& s, int drafted, int accepted) const {
     SchedReq::HybridHead& h = s.hyb_head;
     if (h.n == 0)
         for (float& v : h.hs) v = (float)LookupGate::kPriorLong;
@@ -1853,7 +1853,7 @@ void Scheduler::hybrid_head_observe(SchedReq& s, int drafted, int accepted) {
     if (h.n < UINT16_MAX) ++h.n;
 }
 
-bool Scheduler::hybrid_prefers_lookup(SchedReq& s, int k, int n_head) {
+bool Scheduler::hybrid_prefers_lookup(SchedReq& s, int k, int n_head) const {
     return lookup_.expect(s.look, 1, k) > head_expect(s, n_head);
 }
 
@@ -4624,7 +4624,7 @@ const RadBatch* Scheduler::step_next_locked() {
             if (!e.produces_token) continue;
             /* A match the commit might create: hold only once the lookup has a record on this
              * text that beats the head's; its prior alone does not hold every step back. */
-            if (s.look.n[1] < 2) continue;
+            if (s.look.n[1] < kHybridMinRecord) continue;
             const int h = hybrid_match_ - 1;
             if (h < 1 || h > NgramIndex::kMaxN || tree_ ||
                 e.n_spec > e.n_draft || !e.req) {

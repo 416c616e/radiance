@@ -927,9 +927,12 @@ private:
     bool    hybrid_ = false;
     int     hybrid_match_ = LookupGate::kLongMatch;
     int64_t hybrid_lookup_ = 0, hybrid_head_ = 0, hybrid_unahead_ = 0;
+    /* Scored long proposals a sequence's lookup record needs before a match the step in flight
+     * might create holds issue-ahead (step_next): with fewer, its expectation is mostly the prior. */
+    static constexpr int kHybridMinRecord = 2;
     double  head_expect(const SchedReq& s, int n_head) const;
-    void    hybrid_head_observe(SchedReq& s, int drafted, int accepted);
-    bool    hybrid_prefers_lookup(SchedReq& s, int k, int n_head);
+    void    hybrid_head_observe(SchedReq& s, int drafted, int accepted) const;
+    bool    hybrid_prefers_lookup(SchedReq& s, int k, int n_head) const;
     bool    hybrid_on() const { return hybrid_ && draft_head_ && debug_oracle_.empty(); }
     /* The deployment declares a draft head (serial or block) that drafts chains. Not a tree head:
      * a tree is verified only on a step issued ahead (Engine::step_loop), and the hybrid plans the
