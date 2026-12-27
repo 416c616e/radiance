@@ -27,6 +27,7 @@
 #include <functional>
 #include <random>
 #include <vector>
+#include <dlfcn.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -3371,6 +3372,200 @@ TEST(a_stalled_engine_trips_stuck_ms_while_another_advances) {
     rad_stream_destroy(sb);
     rad::dev_engine_ready.store(saved_ready, std::memory_order_release);
     rad::dev_stuck_exit_ms.store(saved_exit, std::memory_order_release);
+}
+
+/* Regression test for issue #95: hc_read_e4m3 with HcWCache enabled must record identical AQL
+ * tapes on cache miss and cache hit (so replay never fails tape_diff), and replaying the miss
+ * tape after done_flag is set must produce the same outputs as an uncached launch. */
+TEST(hc_read_e4m3_hcwcache_miss_and_hit_record_identical_tapes) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0)
+        SKIP("tapes run on the AQL backend only");
+    const char* home = std::getenv("RADIANCE_HOME");
+    const std::string so = home ? (std::string(home) + "/kernels/libgfx1030.so") : std::string();
+    if (so.empty() || access(so.c_str(), R_OK) != 0)
+        SKIP("libgfx1030.so absent under RADIANCE_HOME");
+
+    void* dl = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(dl != nullptr);
+    auto kcount = reinterpret_cast<int (*)(void)>(dlsym(dl, "rad_kernel_count"));
+    auto kat    = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(dl, "rad_kernel_at"));
+    REQUIRE(kcount != nullptr);
+    REQUIRE(kat != nullptr);
+    const RadKernelInfo* r = nullptr;
+    for (int i = 0, n = kcount(); i < n; ++i) {
+        const RadKernelInfo* k = kat(i);
+        if (k && k->name && std::strcmp(k->name, "hc_read_e4m3") == 0) { r = k; break; }
+    }
+    REQUIRE(r && r->launch && r->init && r->fini && r->scratch);
+
+    constexpr int64_t M = 65, n = 2560, hc = 4, lr = 320, HN = hc * n, grp = 128, nkb = n / grp;
+    constexpr int64_t dld = (HN + 4 * (HN / 128) + 15) & ~(int64_t)15;
+    constexpr int64_t uld = (lr + 4 * 4 + 15) & ~(int64_t)15;
+    uint64_t rs = 0x517CC1B727220A95ull;
+    auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+    auto f32_to_bf16 = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof u);
+        return (uint16_t)(u >> 16);
+    };
+
+    std::vector<uint16_t> hh((size_t)(M * HN));
+    for (auto& v : hh) v = f32_to_bf16((float)((int)(rnd() % 2001) - 1000) / 400.0f);
+    std::vector<float> wg((size_t)HN);
+    for (auto& v : wg) v = (float)((int)(rnd() % 201) - 100) / 1000.0f;
+    auto plane = [&](int64_t rows, int64_t K, int64_t G, int64_t ld) {
+        std::vector<uint8_t> b((size_t)(rows * ld), 0);
+        for (int64_t r0 = 0; r0 < rows; ++r0) {
+            uint8_t* row = b.data() + r0 * ld;
+            for (int64_t k = 0; k < K; ++k)
+                row[k] = (uint8_t)(8 + rnd() % 111) | ((rnd() & 1) ? 0x80u : 0u);
+            float* sc = reinterpret_cast<float*>(row + K);
+            for (int64_t g = 0; g < K / G; ++g)
+                sc[g] = 0.002f + 0.004f * (float)(rnd() % 1000) / 1000.0f;
+        }
+        return b;
+    };
+    const std::vector<uint8_t> down = plane(lr, HN, 128, dld);
+    const std::vector<uint8_t> up   = plane(HN, lr, lr / 4, uld);
+    std::vector<uint16_t> injw((size_t)(hc * HN));
+    for (auto& v : injw) v = f32_to_bf16((float)((int)(rnd() % 201) - 100) / 50000.0f);
+
+    const int64_t xb = M * n * 2, ib = M * hc * 2, qb = M * n, sb = M * nkb * 4;
+    Stream st;
+    DevBuf<uint16_t> d_h((int64_t)(hh.size() * 2), RAD_MEM_DEVICE);
+    DevBuf<float>    d_w((int64_t)(wg.size() * 4), RAD_MEM_DEVICE);
+    DevBuf<uint8_t>  d_dn((int64_t)down.size(), RAD_MEM_DEVICE);
+    DevBuf<uint8_t>  d_up((int64_t)up.size(), RAD_MEM_DEVICE);
+    DevBuf<uint16_t> d_iw((int64_t)(injw.size() * 2), RAD_MEM_DEVICE);
+    DevBuf<uint8_t>  d_x(xb, RAD_MEM_DEVICE);
+    DevBuf<uint8_t>  d_inj(ib, RAD_MEM_DEVICE);
+    DevBuf<uint8_t>  d_q(qb, RAD_MEM_DEVICE);
+    DevBuf<uint8_t>  d_qs(sb, RAD_MEM_DEVICE);
+    DevBuf<uint8_t>  d_rq(qb, RAD_MEM_DEVICE);
+    DevBuf<uint8_t>  d_rs(sb, RAD_MEM_DEVICE);
+    REQUIRE(d_h && d_w && d_dn && d_up && d_iw && d_x && d_inj && d_q && d_qs && d_rq && d_rs);
+
+    CHECK_OK(rad_memcpy_async(d_h, hh.data(), (int64_t)(hh.size() * 2), st.s));
+    CHECK_OK(rad_memcpy_async(d_w, wg.data(), (int64_t)(wg.size() * 4), st.s));
+    CHECK_OK(rad_memcpy_async(d_dn, down.data(), (int64_t)down.size(), st.s));
+    CHECK_OK(rad_memcpy_async(d_up, up.data(), (int64_t)up.size(), st.s));
+    CHECK_OK(rad_memcpy_async(d_iw, injw.data(), (int64_t)(injw.size() * 2), st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+
+    auto make_t2 = [](void* data, uint32_t dt, int64_t r0, int64_t r1) {
+        RadTensor t{};
+        t.data = data; t.dtype = dt; t.rank = 2;
+        t.shape[0] = r0; t.shape[1] = r1;
+        t.stride[0] = r1; t.stride[1] = 1;
+        return t;
+    };
+    auto make_t1 = [](void* data, uint32_t dt, int64_t r0) {
+        RadTensor t{};
+        t.data = data; t.dtype = dt; t.rank = 1;
+        t.shape[0] = r0; t.stride[0] = 1;
+        return t;
+    };
+    RadTensor ts[11] = {
+        make_t2(d_h,   RAD_BF16,   M,  HN),  make_t1(d_w,   RAD_F32, HN),
+        make_t2(d_dn,  RAD_F8E4M3, lr, HN),  make_t2(d_up,  RAD_F8E4M3, HN, lr),
+        make_t2(d_iw,  RAD_BF16,   hc, HN),  make_t2(d_x,   RAD_BF16, M, n),
+        make_t2(d_inj, RAD_BF16,   M,  hc),  make_t2(d_q,   RAD_I8, M, n),
+        make_t2(d_qs,  RAD_F32,    M,  nkb), make_t2(d_rq,  RAD_I8, M, n),
+        make_t2(d_rs,  RAD_F32,    M,  nkb),
+    };
+    RadParam ps[11] = {
+        { "M",       RAD_P_INT, M,   0, nullptr, 0.0  },
+        { "n",       RAD_P_INT, n,   0, nullptr, 0.0  },
+        { "hc",      RAD_P_INT, hc,  0, nullptr, 0.0  },
+        { "lowrank", RAD_P_INT, lr,  0, nullptr, 0.0  },
+        { "eps",     RAD_P_F64, 0,   0, nullptr, 1e-6 },
+        { "dtype",   RAD_P_STR, 0,   0, "bf16",  0.0  },
+        { "wadd",    RAD_P_F64, 0,   0, nullptr, 1.0  },
+        { "inject",  RAD_P_INT, 1,   0, nullptr, 0.0  },
+        { "group",   RAD_P_INT, grp, 0, nullptr, 0.0  },
+        { "rotate",  RAD_P_INT, 1,   0, nullptr, 0.0  },
+        { "mix",     RAD_P_STR, 0,   0, "e4m3",  0.0  },
+    };
+    RadArgs a{};
+    a.t = ts; a.n_t = 11;
+    a.p = ps; a.n_p = 11;
+    a.world_size = 1;
+    const int64_t need = r->scratch(&a);
+    REQUIRE(need > 0);
+    DevBuf<uint8_t> d_scr(need, RAD_MEM_DEVICE);
+    REQUIRE(d_scr);
+    a.scratch = d_scr;
+    a.scratch_bytes = need;
+
+    std::vector<uint8_t> ref_x((size_t)xb), ref_q((size_t)qb);
+    std::vector<uint8_t> got_x((size_t)xb), got_q((size_t)qb);
+    auto zero_out = [&]() {
+        CHECK_OK(rad_memset_async(d_x, 0, xb, st.s));
+        CHECK_OK(rad_memset_async(d_q, 0, qb, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+    };
+    auto read_out = [&](std::vector<uint8_t>& ox, std::vector<uint8_t>& oq) {
+        CHECK_OK(rad_memcpy_async(ox.data(), d_x, xb, st.s));
+        CHECK_OK(rad_memcpy_async(oq.data(), d_q, qb, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+    };
+
+    /* Reference uncached launch. */
+    a.instance = nullptr;
+    zero_out();
+    CHECK_OK(r->launch(&a, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    read_out(ref_x, ref_q);
+    int64_t nz = 0;
+    for (uint8_t v : ref_q) nz += v != 0;
+    CHECK(nz > qb / 2);
+
+    void* inst = nullptr;
+    REQUIRE_EQ(r->init(nullptr, 0, 0, 1, &inst), RAD_OK);
+    REQUIRE(inst != nullptr);
+    a.instance = inst;
+
+    /* Pass 0: HcWCache miss recorded on AQL tape. */
+    zero_out();
+    CHECK_OK(rad::tape_begin());
+    CHECK_OK(r->launch(&a, st.s));
+    rad::RadTape t_miss = rad::tape_end(true);
+    CHECK_OK(rad_stream_sync(st.s));
+    REQUIRE(t_miss != nullptr);
+    read_out(got_x, got_q);
+    CHECK(got_x == ref_x);
+    CHECK(got_q == ref_q);
+
+    /* Pass 1: HcWCache hit recorded on AQL tape. */
+    zero_out();
+    CHECK_OK(rad::tape_begin());
+    CHECK_OK(r->launch(&a, st.s));
+    rad::RadTape t_hit = rad::tape_end(true);
+    CHECK_OK(rad_stream_sync(st.s));
+    REQUIRE(t_hit != nullptr);
+    read_out(got_x, got_q);
+    CHECK(got_x == ref_x);
+    CHECK(got_q == ref_q);
+
+    CHECK(rad::tape_len(t_miss) > 0);
+    CHECK_EQ(rad::tape_len(t_miss), rad::tape_len(t_hit));
+    std::string why;
+    const int diff_at = rad::tape_diff(t_miss, t_hit, &why);
+    if (diff_at >= 0) std::fprintf(stderr, "tape_diff(%d): %s\n", diff_at, why.c_str());
+    CHECK_EQ(diff_at, -1);
+
+    /* Pass 2: replay the miss tape after done_flag is set. */
+    zero_out();
+    CHECK_OK(rad::tape_play(t_miss, 0, rad::tape_len(t_miss)));
+    CHECK_OK(rad_stream_sync(st.s));
+    read_out(got_x, got_q);
+    CHECK(got_x == ref_x);
+    CHECK(got_q == ref_q);
+
+    rad::tape_destroy(t_hit);
+    rad::tape_destroy(t_miss);
+    r->fini(inst);
+    dlclose(dl);
 }
 
 RAD_TEST_MAIN_HOST_KARGS()
