@@ -68,8 +68,10 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
 /* ------------------------------------------------------------------ fence policy
  *
  * Extra fence scope for the next dispatch on this thread, beyond the agent scope every kernel
- * gets. Set by the backend around its own blits; cleared by the dispatch that consumes it. */
-enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2 };
+ * gets. Set by the backend around its own blits or by plugins via rad_aql_set_next_fence; cleared
+ * by the dispatch that consumes it. `kFenceOverridePeer` suppresses `t_peer`'s forced system-scope
+ * acquire/release bits so a collective launch can specify its exact per-sub-kernel fence scope. */
+enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2, kFenceOverridePeer = 4 };
 
 /* ------------------------------------------------------------------ test hooks */
 
@@ -113,6 +115,12 @@ int chain_asks(void* stream, const void* src, void* dst, uint64_t bytes, unsigne
  * launch finds there skips on it (tests/device_test.cpp). */
 int chains(void* stream);
 
+/* Drain `stream` and read its chained-launch counters: `issued` is s->chain_issued and
+ * `completed` is *s->chain_ctr. When idle they must match; drift means a non-chained
+ * r4dchain* dispatch incremented the counter via a stale chain record or a chained dispatch
+ * failed to complete it (tests/device_test.cpp). RAD_E_UNSUPPORTED without a chain counter. */
+int chain_counters(void* stream, uint64_t* issued, uint64_t* completed);
+
 /* Whether RADIANCE_AQL_CHAIN=0 disabled chained launches at the AQL stream layer while keeping
  * kernel arguments in VRAM and leaving rad_dev_chain_enabled() intact for lane-0 prefetching. */
 bool chain_env_off();
@@ -120,6 +128,10 @@ bool chain_env_off();
 /* Non-null reason when every AQL device disables chaining by default (host-memory kargs or
  * low-CU guard without RADIANCE_AQL_HOST_CHAIN=1). */
 const char* chain_blocked_why();
+
+/* Sample NUMA residency of pinned host ranges via move_pages (Linux) and report any mbind errno. */
+void pinned_numa_stats(int* target_node, int* spilled_node, int64_t* total_bytes,
+                       int64_t* spilled_bytes, int* mbind_errno);
 
 }  // namespace aql
 }  // namespace rad
@@ -132,7 +144,8 @@ struct RadCopyRange;
 extern "C" {
 /* `link`: either side is pinned host memory, so use one narrow workgroup instead of a full grid
  * (see aql_blit.hip). */
-int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream, bool link = false);
+int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream, bool link = false,
+                      bool rel_sys = false);
 int rad_aql_blit_copy2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch,
                         uint64_t width, uint64_t height, void* stream);
 int rad_aql_blit_fill(void* dst, int value, uint64_t bytes, void* stream);

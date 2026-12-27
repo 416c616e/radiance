@@ -220,6 +220,35 @@ TEST(a_concatenated_string_equals_its_text) {
     CHECK(p.prompt.find("eq eq 1 in") != std::string::npos);
 }
 
+/* Jinja2 tests may take an unparenthesized single argument (`d is not sameas false`, `x is eq 3`),
+ * and `sameas` follows Python `is` identity (booleans and None match by singleton identity, never
+ * equal-valued integers such as `0 is sameas false`). */
+TEST(sameas_and_unparenthesized_tests_follow_jinja2_semantics) {
+    ChatTemplate t;
+    REQUIRE(t.load(
+        "{% set f = false %}{% set t0 = true %}{% set z = 0 %}{% set n = none %}{% set o = {'defer_loading': false} %}"
+        "{{ '1' if f is sameas false else '0' }}"
+        "{{ '1' if f is not sameas false else '0' }}"
+        "{{ '1' if z is sameas false else '0' }}"
+        "{{ '1' if z is not sameas false else '0' }}"
+        "{{ '1' if n is sameas false else '0' }}"
+        "{{ '1' if n is sameas none else '0' }}"
+        "{{ '1' if t0 is sameas true else '0' }}"
+        "{{ '1' if undef_var is sameas false else '0' }}"
+        "{{ '1' if o.defer_loading is sameas false else '0' }}"
+        "{{ '1' if o.missing is sameas false else '0' }}"
+        "{{ '1' if 3 is eq 3 and 2 is not eq 3 else '0' }}"
+        "{{ '1' if f is defined and n is none else '0' }}"
+        "{{ '1' if f is sameas(false) and f is not sameas(true) else '0' }}"
+        "{{ '1' if f is sameas o.defer_loading and 2 is in [1, 2] and (0 - 1) is eq(0 - 1) else '0' }}"
+        "{% for m in messages %}{% endfor %}",
+        "", "") >= 0);
+    ChatPrompt p;
+    json msgs = json::array({ { { "role", "user" }, { "content", "hi" } } });
+    CHECK(t.apply(msgs, json(), ChatOptions(), &p) >= 0);
+    CHECK_EQ(p.prompt, std::string("10010110101111"));
+}
+
 /* Inkling 2's template writes a block per content part, and a picture has its own; the chat layer
  * joins a message's parts around the media marker, so the marker lands inside a text block. The
  * render cuts it out into a block of its own, the text on each side keeping one (llama.cpp's
@@ -1696,6 +1725,30 @@ TEST(a_schema_nested_past_the_limit_is_refused_before_it_is_rendered) {
     CHECK_EQ(t.apply(msgs, tools, ChatOptions{}, &q), RAD_E_INVAL);
 }
 
+TEST(deepseek_image_diagnostic_is_quoted_only_for_the_rejecting_template) {
+    const std::string literal = "<｜deepseek_image｜>";
+    const std::string escaped = R"(\u003c｜deepseek_image｜>)";
+    const std::string guard =
+        "{% if '<｜deepseek_image｜>' in m.content %}"
+        "{{ raise_exception('Message content contains image special token') }}{% endif %}";
+    auto render = [&](const std::string& check, const json& content) {
+        ChatTemplate t;
+        CHECK_OK(t.load("{% for m in messages %}" + check + "{{ m.content }}{% endfor %}", "", ""));
+        const auto msgs = json::array({ { { "role", "user" }, { "content", content } } });
+        ChatPrompt p;
+        CHECK_OK(t.apply(msgs, json(), ChatOptions{}, &p));
+        return p.prompt;
+    };
+    CHECK_EQ(render("", literal), literal);
+    CHECK_EQ(render(guard, "A" + literal + literal + "B"), "A" + escaped + escaped + "B");
+    const auto mixed = json::array({
+        { { "type", "text" }, { "text", literal } },
+        { { "type", "media_marker" }, { "text", "<__media__>" } },
+        { { "type", "text" }, { "text", "done" } }
+    });
+    CHECK_EQ(render(guard, mixed), escaped + "<__media__>done");
+}
+
 /* DeepSeek-V4.1's chat template builds each message as dict(message, key=value); without the
  * builtin the template compiled but could not render, so every chat request was refused. */
 TEST(dict_builds_a_mapping_as_python_does) {
@@ -2060,6 +2113,44 @@ TEST(audit24_jinja_dos_crash_and_macro_guards) {
         CHECK_OK(t.apply(big, json::array(), opt, &p));
         CHECK_EQ(p.prompt, std::string("40000"));
     }
+}
+
+TEST(nemochonk_v15_template_renders_replayed_thinking_blocks_and_tools) {
+    const std::string path = std::string(RAD_CHAT_FIXTURES) + "/../../../docs/nemochonk-v15.jinja";
+    const std::string src = read_file(path);
+    REQUIRE(!src.empty());
+    ChatTemplate t;
+    CHECK_OK(t.load(src, "<s>", "</s>"));
+
+    /* Multi-turn history with BOTH reasoning_content string AND structured type="thinking"
+     * content blocks (as llama's Ministral-3 handler produces), plus tool call & tool result. */
+    const json msgs = json::parse(R"([
+        {"role": "system", "content": [
+            {"type": "text", "text": "Be concise."},
+            {"type": "thinking", "thinking": "sys-thought"}
+        ]},
+        {"role": "user", "content": "Weather in Tokyo?"},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "Need to call get_weather."},
+            {"type": "text", "text": "Checking now."}
+        ], "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "get_weather", "arguments": {"city": "Tokyo"}}}
+        ]},
+        {"role": "tool", "content": "{\"temp_c\": 18}"},
+        {"role": "assistant", "reasoning_content": "Got 18C.", "content": "It is 18C."},
+        {"role": "user", "content": "Thanks!"}
+    ])");
+
+    ChatOptions opt;
+    opt.quiet = true;
+    ChatPrompt p;
+    CHECK_OK(t.apply(msgs, json::array(), opt, &p));
+    CHECK(p.prompt.find("[SYSTEM_PROMPT][THINK]sys-thought[/THINK]Be concise.[/SYSTEM_PROMPT]") != std::string::npos ||
+          p.prompt.find("[SYSTEM_PROMPT]Be concise.[THINK]sys-thought[/THINK][/SYSTEM_PROMPT]") != std::string::npos);
+    CHECK(p.prompt.find("[THINK]Need to call get_weather.[/THINK]Checking now.[TOOL_CALLS]get_weather[ARGS]") != std::string::npos);
+    CHECK(p.prompt.find("[TOOL_RESULTS]{\"temp_c\": 18}[/TOOL_RESULTS]") != std::string::npos);
+    CHECK(p.prompt.find("[THINK]Got 18C.[/THINK]It is 18C.</s>") != std::string::npos);
 }
 
 RAD_TEST_MAIN()

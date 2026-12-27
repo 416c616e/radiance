@@ -19,8 +19,8 @@
  * block mapping, bio), serialising a call's cold rows, and it keeps a 4 KiB page per 160-byte row
  * (pages average ~1 useful row out of 25). So RowCache (below) holds rows, shared by every
  * gathering thread, and a miss is an O_DIRECT read of the aligned span holding the row (~2 us to
- * submit, 512 bytes instead of 4096). With eight varied sequences a 2^19-row cache (80 MiB)
- * misses 51.0% of rows against 50.6% for an unbounded one.
+ * submit, 512 bytes instead of 4096). RowCache holds 2^21 rows (~320 MiB data + 16 MiB set words
+ * at 160 B/row; originally tuned at 2^19 / 80 MiB where miss rate was 51.0% vs 50.6% unbounded).
  *
  * Each miss is read once. Every rank gathers every row. A thread claims a missing row by marking
  * its slot LOADING, reads it and publishes it READY; others wait instead of re-reading. Ranks start
@@ -94,8 +94,8 @@ static inline uint32_t rad_stx_dio_offset_align(const struct statx& sx) { return
 
 namespace {
 
-/* Prefetch distance, in rows, for cache lookups and decodes. Rows are scattered over an 80 MiB
- * cache and the set words over 4 MiB, so each is an L3 or DRAM miss. */
+/* Prefetch distance, in rows, for cache lookups and decodes. Rows are scattered over a 320 MiB
+ * cache and the set words over 16 MiB (at 160 B/row), so each is an L3 or DRAM miss. */
 constexpr long long kPrefetchRows = 8;
 
 /* One read of a row's aligned span: row m of the call, its key, and its cache slot (-1: decoded
@@ -256,7 +256,7 @@ long long direct_granule(int fd, const uint8_t* map_lo, long long map_off, const
  * committed only as slots fill. */
 struct RowCache {
     static constexpr int      kWays = 8;
-    static constexpr uint64_t kRows = 1ull << 19;
+    static constexpr uint64_t kRows = 1ull << 21;
     enum : uint64_t { EMPTY = 0, LOADING = 1, READY = 2 };
 
     long long              n        = 0;
@@ -283,6 +283,12 @@ struct RowCache {
     }
 
     void wait_published(uint32_t e) {
+        for (int i = 0; i < 4096; ++i) {
+            if (published.load(std::memory_order_acquire) != e) return;
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#endif
+        }
         waiters.fetch_add(1, std::memory_order_seq_cst);
         if (published.load(std::memory_order_seq_cst) == e)
             published.wait(e, std::memory_order_acquire);
@@ -303,7 +309,7 @@ struct RowCache {
 
     /* The slot holding `key`: READY (HIT), loading by this thread (MINE) or another (THEIRS); or a
      * slot claimed for it now (CLAIMED); or NONE when every slot of the set is loading. */
-    Found find_or_claim(uint64_t key, uint64_t me, int64_t* slot) {
+    Found find_or_claim(uint64_t key, uint64_t me, int64_t* slot, uint64_t* hit_word = nullptr) {
         const uint64_t set = mix(key) & set_mask;
         const uint64_t s0  = set * kWays;
         for (;;) {
@@ -314,7 +320,9 @@ struct RowCache {
                 if (x != EMPTY && (x >> 10) == key) {
                     *slot = (int64_t)(s0 + w);
                     if ((x & 3) == READY) {
-                        ref[s0 + w].store(1, std::memory_order_relaxed);
+                        if (hit_word) *hit_word = x;
+                        if (!ref[s0 + w].load(std::memory_order_relaxed))
+                            ref[s0 + w].store(1, std::memory_order_relaxed);
                         return HIT;
                     }
                     return ((x >> 2) & 255) == me ? MINE : THEIRS;
@@ -938,10 +946,10 @@ int stream_read_and_publish_one(const TableFile& tf, RowCache& rc, ReadRing& rr,
     return status;
 }
 
-/* Non-blocking 4-worker helper pool so TP4 prefill gathers drive 8 parallel io_uring rings (4 rank
- * threads + 4 helpers) without ever blocking or deadlocking if all helpers are busy. */
+/* Non-blocking 8-worker helper pool so TP4 prefill gathers drive up to 12 parallel io_uring rings
+ * (4 rank threads + 8 helpers) without ever blocking or deadlocking if all helpers are busy. */
 struct PrefillIoPool {
-    static constexpr int kWorkers = 4;
+    static constexpr int kWorkers = 8;
     struct Completion {
         std::mutex              mu;
         std::condition_variable cv;
@@ -1012,6 +1020,106 @@ struct PrefillIoPool {
 
 inline PrefillIoPool& prefill_io_pool() {
     static PrefillIoPool* const p = new PrefillIoPool();
+    return *p;
+}
+
+/* Persistent worker pool for parallelising large prefill row decodes across all idle host
+ * hardware threads alongside the 4 rank threads (capped at 20 workers on 24T). */
+struct DecodePool {
+    struct Completion {
+        std::atomic<int>        remaining{0};
+    };
+    struct Work {
+        avx::RowDecode         decode = nullptr;
+        const uint8_t* const*  src    = nullptr;
+        uint16_t* const*       dst    = nullptr;
+        const int64_t*         dm     = nullptr;
+        int64_t                count  = 0;
+        int64_t                ne     = 0;
+        const avx::DecodeTab*  lut    = nullptr;
+        Completion*            comp   = nullptr;
+    };
+    std::mutex              mu;
+    std::condition_variable cv;
+    std::deque<Work>        q;
+    int                     idle = 0;
+    int                     workers = 4;
+
+    DecodePool() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        workers = hw > 8 ? std::min(20, (int)hw - 4) : 4;
+        for (int t = 0; t < workers; ++t) std::thread([this] { run(); }).detach();
+    }
+    void run_parallel(avx::RowDecode decode, const uint8_t* const* src, uint16_t* const* dst,
+                      const int64_t* dm, int64_t cnt, int64_t ne, const avx::DecodeTab* lut) {
+        if (cnt < 8192) {
+            decode(src, dst, dm, cnt, ne, lut);
+            return;
+        }
+        const int max_extra = std::min(5, (int)(cnt / 6144));
+        if (max_extra <= 0) {
+            decode(src, dst, dm, cnt, ne, lut);
+            return;
+        }
+        Completion comp;
+        int extra = 0;
+        int64_t my_len = cnt;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            extra = std::min(max_extra, idle);
+            if (extra > 0) {
+                idle -= extra;
+                const int slices = extra + 1;
+                const int64_t base = cnt / slices;
+                const int64_t rem  = cnt % slices;
+                my_len = base + (rem > 0 ? 1 : 0);
+                int64_t off = my_len;
+                comp.remaining.store(extra, std::memory_order_relaxed);
+                for (int s = 1; s < slices; ++s) {
+                    const int64_t len = base + (s < rem ? 1 : 0);
+                    q.push_back({decode, src + off, dst + off, dm + off, len, ne, lut, &comp});
+                    off += len;
+                }
+            }
+        }
+        if (extra > 0) {
+            if (extra == 1) cv.notify_one();
+            else            cv.notify_all();
+        }
+        decode(src, dst, dm, my_len, ne, lut);
+        if (extra > 0) {
+            while (comp.remaining.load(std::memory_order_acquire) > 0) {
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#else
+                std::this_thread::yield();
+#endif
+            }
+        }
+    }
+    void run() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            ++idle;
+        }
+        for (;;) {
+            Work w;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return !q.empty(); });
+                w = q.front();
+                q.pop_front();
+            }
+            w.decode(w.src, w.dst, w.dm, w.count, w.ne, w.lut);
+            w.comp->remaining.fetch_sub(1, std::memory_order_release);
+            std::lock_guard<std::mutex> lk(mu);
+            ++idle;
+        }
+    }
+};
+
+inline DecodePool& decode_pool() {
+    static DecodePool* const p = new DecodePool();
     return *p;
 }
 
@@ -1170,7 +1278,8 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
         const RowCache::Found f = rc.lookup(key, &s);
         g.slot[m] = s;
         if (f == RowCache::HIT) {
-            rc.ref[s].store(1, std::memory_order_relaxed);
+            if (!rc.ref[s].load(std::memory_order_relaxed))
+                rc.ref[s].store(1, std::memory_order_relaxed);
             hit(m, s, key);
         } else if (f == RowCache::THEIRS && theirs_waits(s)) {
             g.waits.push_back(m);
@@ -1272,27 +1381,51 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
     g.reads.clear();
     g.waits.clear();
     g.again.clear();
+    g.src.clear();
+    g.dst.clear();
+    g.dm.clear();
+    g.dw.clear();
+    g.src.reserve((size_t)M);
+    g.dst.reserve((size_t)M);
+    g.dm.reserve((size_t)M);
+    g.dw.reserve((size_t)M);
 
     const long long ws   = q.world_size > 1 ? q.world_size : 1;
     const long long rank = (q.rank >= 0 && q.rank < ws) ? q.rank : 0;
     const long long my_lo = ws > 1 ? (M * rank / ws) : 0;
     const long long my_hi = ws > 1 ? (M * (rank + 1) / ws) : M;
 
+    bool all_hit = true;
     auto claim_range = [&](long long lo, long long hi) {
         for (long long m = lo; m < hi; ++m) {
             if (m + kPrefetchRows < hi) {
                 if (!pad(row_of(m + kPrefetchRows)))
                     __builtin_prefetch(rc.set_line(key_of(m + kPrefetchRows)));
             }
-            if (pad(row_of(m))) { g.kind[m] = Gather::PAD; continue; }
+            if (pad(row_of(m))) {
+                g.kind[m] = Gather::PAD;
+                std::memset(q.out + m * x_ld, 0, (size_t)ne * sizeof(uint16_t));
+                continue;
+            }
             const uint64_t key = key_of(m);
             int64_t s = -1;
-            const RowCache::Found f = rc.find_or_claim(key, me, &s);
+            uint64_t hw = 0;
+            const RowCache::Found f = rc.find_or_claim(key, me, &s, &hw);
             g.slot[m] = s;
             g.kind[m] = (uint8_t)f;
-            if (f == RowCache::CLAIMED)     g.reads.push_back({m, key, s});
-            else if (f == RowCache::NONE) { g.reads.push_back({m, key, -1}); g.kind[m] = Gather::DONE; }
-            else if (f == RowCache::THEIRS) g.waits.push_back(m);
+            if (f == RowCache::HIT) {
+                if (all_hit) {
+                    g.src.push_back(rc.data + (size_t)s * (size_t)n);
+                    g.dst.push_back(q.out + m * x_ld);
+                    g.dm.push_back(m);
+                    g.dw.push_back(hw);
+                }
+            } else {
+                all_hit = false;
+                if (f == RowCache::CLAIMED)     g.reads.push_back({m, key, s});
+                else if (f == RowCache::NONE) { g.reads.push_back({m, key, -1}); g.kind[m] = Gather::DONE; }
+                else if (f == RowCache::THEIRS) g.waits.push_back(m);
+            }
         }
     };
 
@@ -1332,26 +1465,29 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
     }
 
     /* Decode all READY rows in one batch: each word is read before the bytes and again after the
-     * batch (the seqlock), and rows whose word changed are read again. */
-    g.src.clear();
-    g.dst.clear();
-    g.dm.clear();
-    g.dw.clear();
-    for (long long m = 0; m < M; ++m) {
-        uint16_t* dst = q.out + m * x_ld;
-        const uint8_t k = g.kind[m];
-        if (k == Gather::PAD)  { std::memset(dst, 0, (size_t)ne * sizeof(uint16_t)); continue; }
-        if (k == Gather::DONE) continue;
-        const int64_t  s  = g.slot[m];
-        const uint64_t w1 = rc.word[s].load(std::memory_order_acquire);
-        if (w1 != RowCache::ready(key_of(m))) { g.again.push_back(m); continue; }
-        g.src.push_back(rc.data + (size_t)s * (size_t)n);
-        g.dst.push_back(dst);
-        g.dm.push_back(m);
-        g.dw.push_back(w1);
+     * batch (the seqlock), and rows whose word changed are read again. On the 100%-HIT path
+     * claim_range already populated src/dst/dm/dw with acquire-ordered words. */
+    if (!all_hit) {
+        g.src.clear();
+        g.dst.clear();
+        g.dm.clear();
+        g.dw.clear();
+        for (long long m = 0; m < M; ++m) {
+            const uint8_t k = g.kind[m];
+            if (k == Gather::PAD || k == Gather::DONE) continue;
+            const int64_t  s  = g.slot[m];
+            const uint64_t w1 = rc.word[s].load(std::memory_order_acquire);
+            if (w1 != RowCache::ready(key_of(m))) { g.again.push_back(m); continue; }
+            g.src.push_back(rc.data + (size_t)s * (size_t)n);
+            g.dst.push_back(q.out + m * x_ld);
+            g.dm.push_back(m);
+            g.dw.push_back(w1);
+        }
     }
-    if (!g.src.empty())
-        decode(g.src.data(), g.dst.data(), g.dm.data(), (int64_t)g.src.size(), ne, lut);
+    if (!g.src.empty()) {
+        decode_pool().run_parallel(decode, g.src.data(), g.dst.data(), g.dm.data(),
+                                   (int64_t)g.src.size(), ne, lut);
+    }
     std::atomic_thread_fence(std::memory_order_acquire);
     for (size_t i = 0; i < g.dm.size(); ++i)
         if (rc.word[g.slot[g.dm[i]]].load(std::memory_order_relaxed) != g.dw[i])
@@ -1396,9 +1532,9 @@ constexpr long long kAheadRows = (long long)(RowCache::kRows / 4);
  * wait on, so it stays short. */
 constexpr size_t kJobRows = 8192;
 
-/* Reads the reader has in the drive at once. A drive serves a batch in arrival order, so this is
- * the most a decode step's reads can find ahead of them; 128 still keeps an NVMe queue busy. */
-constexpr size_t kReaderBatch = 128;
+/* Reads each reader thread has in the drive at once (4 AheadReader threads => up to 1024 queued
+ * ahead of a decode step). */
+constexpr size_t kReaderBatch = 256;
 
 /* The reader's claimed rows `reads[0, total)` (each with a slot), with at most `depth` in the drive
  * at once, a new read submitted as each completes, and each row published READY as it lands:
@@ -1689,7 +1825,7 @@ void ahead_drop_file(const OpenFile* f) {
 AheadReader* ahead_reader() {
     static AheadReader* const r = [] {
         AheadReader* a = new AheadReader();
-        for (int t = 0; t < 2; ++t) std::thread([a] { a->run(); }).detach();
+        for (int t = 0; t < 4; ++t) std::thread([a] { a->run(); }).detach();
         g_reader.store(a, std::memory_order_release);
         return a;
     }();
@@ -1916,6 +2052,7 @@ extern "C" int avx_init_ngram(const RadParam* p, int n_p, int rank, int world_si
         });
     } else {
         (void)prefill_io_pool();
+        (void)decode_pool();
     }
     if (out) {
         *out = new (std::nothrow) NgramInst();
