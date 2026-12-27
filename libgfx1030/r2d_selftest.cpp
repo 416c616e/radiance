@@ -4461,6 +4461,7 @@ static void moe_gather_case(const Plugin& pl) {
         {   40, 2560, 10, "sigmoid", false },   /* a decode step: the self-scan form */
         {  100,  512, 20, "sigmoid", false },   /* top_k past the wide form's registers */
         {  100,  260, 10, nullptr,   false },   /* a width sixteen-byte pieces do not tile */
+        {  115, 2560, 10, nullptr,   true  },   /* TP8 c=2 geometry: gather_wide without shared arm */
         { 2048, 2560, 10, "sigmoid", true  },   /* Qwen3.8-Flash-Next's chunk, timed */
     };
     for (const MoeGatherShape& sh : kSh) moe_gather_at(pl, r, sh);
@@ -45286,8 +45287,9 @@ static void device_phase(const Plugin& pl) {
         /* 700 and 1000 put PF2's K chunks across a stream boundary and row tiles past the last
          * row; 4096 is the one-chunk epilogue. */
         for (int64_t m : { 65, 300, 700, 1000, 2048, 4096 }) hc_prefill(pl, m, 0, false);
-        /* 1 to 7 rows each hit a different up-product instantiation below eight. */
-        for (int64_t m : { 1, 2, 3, 4, 5, 6, 7, 33, 65, 300, 2048 }) {
+        /* 1 to 7 rows each hit a different up-product instantiation below eight; 8/12/16 cover
+         * hcf_dsum_dec1_kernel + hcf_up_dec1_kernel at MR <= 8 and MR = 9..16. */
+        for (int64_t m : { 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 33, 65, 300, 2048 }) {
             hc_read_i8(pl, m, false, 0);
             hc_read_i8(pl, m, true, 0);
         }
