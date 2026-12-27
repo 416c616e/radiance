@@ -18262,8 +18262,9 @@ TEST(gemma3_eight_ranks_prefill_serially) { n_rank_serial_case(8, true); }
  * all-reduce carries one pass's rows on the second lane at `overlap` 1 and the delta net runs each
  * piece over its own bounds, while the embedding's collective stays whole, on the second lane at
  * no overlap. At two ranks the gated residual's fused write takes the layers' all-reduces and the
- * step runs on one lane; at three ranks the step runs serially too (the host-mailbox lane
- * all-reduces would hold the CUs the compute beside them needs). */
+ * step runs on one lane; at three ranks pipe_on is off from the declare -- no overlap collective
+ * is declared -- and the step runs serially (the host-mailbox lane all-reduces would hold the CUs
+ * the compute beside them needs). */
 TEST(flashnext_a_spanned_prefill_runs_a_pass_at_a_time_with_its_all_reduces_beside_it) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
@@ -18278,7 +18279,7 @@ TEST(flashnext_a_spanned_prefill_runs_a_pass_at_a_time_with_its_all_reduces_besi
                        RAD_OK);
             qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
             CHECK(m.span_on);
-            CHECK_EQ(m.pipe_on, world > 2);
+            CHECK_EQ(m.pipe_on, world == 4);
             CHECK_EQ(m.qsacfg.plane_rows, 2048);
             const auto pf = kit(b, {}, { 4096 }, 4096);
             const auto his = history_pass(b, *pf);
@@ -18323,12 +18324,15 @@ TEST(flashnext_a_spanned_prefill_runs_a_pass_at_a_time_with_its_all_reduces_besi
                 continue;
             }
             if (world == 3) {
-                /* Three ranks run the step serially: the layer collectives stay on lane 0
-                 * without the overlap row, and no lane join is needed. */
+                /* Three ranks run the step serially and declare nothing for a pipeline: no
+                 * all-reduce carries the overlap row, the layer collectives stay on lane 0,
+                 * and no lane join is needed. */
                 CHECK(ar > 2);
                 CHECK_EQ(ar_lane0, ar);
                 CHECK_EQ(ar_overlap, 0);
                 CHECK(c.joins.empty());
+                for (const RecOp& o : b.ops)
+                    if (o.op == "all_reduce") CHECK(pint(&o, "overlap") != 1);
                 continue;
             }
             /* The four-rank step runs the pipeline: same 2048-row pieces, same lane-1
@@ -18343,8 +18347,9 @@ TEST(flashnext_a_spanned_prefill_runs_a_pass_at_a_time_with_its_all_reduces_besi
 }
 
 /* A one-interval prefill chunk at three ranks (T == piece_rows, not wider than a pass) runs
- * serially even under a span: three ranks run every prefill step serially (the host-mailbox
- * lane all-reduces would slow the compute beside them more than the overlap saves). */
+ * serially even under a span, and pipe_on is off from the declare: three ranks run every prefill
+ * step serially (the host-mailbox lane all-reduces would slow the compute beside them more than
+ * the overlap saves), so nothing is declared for a pipeline that never runs. */
 TEST(flashnext_three_ranks_run_a_one_pass_chunk_serially) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
@@ -18357,7 +18362,8 @@ TEST(flashnext_three_ranks_run_a_one_pass_chunk_serially) {
         REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }), RAD_OK);
         qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
         CHECK(m.span_on);
-        CHECK(m.pipe_on);
+        CHECK(!m.pipe_on);
+        CHECK(!m.pass_step);
         CHECK(!m.full_moe_pipe);
         const auto k = kit(b, {}, { 2048 }, 0);
         const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, rank, 3);
@@ -18375,16 +18381,20 @@ TEST(flashnext_three_ranks_run_a_one_pass_chunk_serially) {
 }
 
 /* --prefill-span-pass step (RadBuildCtx::span_pass_step): where a spanned step runs serially, at
- * one and two ranks, the routed block takes the whole step in one pass -- one router launch a
- * routed block instead of one a piece, over planes a step tall -- while the connection reads and
+ * one, two and three ranks, the routed block takes the whole step in one pass -- one router launch
+ * a routed block instead of one a piece, over planes a step tall -- while the connection reads and
  * the indexer's windows stay a piece. At four ranks the step is pipelined and keeps its pieces, so
  * the flag changes neither the graph nor the launches there. Off, the span is a pass a piece:
  * the graph and the step's launches are those of a context that never heard of it. */
 TEST(flashnext_span_pass_step_takes_a_spanned_step_in_one_routed_pass) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
-    for (int world : { 1, 2, 4 })
+    for (int world : { 1, 2, 3, 4 })
         for (int rank = 0; rank < world; ++rank) {
+            /* The rows a piece's router takes per rank: at two and four ranks the topk splits its
+             * rows a world (MoeQ's r_shard); at three the split's divisibility (a pass's rows over
+             * 4 * world) fails and every rank routes the whole pass. */
+            const int64_t route_share = world == 3 ? 2048 : 2048 / world;
             struct Run {
                 uint64_t graph = 0;
                 int routers = 0, wide_routers = 0, wide_reads = 0, wide_score = 0, issues = 0;
@@ -18422,7 +18432,7 @@ TEST(flashnext_span_pass_step_takes_a_spanned_step_in_one_routed_pass) {
                     if (!o) continue;
                     if (o->op == "router_topk" || o->op == "router_topk_scatter") {
                         ++r.routers;
-                        r.wide_routers += i.n > (2048 / world);
+                        r.wide_routers += i.n > route_share;
                     }
                     if (o->op == "hc_read") r.wide_reads += i.n > 2048;
                     if (o->op == "qsa_score") r.wide_score += i.n > 2048;
@@ -18442,9 +18452,8 @@ TEST(flashnext_span_pass_step_takes_a_spanned_step_in_one_routed_pass) {
             CHECK_EQ(run[1].piece, 2048);
             CHECK_EQ(run[1].wide_reads, 0);
             CHECK_EQ(run[1].wide_score, 0);
-            if (world > 2) {
-                /* Pipelined: the flag is declined, and nothing moves. */
-                CHECK(run[1].pipe);
+            if (run[1].pipe) {
+                /* Pipelined (four ranks): the flag is declined, and nothing moves. */
                 CHECK(!run[1].pass_step);
                 CHECK_EQ(run[1].rows, 2048);
                 CHECK_EQ(run[1].graph, run[0].graph);
