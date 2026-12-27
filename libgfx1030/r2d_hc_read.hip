@@ -4248,6 +4248,14 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                         pf_Wdn_q  = it->second.wdn_q;
                         pf_Wdn_s  = it->second.wdn_s;
                         cache_hit = true;
+                        /* Same launch as the miss path, so a recorded pass issues the same
+                         * dispatches whether or not the cache was filled during its recording;
+                         * the kernel returns at once once done_flag is set. */
+                        if (it->second.done_flag)
+                            hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
+                                upp, uld, pf_Wup_q, pf_Wup_s, (int)r2d_hc8::up_group(lr),
+                                dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
+                                (int)HN, (int)lr, pd, nup_blk, it->second.done_flag);
                     }
                 } else {
                     size_t woff = 0;
@@ -4255,6 +4263,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                     const size_t o_wup_s = woff; woff = up256(woff + (size_t)HN * 4);
                     const size_t o_wdn_q = woff; woff = up256(woff + (size_t)lr * HN);
                     const size_t o_wdn_s = woff; woff = up256(woff + (size_t)(HN >> 7) * lr * 4);
+                    const size_t o_done  = woff; woff = up256(woff + 2 * sizeof(uint32_t));
                     const size_t alloc_bytes = woff;
                     int cur_dev = 0;
                     if (hipGetDevice(&cur_dev) == hipSuccess) {
@@ -4267,13 +4276,18 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                                 float*  wup_s = (float*)(ptr + o_wup_s);
                                 int8_t* wdn_q = (int8_t*)(ptr + o_wdn_q);
                                 float*  wdn_s = (float*)(ptr + o_wdn_s);
+                                uint32_t* done = (uint32_t*)(ptr + o_done);
+                                if (hipMemset(done, 0, 2 * sizeof(uint32_t)) != hipSuccess) {
+                                    (void)hipFree(ptr);
+                                    return R2D_NO(RAD_E_DEVICE);
+                                }
                                 /* Decode once on `st` (never HIP's null stream 0, which would make ROClr create
                                  * extra HSA + SDMA queues on gfx1030 and fill all 8/8 HQDs). Same-stream callers
                                  * are ordered by stream order; cross-stream callers sync `first_stream` once. */
                                 hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
                                     upp, uld, wup_q, wup_s, (int)r2d_hc8::up_group(lr),
                                     dp, dld, wdn_q, wdn_s, (int)r2d_hc8::down_group(HN),
-                                    (int)HN, (int)lr, pd, nup_blk, nullptr);
+                                    (int)HN, (int)lr, pd, nup_blk, done);
                                 if (hipGetLastError() == hipSuccess) {
                                     HcWCacheEntry ent{};
                                     ent.dev          = cur_dev;
@@ -4282,7 +4296,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                                     ent.wup_s        = wup_s;
                                     ent.wdn_q        = wdn_q;
                                     ent.wdn_s        = wdn_s;
-                                    ent.done_flag    = nullptr;
+                                    ent.done_flag    = done;
                                     ent.bytes        = alloc_bytes;
                                     ent.first_stream = (void*)st;
                                     ent.host_synced  = false;

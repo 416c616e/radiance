@@ -26654,6 +26654,170 @@ static void hc_read_i8(const Plugin& pl, int64_t M, bool real_stream, int form, 
                    : "the int8 run changed" + bad);
 }
 
+/* Regression test for issue #95: verify HcWCache miss, same-stream hit (done_flag early exit),
+ * and cross-stream hit (first_stream sync + done_flag early exit) match an uncached launch byte
+ * for byte. AQL tape-diff parity is checked in tests/device_test.cpp. */
+static void hc_read_e4m3_hcwcache_parity(const Plugin& pl) {
+    const char* const nm = "hc_read_e4m3 HcWCache miss/hit/cross-stream outputs match uncached";
+    const RadKernelInfo* r = find(pl, "hc_read_e4m3");
+    if (!r || !r->init || !r->fini) {
+        ok(nm, false, "row or init/fini absent");
+        return;
+    }
+    const int64_t M = 65, n = 2560, hc = 4, lr = 320, HN = hc * n, grp = 128, nkb = n / grp;
+    const int64_t dld = r2d_hc8::row_bytes(HN, r2d_hc8::down_group(HN));
+    const int64_t uld = r2d_hc8::row_bytes(lr, r2d_hc8::up_group(lr));
+    uint64_t rs = 0x517CC1B727220A95ull;
+    auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+    std::vector<uint16_t> hh((size_t)(M * HN));
+    for (auto& v : hh) v = h_to_bf16((float)((int)(rnd() % 2001) - 1000) / 400.0f);
+    std::vector<float> wg((size_t)HN);
+    for (auto& v : wg) v = (float)((int)(rnd() % 201) - 100) / 1000.0f;
+    auto plane = [&](int64_t rows, int64_t K, int64_t G, int64_t ld) {
+        std::vector<uint8_t> b((size_t)(rows * ld), 0);
+        for (int64_t r0 = 0; r0 < rows; ++r0) {
+            uint8_t* row = b.data() + r0 * ld;
+            for (int64_t k = 0; k < K; ++k)
+                row[k] = (uint8_t)(8 + rnd() % 111) | ((rnd() & 1) ? 0x80u : 0u);
+            float* sc = (float*)(row + K);
+            for (int64_t g = 0; g < K / G; ++g)
+                sc[g] = 0.002f + 0.004f * (float)(rnd() % 1000) / 1000.0f;
+        }
+        return b;
+    };
+    std::vector<uint8_t> down = plane(lr, HN, r2d_hc8::down_group(HN), dld);
+    std::vector<uint8_t> up   = plane(HN, lr, r2d_hc8::up_group(lr), uld);
+    std::vector<uint16_t> injw((size_t)(hc * HN));
+    for (auto& v : injw) v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 50000.0f);
+    const size_t xb = (size_t)(M * n * 2), ib = (size_t)(M * hc * 2), qb = (size_t)(M * n),
+                 sb = (size_t)(M * nkb * 4);
+    void* d_h = dalloc(hh.size() * 2);
+    void* d_w = dalloc(wg.size() * 4);
+    void* d_dn = dalloc(down.size());
+    void* d_up = dalloc(up.size());
+    void* d_iw = dalloc(injw.size() * 2);
+    void* d_x = dalloc(xb);
+    void* d_inj = dalloc(ib);
+    void* d_q = dalloc(qb);
+    void* d_qs = dalloc(sb);
+    void* d_rq = dalloc(qb);
+    void* d_rs = dalloc(sb);
+    if (!d_h || !d_w || !d_dn || !d_up || !d_iw || !d_x || !d_inj || !d_q || !d_qs || !d_rq || !d_rs) {
+        ok(nm, false, "hipMalloc failed");
+        return;
+    }
+    st_memcpy(d_h, hh.data(), hh.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_w, wg.data(), wg.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_dn, down.data(), down.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_up, up.data(), up.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_iw, injw.data(), injw.size() * 2, hipMemcpyHostToDevice);
+
+    void* inst = nullptr;
+    hipStream_t hs = nullptr, hs2 = nullptr;
+    auto cleanup = [&]() {
+        if (hs2)  (void)hipStreamDestroy(hs2);
+        if (hs)   (void)hipStreamDestroy(hs);
+        if (inst) r->fini(inst);
+        (void)hipGetLastError();
+    };
+    const int irc = r->init(nullptr, 0, 0, 1, &inst);
+    if (irc != RAD_OK || !inst) {
+        ok(nm, false, fmt("init rc=%d", irc));
+        cleanup();
+        return;
+    }
+    if (hipStreamCreateWithFlags(&hs, hipStreamNonBlocking) != hipSuccess ||
+        hipStreamCreateWithFlags(&hs2, hipStreamNonBlocking) != hipSuccess) {
+        ok(nm, false, "hipStreamCreateWithFlags failed");
+        cleanup();
+        return;
+    }
+
+    std::vector<RadTensor> ts = {
+        T(d_h,  RAD_BF16,   { M, HN }),     T(d_w,  RAD_F32,    { HN }),
+        T(d_dn, RAD_F8E4M3, { lr, HN }),    T(d_up, RAD_F8E4M3, { HN, lr }),
+        T(d_iw, RAD_BF16,   { hc, HN }),    T(d_x,  RAD_BF16,   { M, n }),
+        T(d_inj, RAD_BF16,  { M, hc }),     T(d_q,  RAD_I8,     { M, n }),
+        T(d_qs, RAD_F32,    { M, nkb }),    T(d_rq, RAD_I8,     { M, n }),
+        T(d_rs, RAD_F32,    { M, nkb }),
+    };
+    std::vector<RadParam> ps = {
+        PI("M", M), PI("n", n), PI("hc", hc), PI("lowrank", lr), PF("eps", 1e-6),
+        PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", 1), PI("group", grp),
+        PI("rotate", 1), PS("mix", "e4m3"),
+    };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.world_size = 1;
+    if (r->scratch) {
+        const int64_t need = r->scratch(&a);
+        if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
+    }
+
+    struct Out { std::vector<uint8_t> x, inj, q, qs, rq, rs; };
+    auto zero_out = [&](hipStream_t stream) {
+        (void)hipMemsetAsync(d_x, 0, xb, stream);
+        (void)hipMemsetAsync(d_inj, 0, ib, stream);
+        (void)hipMemsetAsync(d_q, 0, qb, stream);
+        (void)hipMemsetAsync(d_qs, 0, sb, stream);
+        (void)hipMemsetAsync(d_rq, 0, qb, stream);
+        (void)hipMemsetAsync(d_rs, 0, sb, stream);
+    };
+    auto read_out = [&](Out& o) {
+        auto get = [&](std::vector<uint8_t>& v, void* d, size_t b) {
+            v.resize(b); st_memcpy(v.data(), d, b, hipMemcpyDeviceToHost);
+        };
+        get(o.x, d_x, xb); get(o.inj, d_inj, ib);
+        get(o.q, d_q, qb); get(o.qs, d_qs, sb);
+        get(o.rq, d_rq, qb); get(o.rs, d_rs, sb);
+    };
+    auto diff_out = [](const Out& u, const Out& v) -> std::string {
+        std::string s;
+        if (u.x != v.x)     s += "x";
+        if (u.inj != v.inj) s += (s.empty() ? "" : ",") + std::string("inj");
+        if (u.q != v.q)     s += (s.empty() ? "" : ",") + std::string("q");
+        if (u.qs != v.qs)   s += (s.empty() ? "" : ",") + std::string("qs");
+        if (u.rq != v.rq)   s += (s.empty() ? "" : ",") + std::string("rq");
+        if (u.rs != v.rs)   s += (s.empty() ? "" : ",") + std::string("rs");
+        return s;
+    };
+    auto run_pass = [&](const char* tag, void* instance, hipStream_t stream, Out& o) -> bool {
+        a.instance = instance;
+        zero_out(stream);
+        const int rc = r->launch(&a, (RadStream)stream);
+        if (rc != RAD_OK || st_stream_sync(stream) != hipSuccess) {
+            ok(nm, false, fmt("%s launch rc=%d", tag, rc));
+            return false;
+        }
+        read_out(o);
+        return true;
+    };
+
+    Out out_ref, out_miss, out_hit, out_xstream;
+    if (!run_pass("ref", nullptr, hs, out_ref) ||
+        !run_pass("miss", inst, hs, out_miss) ||
+        !run_pass("hit", inst, hs, out_hit) ||
+        !run_pass("xstream", inst, hs2, out_xstream)) {
+        cleanup();
+        return;
+    }
+
+    int64_t nz = 0;
+    for (uint8_t v : out_ref.q) nz += v != 0;
+    std::string diff;
+    const std::string dm = diff_out(out_miss, out_ref);
+    const std::string dh = diff_out(out_hit, out_ref);
+    const std::string dx = diff_out(out_xstream, out_ref);
+    if (!dm.empty()) diff += " miss[" + dm + "]";
+    if (!dh.empty()) diff += " hit[" + dh + "]";
+    if (!dx.empty()) diff += " xstream[" + dx + "]";
+    ok(nm, nz > (int64_t)qb / 2 && diff.empty(),
+       diff.empty() ? fmt("%lld non-zero q codes", (long long)nz) : "mismatch:" + diff);
+    cleanup();
+}
+
 /* mtp_enter against a host reference of libref's stated math (ref_hc.cpp): two rmsnorms
  * (grouped per sub-stream, or one flat rsqrt over the wide row at `ngroup` == 1), the two
  * square fc products with the embedding product broadcast into every sub-stream. The
@@ -45293,6 +45457,7 @@ static void device_phase(const Plugin& pl) {
         }
         /* Fewer rows than the declared band, both forms. */
         for (int64_t m : { 3, 65, 114 }) hc_read_i8(pl, m, true, 0, 2048);
+        hc_read_e4m3_hcwcache_parity(pl);
         if (pl.pin_hc) {
             for (int64_t m : { 65, 2048 })
                 for (int form : { 1, 2 }) hc_read_i8(pl, m, true, form);
