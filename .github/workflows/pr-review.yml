@@ -61,7 +61,7 @@ jobs:
             https://opencode.ai/console/auth/oauth/token \
             -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
             -d subject_token_type=urn:ietf:params:oauth:token-type:jwt \
-            -d client_id=sk_e30f8e25-ee95-455a-90bb-766bdfb8a89e \
+            -d client_id=sk_e7b61c86-6562-44fb-89b6-b87ea98ade39 \
             -d subject_token="$oidc" || true)
           if [ "$exchange_code" != "200" ]; then
             claims_b64=$(printf '%s' "$oidc" | cut -d. -f2 | tr '_-' '/+')
