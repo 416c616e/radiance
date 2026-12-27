@@ -38238,6 +38238,7 @@ static void ar3_perf_run(const Plugin& pl, const std::vector<int>& devs,
     std::vector<std::thread> th;
     for (int r = 0; r < W; ++r) {
         Ar8Perf& x = t[(size_t)r];
+        x.world = W;
         x.rank = r; x.dev = devs[(size_t)r]; x.iters = iters; x.dtype = dtype;
         x.sizes = sizes; x.rows = rows; x.ks = ks; x.forms = forms; x.overlaps = overlaps;
         x.nbs = nbs; x.bar = &bar;
