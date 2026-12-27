@@ -824,6 +824,7 @@ extern "C" int rad_memset_async(void* dst, int value, int64_t bytes, RadStream s
 extern "C" int  rad_event_create(RadEvent* out) { if (out) *out = (RadEvent)out; return RAD_OK; }
 extern "C" void rad_event_destroy(RadEvent e)   { (void)e; }
 extern "C" int  rad_event_record(RadEvent e, RadStream s) { (void)e; (void)s; return RAD_OK; }
+extern "C" int  rad_event_wait(RadStream s, RadEvent e)   { (void)s; (void)e; return RAD_OK; }
 extern "C" int  rad_event_sync(RadEvent e)      { (void)e; return RAD_OK; }
 
 /* ==================================================================== fixtures and helpers */

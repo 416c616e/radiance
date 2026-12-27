@@ -36,8 +36,6 @@ namespace {
 constexpr int kMaxSeq     = 256;
 constexpr int kRatio      = 4;
 constexpr int kWave       = 32;
-constexpr int kWideGroups = 4;
-constexpr int kWideMinW   = 16;
 
 template <int NW>
 __device__ __forceinline__ float qbt_block_sum(float v, float* lds) {
@@ -83,20 +81,18 @@ __device__ __forceinline__ void qsa_work_bkey_tail_body(QBT_PARAMS) {
      * A straddling block reads at most [p0 - ratio + 1, p0 - 1] from state while this step writes
      * [p0, p1]; the distance between any written and read position is at most
      * (t1 - t0 - 1) + (ratio - 1) <= ring - 1 < ring, so the ring slots are disjoint. */
-    for (int t = (int)blockIdx.x; t < T; t += (int)gridDim.x) {
-        int s = -1;
-        for (int i = 0; i < seqs && i < kMaxSeq; ++i) {
-            if (t >= cu[i] && t < cu[i + 1]) { s = i; break; }
-        }
-        if (s < 0) continue;
+    for (int s = 0; s < seqs && s < kMaxSeq; ++s) {
         const int t0 = cu[s], t1 = cu[s + 1];
-        if (t1 - t0 > ring - kRatio + 1) continue;
-        if (t < t1 - ring) continue;
+        const int len = t1 - t0;
+        if (len <= 0 || len > ring - kRatio + 1) continue;
         const int sl = sidx[(size_t)s * sidx_ld];
         if (sl < 0 || sl >= slots) continue;
-        const size_t src_off = (size_t)t * k_ld;
-        const size_t dst_off = (size_t)sl * s_slot + (size_t)(pos[t] % ring) * s_row;
-        state[dst_off + c] = k[src_off + c];
+        const int start = t0 > t1 - ring ? t0 : (t1 - ring);
+        for (int t = start + (int)blockIdx.x; t < t1; t += (int)gridDim.x) {
+            const size_t src_off = (size_t)t * k_ld;
+            const size_t dst_off = (size_t)sl * s_slot + (size_t)(pos[t] % ring) * s_row;
+            state[dst_off + c] = k[src_off + c];
+        }
     }
 
     /* 2. Work list resolution (thread 0), publishing page, bpos, and nc. */
@@ -128,35 +124,38 @@ __device__ __forceinline__ void qsa_work_bkey_tail_body(QBT_PARAMS) {
             const int p0 = pos[t0], p1 = pos[t1 - 1];
             const int lo = p0 / kRatio;
             const int hi = (p1 + 1) / kRatio - 1;
-            for (int b = lo; b <= hi; ++b) {
-                const int w = run + (b - lo);
-                if (w < g0) continue;
-                if (w >= g0 + GPW) break;
-                const int g = w - g0;
-                const int first = b * kRatio;
+            const int cnt = hi >= lo ? (hi - lo + 1) : 0;
+            if (run + cnt > g0 && run < g0 + GPW) {
+                const int b0 = lo + (g0 > run ? (g0 - run) : 0);
+                const int b1 = lo + ((g0 + GPW < run + cnt ? g0 + GPW : run + cnt) - run) - 1;
                 const int sl = sidx[(size_t)i * sidx_ld];
-                pw[g] = sl < 0 ? -1 : bt[(size_t)i * bt_ld + b];
-                any |= (pw[g] >= 0 && pw[g] < pages);
-                gs[g] = sl;
-                const int from = p0 - first;
-                gp[g] = from > 0 ? (from < kRatio ? from : kRatio) : 0;
-                gt[g] = t0 + first - p0;
-                gq[g] = first % ring;
-                if (has_rope) {
-                    for (int j = 0; j < 3; ++j) {
-                        ps[g][j] = first >= p0
-                            ? rope[(size_t)j * rplane + t0 + (first - p0)]
-                            : first + (rope[t0] - p0);
+                for (int b = b0; b <= b1; ++b) {
+                    const int w = run + (b - lo);
+                    const int g = w - g0;
+                    const int first = b * kRatio;
+                    pw[g] = sl < 0 ? -1 : bt[(size_t)i * bt_ld + b];
+                    any |= (pw[g] >= 0 && pw[g] < pages);
+                    gs[g] = sl;
+                    const int from = p0 - first;
+                    gp[g] = from > 0 ? (from < kRatio ? from : kRatio) : 0;
+                    gt[g] = t0 + first - p0;
+                    gq[g] = first % ring;
+                    if (has_rope) {
+                        for (int j = 0; j < 3; ++j) {
+                            ps[g][j] = first >= p0
+                                ? rope[(size_t)j * rplane + t0 + (first - p0)]
+                                : first + (rope[t0] - p0);
+                        }
+                    } else {
+                        ps[g][0] = first;
+                        ps[g][1] = first;
+                        ps[g][2] = first;
                     }
-                } else {
-                    ps[g][0] = first;
-                    ps[g][1] = first;
-                    ps[g][2] = first;
+                    page[w] = pw[g];
+                    for (int j = 0; j < ncomp; ++j) bpos[(size_t)w * bstep + j] = ps[g][j];
                 }
-                page[w] = pw[g];
-                for (int j = 0; j < ncomp; ++j) bpos[(size_t)w * bstep + j] = ps[g][j];
             }
-            run += hi >= lo ? hi - lo + 1 : 0;
+            run += cnt;
         }
         closed = any;
     }
@@ -364,9 +363,7 @@ extern "C" int r2d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
     if (kp < n || btp < 1) return R2D_NO(RAD_E_STRIDE);
 
     const bool wf32  = wn->dtype == RAD_F32;
-    const bool wide  = W >= kWideMinW;
-    const int  gpw   = wide ? kWideGroups : 1;
-    const unsigned grid = (unsigned)((W + gpw - 1) / gpw);
+    const unsigned grid = (unsigned)W;
     const bool chain = r2d_geti_or(a, "chain", 0) != 0 && T <= 64;
 
 #define R2D_QBT_EMIT(N_, G_, WF_, CH_)                                                          \
@@ -382,7 +379,7 @@ extern "C" int r2d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
 #define R2D_QBT_CH(N_, G_, WF_)                                                                 \
     (chain ? R2D_QBT_EMIT(N_, G_, WF_, r4dchain) : R2D_QBT_EMIT(N_, G_, WF_, R2dUnchained))
 #define R2D_QBT_WF(N_, G_) (wf32 ? R2D_QBT_CH(N_, G_, true) : R2D_QBT_CH(N_, G_, false))
-#define R2D_QBT_N(N_)      (wide ? R2D_QBT_WF(N_, kWideGroups) : R2D_QBT_WF(N_, 1))
+#define R2D_QBT_N(N_)      R2D_QBT_WF(N_, 1)
 
     return n == 128 ? R2D_QBT_N(128) : R2D_QBT_N(256);
 #undef R2D_QBT_N
