@@ -15700,7 +15700,7 @@ struct ArchCases {
             qwen4exp_fp8::step, 3, {}, 0x904973e255f28982ull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, {}, 0xbbda1636a7ef42edull);
+            nullptr, 3, {}, 0x683dcccfbf9bddddull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -17750,10 +17750,10 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
         { "qwen4exp_fp8", 1, 0, 0xcc225bca8b74e21bull, 0xc2fb94434806ab12ull },
-        { "qwen4exp_fp8", 2, 0, 0x8fe01f4960c32dcbull, 0xafdaf1504fd31f87ull },
-        { "qwen4exp_fp8", 2, 1, 0xd2813fcbd98faf36ull, 0x16040c96ddfcc419ull },
-        { "qwen4exp_fp8", 4, 0, 0xa0f10e19646587ffull, 0x56448b64485f5927ull },
-        { "qwen4exp_fp8", 4, 3, 0xedd1b5f4bb8106a5ull, 0xec10d53869839c87ull },
+        { "qwen4exp_fp8", 2, 0, 0xb2a32e0a103d68a9ull, 0xc43d4e04ac7b120full },
+        { "qwen4exp_fp8", 2, 1, 0xf9a09e4d39b473e8ull, 0x07bc95d18db85d3dull },
+        { "qwen4exp_fp8", 4, 0, 0x751ff7d94ea3c035ull, 0x0996e833ac5c79fbull },
+        { "qwen4exp_fp8", 4, 3, 0xa3dfaee04540705dull, 0x1ad5c5c87e378413ull },
         { "qwen35_fp8", 1, 0, 0x12f757a21edc7f3aull, 0xdcc3a0892096c121ull },
         { "qwen35_fp8", 2, 1, 0x8b54c809b041ec4bull, 0x24c007eb23168116ull },
         { "qwen35moe_fp8", 1, 0, 0xe1739e0bf227675aull, 0x9e124ecfc9578bbfull },
