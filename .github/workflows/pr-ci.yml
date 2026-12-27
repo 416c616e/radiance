@@ -18,9 +18,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  choose-runner:
+    name: Select Runner
+    uses: ./.github/workflows/select-runner.yml
+    with:
+      preferred-runner: ${{ vars.RADIANCE_RUNNER }}
+    secrets:
+      RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+
   static-hygiene:
     name: Static & Hygiene
-    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
+    needs: choose-runner
+    runs-on: ${{ needs.choose-runner.outputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - name: Check out PR source
@@ -89,7 +98,8 @@ jobs:
 
   host-build-test:
     name: Host Build & Fast Tests
-    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
+    needs: choose-runner
+    runs-on: ${{ needs.choose-runner.outputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - name: Check out PR source
@@ -169,7 +179,8 @@ jobs:
 
   hip-gfx1030-build:
     name: HIP gfx1030 Build & Audits
-    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
+    needs: choose-runner
+    runs-on: ${{ needs.choose-runner.outputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
       - name: Free runner disk space for ROCm image

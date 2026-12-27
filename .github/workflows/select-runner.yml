@@ -1,0 +1,106 @@
+name: Select Runner
+
+on:
+  workflow_call:
+    inputs:
+      preferred-runner:
+        description: Self-hosted runner label to use when at least one matching runner is online
+        type: string
+        required: false
+        default: ''
+    secrets:
+      RUNNER_STATUS_TOKEN:
+        description: Read-only token with Administration:Read permission to list repo self-hosted runners
+        required: false
+    outputs:
+      runner:
+        description: Selected runner label (preferred self-hosted label or ubuntu-latest)
+        value: ${{ jobs.select.outputs.runner }}
+
+permissions: {}
+
+jobs:
+  select:
+    name: Select Runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - name: Choose online self-hosted runner or fall back to ubuntu-latest
+        id: pick
+        shell: bash
+        env:
+          PREFERRED_RUNNER: ${{ inputs.preferred-runner }}
+          RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          def emit(runner: str, reason: str) -> None:
+              print(f"::notice::Selected runner '{runner}' ({reason})")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"runner={runner}\n")
+
+          preferred = os.environ.get("PREFERRED_RUNNER", "").strip()
+          token = os.environ.get("RUNNER_STATUS_TOKEN", "").strip()
+          repo = os.environ.get("GH_REPO", "").strip()
+
+          if not preferred:
+              emit("ubuntu-latest", "RADIANCE_RUNNER variable is not set")
+              raise SystemExit(0)
+
+          if not token:
+              emit(
+                  "ubuntu-latest",
+                  "RUNNER_STATUS_TOKEN secret is unavailable (unset or fork PR)",
+              )
+              raise SystemExit(0)
+
+          online_matching: list[str] = []
+          try:
+              for page in range(1, 11):
+                  url = f"https://api.github.com/repos/{repo}/actions/runners?per_page=100&page={page}"
+                  req = urllib.request.Request(
+                      url,
+                      headers={
+                          "Accept": "application/vnd.github+json",
+                          "Authorization": f"Bearer {token}",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                          "User-Agent": "radiance-select-runner",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      data = json.load(resp)
+                  runners = data.get("runners") or []
+                  for runner in runners:
+                      if runner.get("status") != "online":
+                          continue
+                      labels = {lbl.get("name") for lbl in (runner.get("labels") or [])}
+                      if preferred in labels:
+                          online_matching.append(str(runner.get("name") or "unknown"))
+                  if len(runners) < 100:
+                      break
+          except urllib.error.HTTPError as exc:
+              emit(
+                  "ubuntu-latest",
+                  f"runner status API returned HTTP {exc.code}; falling back",
+              )
+              raise SystemExit(0)
+          except Exception as exc:
+              emit(
+                  "ubuntu-latest",
+                  f"runner status lookup failed ({type(exc).__name__}: {exc}); falling back",
+              )
+              raise SystemExit(0)
+
+          if online_matching:
+              names = ", ".join(sorted(online_matching))
+              emit(preferred, f"{len(online_matching)} online runner(s) match '{preferred}': {names}")
+          else:
+              emit("ubuntu-latest", f"no online runner matches '{preferred}'")
+          PY

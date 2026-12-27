@@ -184,10 +184,20 @@ jobs:
           cache-from: type=gha,scope=radiance-rocm10.2.0
           cache-to: type=gha,mode=max,scope=radiance-rocm10.2.0,ignore-error=true
 
-  promote-nightly:
+  choose-runner:
+    name: Select Promotion Runner
     needs: build
     if: github.ref == 'refs/heads/gfx1030'
-    runs-on: ${{ vars.RADIANCE_RUNNER }}
+    uses: ./.github/workflows/select-runner.yml
+    with:
+      preferred-runner: ${{ vars.RADIANCE_RUNNER }}
+    secrets:
+      RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+
+  promote-nightly:
+    needs: [build, choose-runner]
+    if: github.ref == 'refs/heads/gfx1030'
+    runs-on: ${{ needs.choose-runner.outputs.runner || 'ubuntu-latest' }}
     permissions:
       contents: read
       packages: write

@@ -227,6 +227,10 @@ jobs:
   e:
     runs-on: >-
       ${{ vars.RADIANCE_RUNNER }}
+  f:
+    runs-on: ${{ needs.choose-runner.outputs.runner }}
+  g:
+    runs-on: ${{ needs.choose-runner.outputs.runner || 'ubuntu-latest' }}
 """
         res = results_map(
             check_pr_policy.evaluate_pr(
@@ -310,6 +314,53 @@ jobs:
         )
         self.assertTrue(res["workflow_runners"].passed, res["workflow_runners"].details)
 
+    def test_workflow_runners_allows_ubuntu_latest_only_in_selector(self) -> None:
+        wf_ok = """\
+jobs:
+  select:
+    runs-on: ubuntu-latest
+"""
+        wf_bad = """\
+jobs:
+  select:
+    runs-on: Linux
+"""
+        res_selector_ok = results_map(
+            check_pr_policy.evaluate_pr(
+                base="gfx1030",
+                title="ci: update selector",
+                body=VALID_CI_BODY,
+                labels=set(),
+                changed_files=[".github/workflows/select-runner.yml"],
+                workflow_contents={".github/workflows/select-runner.yml": wf_ok},
+            )
+        )
+        self.assertTrue(res_selector_ok["workflow_runners"].passed, res_selector_ok["workflow_runners"].details)
+
+        res_selector_bad = results_map(
+            check_pr_policy.evaluate_pr(
+                base="gfx1030",
+                title="ci: bad selector",
+                body=VALID_CI_BODY,
+                labels=set(),
+                changed_files=[".github/workflows/select-runner.yml"],
+                workflow_contents={".github/workflows/select-runner.yml": wf_bad},
+            )
+        )
+        self.assertFalse(res_selector_bad["workflow_runners"].passed)
+
+        res_other_bad = results_map(
+            check_pr_policy.evaluate_pr(
+                base="gfx1030",
+                title="ci: bad workflow",
+                body=VALID_CI_BODY,
+                labels=set(),
+                changed_files=[".github/workflows/other.yml"],
+                workflow_contents={".github/workflows/other.yml": wf_ok},
+            )
+        )
+        self.assertFalse(res_other_bad["workflow_runners"].passed)
+
     def test_all_repo_workflows_use_allowed_runner_vars(self) -> None:
         workflows_dir = SCRIPTS_DIR.parents[2] / ".github" / "workflows"
         wf_files = sorted(
@@ -318,7 +369,8 @@ jobs:
         self.assertTrue(wf_files, f"No workflow files found in {workflows_dir}")
         for wf_path in wf_files:
             violations = check_pr_policy.find_disallowed_runs_on(
-                wf_path.read_text(encoding="utf-8")
+                wf_path.read_text(encoding="utf-8"),
+                allow_ubuntu_latest=(wf_path.name == "select-runner.yml"),
             )
             self.assertEqual(violations, [], f"{wf_path}: {violations}")
 
