@@ -269,8 +269,9 @@ void r2d_gemm_w2a8_gemv_kernel(
   /* KU 128-K groups' codes and scale words are loaded before any of them is used, so a thread
    * keeps KU groups of bytes in flight; the groups are still summed one by one in order, so the
    * result is unchanged. In a part-filled last batch the slots past the last group reload it
-   * (clamped) and are skipped. */
-  constexpr int KU = 8;
+   * (clamped) and are skipped. KU is 8 for MT 1 and 2, 4 for MT 4 and 2 for MT 8: a deeper batch
+   * at MT 8 (with its LDS staging) or at MT 4 ran slower than the one-ahead loop on V620. */
+  constexpr int KU = MT <= 2 ? 8 : (MT == 4 ? 4 : 2);
   for (int kb0 = 0; kb0 < kpb; kb0 += KU) {
     unsigned dq[KU];
     uint4 wq_lo[KU], wq_hi[KU];
