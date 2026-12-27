@@ -1016,6 +1016,10 @@ static const RadConstraint cAttnDenseH512G8[] = {
 static const RadConstraint cGdnChunkScan[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
 };
+static const RadConstraint cGdnChunkScanGnormHad[] = {
+    C_GE("M", 1), C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
+    C_EQ("group", 128), C_IN("act", "silu sigmoid"),
+};
 static const RadConstraint cGdnConvPrep[] = {
     C_EQ("conv_width", 4), C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
 };
@@ -1037,6 +1041,9 @@ static const RadConstraint cGdnConvRecurrentUpdate[] = {
 };
 static const RadConstraint cGdnGatedRmsNorm[] = {
     C_EQ("channels", 128),
+};
+static const RadConstraint cGdnGatedRmsNormHadI8g[] = {
+    C_EQ("channels", 128), C_EQ("group", 128),
 };
 
 /* ---- all-gather -------------------------------------------------------------------------------
@@ -1366,6 +1373,10 @@ static const RadConstraint cRouterSigmoidScatter[] = { C_GE("M", 1),        C_LE
                                                        C_GE("top_k", 1),    C_LE("top_k", 32),
                                                        C_IN("dtype", "f32") };
 /* The selection's bounds and the skinny GEMM's decode band: four 16-row tiles. */
+static const RadConstraint cRouterGemmTopk[] = {
+    C_GE("M", 1), C_LE("M", 2048), C_DIV("K", 64), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cRouterGemmTopkScatter[] = {
     C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
     C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
@@ -1412,6 +1423,11 @@ static const RadConstraint cMoeGemmW4[] = {
 static const RadConstraint cMoeGemmIqr[] = {
     C_GE("M", 1), C_DIV("N", 16), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 512),
     C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
+};
+static const RadConstraint cMoeGemmIqrGatedM1[] = {
+    C_EQ("M", 1), C_DIV("N", 256), C_DIV("K", 128), C_EQ("parts", 2),
+    C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
+    C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
 };
 /* The int8 experts (moe_gemm_i8a8): libr4d's band, the activation's scale per 128 or per 256 of
  * K (an IQ8R-quantised activation). */
@@ -1580,6 +1596,10 @@ static const RadConstraint cGemmNtI8A8Rb32Tiled[] = {
     C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK),
     C_IN("dtype", "i8a8 i8a8h"), C_GE("w_rb", 32), C_DIV("w_rb", 32),
 };
+static const RadConstraint cGemmNtQI8A8ScaleAddTiled[] = {
+    C_GE("M", 128), C_EQ("K", R2D_FP8_BLOCK), C_DIV("N", R2D_FP8_BLOCK),
+    C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "i8a8 i8a8h"), C_IN("act", "sigmoid none"),
+};
 /* libr2d's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
 static const RadConstraint cQuantActFp8[] = {
     C_DIV("n", 4), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
@@ -1711,6 +1731,10 @@ static const RadConstraint cGatedHadQuantFp8[] = {
 static const RadConstraint cGemmNtQGatedFp8[] = {
     C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 256), C_GE("N", 2048),
     C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "fp8a8"), C_IN("act", "silu"),
+};
+static const RadConstraint cGemmNtQGatedI8h[] = {
+    C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 256),
+    C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
 };
 /* r2d_gemm_mxfp4a8_gated_gemv: the gemv row's WMMA form (K a multiple of 128, M <= 8) with a block
  * per 16-column tile pair of the gated output. N/2 is a multiple of 128, so each 128-column
@@ -4892,6 +4916,14 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cGdnChunkScan), NOTUNE,
   nullptr, nullptr, r2d_rad_gdn_chunk_scan, r2d_rad_gdn_chunk_scan_scratch },
 
+{ "gdn_chunk_scan_gnorm_had_i8g_k128_v128_c64_bf16", "gdn_chunk_scan_gnorm_had_i8g", "gdn",
+  "gated delta net chunked scan with gated rmsnorm + fwht128 + per-group int8 quant fused in output epilogue",
+  "head_k 128, head_v 128, chunk 64, group 128, silu/sigmoid, varlen",
+  "bf16 q/k/v/A/z, fp32 gate/beta/w, i8 oq + fp32 os; state cache f32 or f16",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGdnChunkScanGnormHad), NOTUNE,
+  nullptr, nullptr, r2d_rad_gdn_chunk_scan_gnorm_had_i8g, r2d_rad_gdn_chunk_scan_scratch },
+
 /* Unvalidated: the DPP row_xmask exchanges in this translation unit (r2d_common.h r2d_xor_lane,
  * used by the conv) are compile-verified only, not measured or correctness-gated. */
 { "gdn_conv_prep_w4_h128_bf16", "gdn_conv_prep", "gdn",
@@ -5080,6 +5112,15 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cGdnGatedRmsNorm), NOTUNE,
   nullptr, nullptr, r2d_rad_gdn_gated_rmsnorm, nullptr, nullptr, nullptr,
   r2d_shape_gdn_gated_rmsnorm },
+
+{ "gdn_gated_rmsnorm_had_quant_i8g_h128", "gdn_gated_rmsnorm_had_quant_i8g", "gdn",
+  "fused gated rms norm + fwht128 + per-group int8 quantisation (prefill GDN out)",
+  "128 channels per row, group 128, one wave per row; silu or sigmoid gate; bit-exact vs pair",
+  "bf16 x / z, fp32 weight -> i8 q, fp32 scale",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGdnGatedRmsNormHadI8g), NOTUNE,
+  nullptr, nullptr, r2d_rad_gdn_gated_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
+  r2d_shape_gdn_gated_rmsnorm_had_quant_i8g },
 
 /* ---------------------------------------------------------------------------- all-reduce ----
  * The two-shot rows outrank the one-shots (see the all-reduce constraints above). */
@@ -5372,7 +5413,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "a tile and the same split count, the slices summed in the same order from 0.f",
   RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_BF16_TILED,
   ROW(cGemmNtTiled), ROW(tGemmBf16Tiled), nullptr,
-  nullptr, nullptr, r2d_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr,
+  nullptr, nullptr, r2d_rad_gemm_bf16_tiled, r2d_rad_gemm_bf16_tiled_scratch, nullptr, nullptr,
   r2d_shape_gemm_nt },
 
 { "gemm_w4a16_nt_m64", "gemm_nt_q", "gemm",
@@ -5611,6 +5652,20 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_layout_i8_block, r2d_rad_relayout_i8_block,
   nullptr, r2d_rad_unrelayout_i8_block },
 
+{ "gemm_i8a8h_gated_nt_m16", "gemm_nt_q_gated", "gemm",
+  "gemm_i8a8_nt_m16 over a rotated int8 gate_up weight with SwiGLU + FWHT-128 + int8 quantisation "
+  "fused via per-128-column-group completion counter (unfuses cleanly past M=16)",
+  "M <= 64; K a multiple of 128; N a multiple of 256; group 128; dtype i8a8h; act silu",
+  "i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per ROW per 128 K, rotated i8 "
+  "codes + f32 scale per (row, 128) + optional bf16 product: byte-identical to gemm_i8a8_nt_m16 "
+  "followed by gated_had_quant_i8g",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGemmNtQGatedI8h), NOTUNE,
+  r2d_rad_gemm_i8a8h_gated_init, r2d_rad_gemm_i8a8h_gated_fini,
+  r2d_rad_gemm_i8a8h_gated_m16, r2d_rad_gemm_i8a8h_gated_m16_scratch,
+  r2d_rad_layout_i8_block, r2d_rad_relayout_i8_block,
+  r2d_shape_gemm_nt_q_gated, r2d_rad_unrelayout_i8_block },
+
 { "gemm_i8a8_tiled", "gemm_nt_q", "gemm",
   "gemm_fp8a8_tiled at INT8 codes: the same 128x128 prefill tile, the iu8 WMMA for the fp8 one and "
   "the weight's scale per row, eight a lane a tile in the fold",
@@ -5667,6 +5722,18 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_FP8_TILED + 2,
   ROW(cGemmNtI8A8Rb32Tiled), NOTUNE,
   nullptr, nullptr, r2d_rad_gemm_i8a8_rb32_tiled, nullptr,
+  r2d_rad_layout_i8_block, r2d_rad_relayout_i8_block,
+  nullptr, r2d_rad_unrelayout_i8_block },
+
+{ "gemm_i8a8_scale_add_tiled", "gemm_nt_q_scale_add", "gemm",
+  "K=128 single-buffered 128x128 i8a8/i8a8h GEMM with scale_rows (sigmoid or none) and residual "
+  "add folded into the epilogue: byte-identical to gemm_i8a8_tiled followed by scale_rows",
+  "M >= 128; K == 128; N a multiple of 128; group == 128; dtype i8a8 or i8a8h; act sigmoid or none",
+  "i8 A with f32 scale per (row, 128), i8 W with bf16 scale per (row, 128), bf16 scale [M], "
+  "bf16 add [M, N], bf16 y [M, N]",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGemmNtQI8A8ScaleAddTiled), NOTUNE,
+  nullptr, nullptr, r2d_rad_gemm_i8a8_scale_add_tiled, nullptr,
   r2d_rad_layout_i8_block, r2d_rad_relayout_i8_block,
   nullptr, r2d_rad_unrelayout_i8_block },
 
@@ -5870,6 +5937,16 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_router_topk_scatter, nullptr, nullptr, nullptr,
   r2d_shape_router_topk_scatter },
 
+{ "router_gemm_topk_bf16", "router_gemm_topk", "moe",
+  "parallel split-K router GEMM (optionally piggybacking shared gate N=1) plus fused split-K "
+  "reduce and exact top-k selection",
+  "1 <= M <= 2048; K a multiple of 64; n_expert <= 512, top_k <= min(n_expert, 32)",
+  "bf16 activation and weights, fp32 split partials in scratch, byte-identical to separate ops",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cRouterGemmTopk), NOTUNE,
+  nullptr, nullptr, r2d_rad_router_gemm_topk, r2d_rad_router_gemm_topk_scratch, nullptr, nullptr,
+  r2d_shape_router_gemm_topk },
+
 { "router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
   "the router GEMM, its top-k and the stable counting sort in one launch -- the last workgroup "
   "of the GEMM ranks -- and optionally the shared expert's one-column gate beside it",
@@ -6028,6 +6105,17 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cMoeGemmIqr), NOTUNE,
   nullptr, nullptr, r2d_rad_moe_gemm_iqr_mod4, r2d_rad_moe_gemm_iqr_scratch,
+  r2d_rad_layout_moe_iqr_mod4, r2d_rad_relayout_moe_iqr_mod4, nullptr,
+  r2d_rad_unrelayout_moe_iqr_mod4 },
+
+{ "moe_gemm_iqr_mod4_gated", "moe_gemm_q_mod4_gated", "moe",
+  "M=1 fused routed gate_up (IQR computed trellis mod 4) + SiLU*up + FWHT-128 + per-128 int8 quant",
+  "M=1, parts=2, fc_max % 128 == 0, at most 512 experts, computed trellis kRowF32",
+  "as moe_gemm_iqr_mod4, writing rotated int8 codes and per-128 f32 scales directly",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMoeGemmIqrGatedM1), NOTUNE,
+  r2d_rad_moe_gemm_iqr_mod4_gated_init, r2d_rad_moe_gemm_iqr_mod4_gated_fini,
+  r2d_rad_moe_gemm_iqr_mod4_gated, r2d_rad_moe_gemm_iqr_mod4_gated_scratch,
   r2d_rad_layout_moe_iqr_mod4, r2d_rad_relayout_moe_iqr_mod4, nullptr,
   r2d_rad_unrelayout_moe_iqr_mod4 },
 
@@ -7530,8 +7618,8 @@ extern "C" int rad_kernel_chain(int i) {
          * routed trellis GEMM at decode heights (their other forms stay plain), the computed
          * trellis's GEMV and 16-token tile, plain and gated, and the 128-group gated and gate
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
-        "hc_read_e4m3", "hc_write_read_e4m3", "hc_write_read_ar_e4m3", "hc_gather_write_read_ar_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
-        "gemm_iqr_nt_m64", "gemm_iqr_multi_m4", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
+        "hc_read_e4m3", "hc_write_read_e4m3", "hc_write_read_ar_e4m3", "hc_gather_write_read_ar_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4", "moe_gemm_iqr_mod4_gated",
+        "gemm_iqr_nt_m64", "gemm_iqr_multi_m4", "gemm_iqr_gated", "gemm_i8a8h_gated_nt_m16", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind
          * the routed gather (the exact wire's kernels; the rotated wire's stay plain) */
