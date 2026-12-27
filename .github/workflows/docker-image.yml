@@ -158,8 +158,8 @@ jobs:
             VERSION=${{ steps.metadata.outputs.version }}
             REVISION=${{ steps.metadata.outputs.short_commit }}
             IMAGE_TAG=${{ steps.metadata.outputs.image_tag }}
-          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-rocm${{ env.ROCM_VERSION }}
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-rocm${{ env.ROCM_VERSION }},mode=max,image-manipulation=true,ignore-error=true
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-rocm${{ env.ROCM_VERSION }}-${{ steps.metadata.outputs.image_tag }}
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-rocm${{ env.ROCM_VERSION }}-${{ steps.metadata.outputs.image_tag }},mode=max,image-manipulation=true,ignore-error=true
 
       - name: Build and push nightly image by digest
         id: build-nightly
@@ -183,8 +183,8 @@ jobs:
             VERSION=${{ steps.metadata.outputs.version }}
             REVISION=${{ steps.metadata.outputs.short_commit }}
             IMAGE_TAG=${{ steps.metadata.outputs.image_tag }}
-          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-rocm${{ env.ROCM_VERSION }}
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-rocm${{ env.ROCM_VERSION }},mode=max,image-manipulation=true,ignore-error=true
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-rocm${{ env.ROCM_VERSION }}-${{ steps.metadata.outputs.image_tag }}
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-rocm${{ env.ROCM_VERSION }}-${{ steps.metadata.outputs.image_tag }},mode=max,image-manipulation=true,ignore-error=true
 
   promote-nightly:
     needs: build
