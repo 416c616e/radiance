@@ -3602,6 +3602,94 @@ static void qsa_qprep_case(const Plugin& pl) {
 static void topk_scatter_at(const RadKernelInfo* rf, const RadKernelInfo* rt,
                             const RadKernelInfo* rs, int64_t M, const char* prot = nullptr);
 
+static void router_gemm_topk_at(const RadKernelInfo* rf, const RadKernelInfo* rg,
+                                const RadKernelInfo* rt, const RadKernelInfo* rs,
+                                int64_t M, int64_t ne, int64_t K, int64_t k, bool with_gate) {
+    const std::string lbl = "router_gemm_topk_bf16 M=" + std::to_string(M) +
+                            " N=" + std::to_string(ne) + " K=" + std::to_string(K) +
+                            (with_gate ? " +sgate" : "");
+    std::vector<uint16_t> ha((size_t)M * K), hb((size_t)ne * K), hgb((size_t)K);
+    uint32_t rng = 0x51a7c3u ^ (uint32_t)(M * 17 + ne * 3 + (with_gate ? 99 : 0));
+    auto rbf = [&]() -> uint16_t {
+        rng = rng * 1664525u + 1013904223u;
+        return h_to_bf16(((int32_t)(rng >> 8) / 8388608.0f - 1.0f) * 0.25f);
+    };
+    for (auto& x : ha) x = rbf();
+    for (auto& x : hb) x = rbf();
+    for (auto& x : hgb) x = rbf();
+
+    Guarded g_a = galloc(ha.size() * 2), g_b = galloc(hb.size() * 2), g_gb = galloc(hgb.size() * 2);
+    Guarded g_lg = galloc((size_t)M * ne * 2);
+    Guarded g_id0 = galloc((size_t)M * k * 4), g_id1 = galloc((size_t)M * k * 4);
+    Guarded g_w0  = galloc((size_t)M * k * 2), g_w1  = galloc((size_t)M * k * 2);
+    Guarded g_sg0 = galloc((size_t)M * 2),     g_sg1 = galloc((size_t)M * 2);
+    st_memcpy(g_a.p, ha.data(), ha.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(g_b.p, hb.data(), hb.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(g_gb.p, hgb.data(), hgb.size() * 2, hipMemcpyHostToDevice);
+    st_memset(g_id0.p, 0xFF, (size_t)M * k * 4); st_memset(g_id1.p, 0xFF, (size_t)M * k * 4);
+    st_memset(g_w0.p, 0, (size_t)M * k * 2);     st_memset(g_w1.p, 0, (size_t)M * k * 2);
+    st_memset(g_sg0.p, 0, (size_t)M * 2);        st_memset(g_sg1.p, 0, (size_t)M * 2);
+
+    /* Separate reference: gemm_bf16_nt_tiled + router_topk_bf16 [+ gemm_bf16_nt_m64 N=1]. */
+    {
+        std::vector<RadTensor> ts = { T(g_a.p, RAD_BF16, { M, K }), T(g_b.p, RAD_BF16, { ne, K }),
+                                      T(g_lg.p, RAD_BF16, { M, ne }) };
+        std::vector<RadParam> ps = { PI("M", M), PI("N", ne), PI("K", K), PS("dtype", "bf16") };
+        run_case(rg, ts, ps);
+    }
+    {
+        std::vector<RadTensor> ts = { T(g_lg.p, RAD_BF16, { M, ne }), T(g_id0.p, RAD_I32, { M, k }),
+                                      T(g_w0.p, RAD_BF16, { M, k }) };
+        std::vector<RadParam> ps = { PI("M", M), PI("n_expert", ne), PI("top_k", k), PI("norm", 1),
+                                     PS("dtype", "bf16") };
+        run_case(rt, ts, ps);
+    }
+    if (with_gate) {
+        std::vector<RadTensor> ts = { T(g_a.p, RAD_BF16, { M, K }), T(g_gb.p, RAD_BF16, { 1, K }),
+                                      T(g_sg0.p, RAD_BF16, { M, 1 }) };
+        std::vector<RadParam> ps = { PI("M", M), PI("N", 1), PI("K", K), PS("dtype", "bf16") };
+        run_case(rs, ts, ps);
+    }
+
+    /* Fused op. */
+    {
+        std::vector<RadTensor> fts = {
+            T(g_a.p, RAD_BF16, { M, K }), T(g_b.p, RAD_BF16, { ne, K }),
+            with_gate ? T(g_gb.p, RAD_BF16, { 1, K }) : RadTensor{},
+            T(g_id1.p, RAD_I32, { M, k }), T(g_w1.p, RAD_BF16, { M, k }),
+            with_gate ? T(g_sg1.p, RAD_BF16, { M, 1 }) : RadTensor{},
+        };
+        std::vector<RadParam> fps = { PI("M", M == 448 ? 1024 : M), PI("K", K),
+                                      PI("n_expert", ne), PI("top_k", k),
+                                      PI("norm", 1), PS("dtype", "bf16") };
+        run_case(rf, fts, fps);
+    }
+
+    std::vector<int32_t> i0((size_t)M * k), i1((size_t)M * k);
+    std::vector<uint16_t> w0((size_t)M * k), w1((size_t)M * k), s0((size_t)M), s1((size_t)M);
+    st_memcpy(i0.data(), g_id0.p, i0.size() * 4, hipMemcpyDeviceToHost);
+    st_memcpy(i1.data(), g_id1.p, i1.size() * 4, hipMemcpyDeviceToHost);
+    st_memcpy(w0.data(), g_w0.p, w0.size() * 2, hipMemcpyDeviceToHost);
+    st_memcpy(w1.data(), g_w1.p, w1.size() * 2, hipMemcpyDeviceToHost);
+    st_memcpy(s0.data(), g_sg0.p, s0.size() * 2, hipMemcpyDeviceToHost);
+    st_memcpy(s1.data(), g_sg1.p, s1.size() * 2, hipMemcpyDeviceToHost);
+    const bool good = (i0 == i1) && (w0 == w1) && (!with_gate || s0 == s1);
+    ok(lbl.c_str(), good, good ? "" : "byte diff vs separate ops");
+}
+
+static void router_gemm_topk_case(const Plugin& pl) {
+    if (!sel("router_gemm_topk_bf16")) return;
+    const RadKernelInfo* rf = find(pl, "router_gemm_topk_bf16");
+    const RadKernelInfo* rg = find(pl, "gemm_bf16_nt_tiled");
+    const RadKernelInfo* rt = find(pl, "router_topk_bf16");
+    const RadKernelInfo* rs = find(pl, "gemm_bf16_nt_m64");
+    if (!rf || !rg || !rt || !rs) { ok("router_gemm_topk_bf16", false, "row absent"); return; }
+    router_gemm_topk_at(rf, rg, rt, rs, 512, 512, 2560, 10, true);
+    router_gemm_topk_at(rf, rg, rt, rs, 512, 512, 2560, 10, false);
+    router_gemm_topk_at(rf, rg, rt, rs, 448, 512, 2560, 10, true);
+    router_gemm_topk_at(rf, rg, rt, rs, 300, 256, 2560, 10, true);
+}
+
 static void topk_scatter_case(const Plugin& pl) {
     /* Row names, not op names: `sel` matches the row the sweep names. Guarding on an op name
      * whose row carries a suffix would never run the case. (qk_prologue_case's row is spelled
@@ -7787,6 +7875,117 @@ static void i8a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_t N
     char d[64];
     std::snprintf(d, sizeof d, "rel_l2 %.3e", rel);
     ok(nm, rel < 5e-3, d);
+}
+
+static void i8a8_scale_add_case(const Plugin& pl, int64_t M, int64_t N, int64_t K,
+                                const char* act, bool inplace) {
+    if (!sel("gemm_i8a8_scale_add") && !sel("gemm_i8a8_scale_add_tiled") &&
+        !sel("gemm_i8a8_tiled"))
+        return;
+    char nm[192];
+    std::snprintf(nm, sizeof nm, "gemm_i8a8_scale_add_tiled M=%lld N=%lld K=%lld act=%s%s",
+                  (long long)M, (long long)N, (long long)K, act, inplace ? " inplace" : "");
+    const RadKernelInfo* rf = find(pl, "gemm_i8a8_scale_add_tiled");
+    const RadKernelInfo* rg = find(pl, "gemm_i8a8_tiled");
+    const RadKernelInfo* rs = find(pl, "scale_rows_bf16");
+    if (!rf || !rg || !rs || !rf->layout || !rf->relayout) {
+        ok(nm, false, "rows or hooks absent");
+        return;
+    }
+    const int64_t nkb = K / 128;
+    std::vector<float> wf((size_t)(N * K));
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t k = 0; k < K; ++k)
+            wf[(size_t)(n * K + k)] = std::ldexp(1.0f, (int)((n / 16) % 5) - 2)
+                                      * (0.031f * (float)((n * 37 + k * 11) % 61) - 0.9f);
+    Planes p;
+    p.enc = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    p.size(N, K);
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t g = 0; g < nkb; ++g) {
+            float amax = 0.0f;
+            for (int64_t j = 0; j < 128; ++j)
+                amax = std::max(amax, std::fabs(wf[(size_t)(n * K + g * 128 + j)]));
+            rad_store_f32(p.data[1].data(), RAD_BF16, n * nkb + g, amax > 0 ? amax / 127.0f : 1.0f);
+            const float sc = rad_load_f32(p.data[1].data(), RAD_BF16, n * nkb + g);
+            for (int64_t j = 0; j < 128; ++j) {
+                const float q = std::nearbyint(wf[(size_t)(n * K + g * 128 + j)] / sc);
+                p.data[0][(size_t)(n * K + g * 128 + j)] =
+                    (uint8_t)(int8_t)std::max(-127.0f, std::min(127.0f, q));
+            }
+        }
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128) };
+    std::vector<uint8_t> wq, wsc;
+    if (stored(rf, lp, 2, p, { "codes" }, &wq) != RAD_OK ||
+        stored(rf, lp, 3, p, { "scale" }, &wsc) != RAD_OK) {
+        ok(nm, false, "relayout failed");
+        return;
+    }
+    std::vector<int8_t> hq((size_t)(M * K));
+    std::vector<float> hqs((size_t)(M * nkb));
+    std::vector<uint16_t> hsc((size_t)M), had((size_t)(M * N));
+    for (int64_t i = 0; i < M * K; ++i) hq[(size_t)i] = (int8_t)(((i * 37 + 13) % 251) - 125);
+    for (int64_t i = 0; i < M * nkb; ++i) hqs[(size_t)i] = 0.01f * (float)((i % 19) + 1);
+    for (int64_t i = 0; i < M; ++i) hsc[(size_t)i] = h_to_bf16(((float)((i % 41) - 20)) * 0.17f);
+    for (int64_t i = 0; i < M * N; ++i) had[(size_t)i] = h_to_bf16(((float)((i * 17) % 101) - 50.0f) * 0.08f);
+
+    void* d_q = dalloc(hq.size());
+    void* d_qs = dalloc(hqs.size() * 4);
+    void* d_w = dalloc(wq.size());
+    void* d_ws = dalloc(wsc.size());
+    void* d_sc = dalloc(hsc.size() * 2);
+    void* d_ad = dalloc(had.size() * 2);
+    void* d_tmp = dalloc(had.size() * 2);
+    void* d_ref = dalloc(had.size() * 2);
+    void* d_got = dalloc(had.size() * 2);
+    if (!d_q || !d_qs || !d_w || !d_ws || !d_sc || !d_ad || !d_tmp || !d_ref || !d_got) {
+        ok(nm, false, "hipMalloc failed");
+        return;
+    }
+    st_memcpy(d_q, hq.data(), hq.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_qs, hqs.data(), hqs.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_w, wq.data(), wq.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_ws, wsc.data(), wsc.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_sc, hsc.data(), hsc.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_ad, had.data(), had.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_got, had.data(), had.size() * 2, hipMemcpyHostToDevice);
+
+    auto launch = [&](const RadKernelInfo* k, std::vector<RadTensor> ts, std::vector<RadParam> ps) {
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        const int rc = k->launch(&a, (RadStream)nullptr);
+        return rc == RAD_OK && st_stream_sync(nullptr) == hipSuccess ? RAD_OK : (rc ? rc : -1);
+    };
+    std::vector<RadTensor> gt = {
+        T(d_q, RAD_I8, { M, K }), T(d_qs, RAD_F32, { M, nkb }), T(d_w, RAD_I8, { N, K }),
+        T(d_ws, RAD_BF16, { N, nkb }), T(d_tmp, RAD_BF16, { M, N }),
+        T(nullptr, RAD_F32, { 1 }), T(nullptr, RAD_U8, { 1 }),
+    };
+    absent(gt[5]); absent(gt[6]);
+    int rc = launch(rg, gt, { PI("M", M), PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "i8a8h") });
+    if (rc != RAD_OK) { ok(nm, false, "ref gemm rc=" + std::to_string(rc)); return; }
+    rc = launch(rs,
+                { T(d_tmp, RAD_BF16, { M, N }), T(d_sc, RAD_BF16, { M, 1 }),
+                  T(d_ad, RAD_BF16, { M, N }), T(d_ref, RAD_BF16, { M, N }) },
+                { PI("M", M), PI("n", N), PS("dtype", "bf16"), PS("act", act) });
+    if (rc != RAD_OK) { ok(nm, false, "ref scale_rows rc=" + std::to_string(rc)); return; }
+    void* ad_ptr = inplace ? d_got : d_ad;
+    rc = launch(rf,
+                { T(d_q, RAD_I8, { M, K }), T(d_qs, RAD_F32, { M, nkb }), T(d_w, RAD_I8, { N, K }),
+                  T(d_ws, RAD_BF16, { N, nkb }), T(d_sc, RAD_BF16, { M, 1 }),
+                  T(ad_ptr, RAD_BF16, { M, N }), T(d_got, RAD_BF16, { M, N }) },
+                { PI("M", M), PI("N", N), PI("K", K), PI("group", 128),
+                  PS("dtype", "i8a8h"), PS("act", act) });
+    if (rc != RAD_OK) { ok(nm, false, "fused rc=" + std::to_string(rc)); return; }
+    std::vector<uint16_t> href((size_t)(M * N)), hgot((size_t)(M * N));
+    st_memcpy(href.data(), d_ref, href.size() * 2, hipMemcpyDeviceToHost);
+    st_memcpy(hgot.data(), d_got, hgot.size() * 2, hipMemcpyDeviceToHost);
+    int64_t diffs = 0;
+    for (size_t i = 0; i < href.size(); ++i) diffs += (href[i] != hgot[i]);
+    ok(nm, diffs == 0, std::to_string(diffs) + " / " + std::to_string(href.size()) + " diffs");
 }
 
 /* gemm_iqr_nt_m64 and gemm_iqr_tiled against the int8 rows over the same weight decoded on the
@@ -37273,10 +37472,10 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
     const int64_t numel = 2048LL * 2560LL;   /* 5,242,880 bf16 = 10 MiB */
     const int64_t shard = numel / W;
     StBarrier bar(W);
-    std::vector<int> rcs((size_t)W, 0);
-    std::vector<long long> gate_after((size_t)W, -1);
+    std::vector<int> rcs((size_t)W, 0), s_rcs0((size_t)W, 0), s_rcs1((size_t)W, 0);
+    std::vector<long long> gate_after((size_t)W, -1), s_gate0((size_t)W, -1), s_gate1((size_t)W, -1);
     std::atomic<int> init_err{0};
-    std::vector<std::vector<uint16_t>> outs((size_t)W);
+    std::vector<std::vector<uint16_t>> outs((size_t)W), s_outs((size_t)W);
     std::vector<std::thread> th;
     for (int r = 0; r < W; ++r) {
         th.emplace_back([&, r]() {
@@ -37300,9 +37499,11 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
                 float v = 0.01f * (float)(((i + r * 17) % 113) - 56) * (r == 2 ? -1.0f : 1.0f);
                 h_in[(size_t)i] = h_to_bf16(v);
             }
-            void *d_in = nullptr, *d_out = nullptr;
+            void *d_in = nullptr, *d_out = nullptr, *d_sout = nullptr;
             (void)hipMalloc(&d_in, (size_t)numel * 2);
             (void)hipMalloc(&d_out, (size_t)shard * 2);
+            (void)hipMalloc(&d_sout, (size_t)shard * 2);
+            (void)hipMemset(d_sout, 0, (size_t)shard * 2);
             st_memcpy(d_in, h_in.data(), (size_t)numel * 2, hipMemcpyHostToDevice);
             long long* h_gate = nullptr;
             void* d_gate = nullptr;
@@ -37311,7 +37512,7 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
                 *h_gate = 1LL;
                 (void)hipHostGetDevicePointer(&d_gate, h_gate, 0);
             }
-            RadParam lparams[6];
+            RadParam lparams[9];
             const int base_np = (int)(sizeof(params) / sizeof(params[0]));
             for (int i = 0; i < base_np; ++i) lparams[i] = params[i];
             int np = base_np;
@@ -37323,25 +37524,49 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
             hipStream_t s = nullptr; (void)hipStreamCreate(&s);
             rc = row->launch(&a, (RadStream)s);
             (void)hipStreamSynchronize(s);
-            (void)hipStreamDestroy(s);
-            if (h_gate) {
-                gate_after[(size_t)r] = *h_gate;
-                (void)hipHostFree(h_gate);
-            }
+            if (h_gate) gate_after[(size_t)r] = *h_gate;
             outs[(size_t)r].resize((size_t)shard);
             st_memcpy(outs[(size_t)r].data(), d_out, (size_t)shard * 2, hipMemcpyDeviceToHost);
-            (void)hipFree(d_in); (void)hipFree(d_out);
+
+            // 2-strip bit-exact sub-test: col_n=1280, row_pitch=2560
+            int rc0 = 0, rc1 = 0;
+            RadTensor sts[2] = { T(d_in, RAD_BF16, { numel }), T(d_sout, RAD_BF16, { shard }) };
+            a.t = sts;
+            if (h_gate) *h_gate = 1LL;
+            int snp = np;
+            lparams[snp++] = PI("col_off", 0);
+            lparams[snp++] = PI("col_n", 1280);
+            lparams[snp++] = PI("row_pitch", 2560);
+            a.n_p = snp;
+            rc0 = row->launch(&a, (RadStream)s);
+            (void)hipStreamSynchronize(s);
+            if (h_gate) s_gate0[(size_t)r] = *h_gate;
+            if (h_gate) *h_gate = 1LL;
+            lparams[np] = PI("col_off", 1280);
+            rc1 = row->launch(&a, (RadStream)s);
+            (void)hipStreamSynchronize(s);
+            if (h_gate) s_gate1[(size_t)r] = *h_gate;
+            s_rcs0[(size_t)r] = rc0;
+            s_rcs1[(size_t)r] = rc1;
+            s_outs[(size_t)r].resize((size_t)shard);
+            st_memcpy(s_outs[(size_t)r].data(), d_sout, (size_t)shard * 2, hipMemcpyDeviceToHost);
+
+            (void)hipStreamDestroy(s);
+            if (h_gate) (void)hipHostFree(h_gate);
+            (void)hipFree(d_in); (void)hipFree(d_out); (void)hipFree(d_sout);
             bar.wait();
             if (row->fini) row->fini(inst);
             rcs[(size_t)r] = rc;
         });
     }
     for (auto& t : th) t.join();
-    int bad = 0;
+    int bad = 0, sbad = 0;
     for (int r = 0; r < W; ++r) {
         if (rcs[(size_t)r] != RAD_LINK_ENDED) { ++bad; continue; }
         if (gate_after[(size_t)r] != 0LL) ++bad;
         if ((int64_t)outs[(size_t)r].size() < shard) { ++bad; continue; }
+        if (s_rcs0[(size_t)r] != RAD_LINK_ENDED || s_rcs1[(size_t)r] != RAD_LINK_ENDED) ++sbad;
+        if (s_gate0[(size_t)r] != 0LL || s_gate1[(size_t)r] != 0LL) ++sbad;
         for (int64_t i = 0; i < shard; ++i) {
             const int64_t gi = r * shard + i;
             float sum = 0.0f;
@@ -37349,11 +37574,15 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
                 float v = 0.01f * (float)(((gi + sr * 17) % 113) - 56) * (sr == 2 ? -1.0f : 1.0f);
                 sum += h_bf16(h_to_bf16(v));
             }
-            if (outs[(size_t)r][(size_t)i] != h_to_bf16(sum)) ++bad;
+            const uint16_t want = h_to_bf16(sum);
+            if (outs[(size_t)r][(size_t)i] != want) ++bad;
+            if ((int64_t)s_outs[(size_t)r].size() < shard || s_outs[(size_t)r][(size_t)i] != want) ++sbad;
         }
     }
     ok(fmt("%s: bit-exact reduce-scatter + link_gate release over 4 ranks (%lld elems)", name, (long long)numel).c_str(),
        bad == 0, std::to_string(bad) + " mismatches");
+    ok(fmt("%s: 2-strip bit-exact reduce-scatter (col_n=1280, row_pitch=2560)", name).c_str(),
+       sbad == 0, std::to_string(sbad) + " mismatches");
 }
 
 static void test_moe_gather_inv_strip(const Plugin& pl) {
@@ -37896,6 +38125,81 @@ static void test_ar_gather_pack_4rank(const Plugin& pl, const std::vector<int>& 
     }
     ok(fmt("%s: 1-segment self-aliased gather across 4 ranks", name).c_str(),
        bad_self == 0, std::to_string(bad_self) + " mismatches");
+
+    /* Small-payload (31,744 B <= host_slot_bytes) 3-segment gather exercising shared_host_mb. */
+    const int64_t m0 = rows * 10, m1 = rows * 10, m2 = rows * 1;
+    std::vector<std::vector<uint8_t>> hm0((size_t)W), hm1((size_t)W), hm2((size_t)W);
+    std::atomic<int> init_err3{0};
+    std::fill(rcs.begin(), rcs.end(), 0);
+    std::vector<std::thread> th3;
+    for (int r = 0; r < W; ++r) {
+        th3.emplace_back([&, r]() {
+            (void)hipSetDevice(devs[(size_t)r]);
+            const int64_t tot_bf16 = (m0 * 4 + m1 * 2 + m2 * 2 + 1) / 2;
+            const RadParam params[] = {
+                PI("world_size", W), PS("dtype", "bf16"), PI("numel", tot_bf16),
+                PI("n_seg", 3), PI("overlap", overlap),
+                PI("n0", m0), PS("d0", "i32"),
+                PI("n1", m1), PS("d1", "bf16"),
+                PI("n2", m2), PS("d2", "bf16"),
+            };
+            void* inst = nullptr;
+            int rc = row->init ? row->init(params, (int)(sizeof(params) / sizeof(params[0])), r, W, &inst) : RAD_OK;
+            if (rc != RAD_OK) init_err3.store(1, std::memory_order_relaxed);
+            bar.wait();
+            if (init_err3.load(std::memory_order_relaxed)) {
+                rcs[(size_t)r] = rc != RAD_OK ? rc : RAD_E_STATE;
+                if (rc == RAD_OK && row->fini) row->fini(inst);
+                return;
+            }
+            auto fill_and_alloc = [&](int64_t bytes, uint8_t tag, void*& di, void*& do_) {
+                std::vector<uint8_t> h((size_t)bytes);
+                for (int64_t i = 0; i < bytes; ++i) h[(size_t)i] = (uint8_t)((i * 13 + tag + r * 29) & 0xFF);
+                di = nullptr; do_ = nullptr;
+                (void)hipMalloc(&di, (size_t)bytes);
+                (void)hipMalloc(&do_, (size_t)bytes * W);
+                st_memcpy(di, h.data(), (size_t)bytes, hipMemcpyHostToDevice);
+            };
+            void *di0, *do0, *di1, *do1, *di2, *do2;
+            fill_and_alloc(m0 * 4, 11, di0, do0);
+            fill_and_alloc(m1 * 2, 17, di1, do1);
+            fill_and_alloc(m2 * 2, 23, di2, do2);
+            RadTensor ts[6] = {
+                T(di0, RAD_I32,  { m0 }), T(do0, RAD_I32,  { W * m0 }),
+                T(di1, RAD_BF16, { m1 }), T(do1, RAD_BF16, { W * m1 }),
+                T(di2, RAD_BF16, { m2 }), T(do2, RAD_BF16, { W * m2 }),
+            };
+            RadArgs a{};
+            a.p = params; a.n_p = (int)(sizeof(params) / sizeof(params[0]));
+            a.t = ts; a.n_t = 6; a.instance = inst; a.rank = r; a.world_size = W;
+            hipStream_t s = nullptr; (void)hipStreamCreate(&s);
+            rc = row->launch(&a, (RadStream)s);
+            (void)hipStreamSynchronize(s);
+            (void)hipStreamDestroy(s);
+            hm0[(size_t)r].resize((size_t)m0 * 4 * W); st_memcpy(hm0[(size_t)r].data(), do0, (size_t)m0 * 4 * W, hipMemcpyDeviceToHost);
+            hm1[(size_t)r].resize((size_t)m1 * 2 * W); st_memcpy(hm1[(size_t)r].data(), do1, (size_t)m1 * 2 * W, hipMemcpyDeviceToHost);
+            hm2[(size_t)r].resize((size_t)m2 * 2 * W); st_memcpy(hm2[(size_t)r].data(), do2, (size_t)m2 * 2 * W, hipMemcpyDeviceToHost);
+            (void)hipFree(di0); (void)hipFree(do0); (void)hipFree(di1); (void)hipFree(do1); (void)hipFree(di2); (void)hipFree(do2);
+            bar.wait();
+            if (row->fini) row->fini(inst);
+            rcs[(size_t)r] = rc;
+        });
+    }
+    for (auto& t : th3) t.join();
+    int bad_hm = 0;
+    auto chk_hm = [&](const std::vector<std::vector<uint8_t>>& o, int64_t bytes, uint8_t tag) {
+        for (int r = 0; r < W; ++r) {
+            if ((rcs[(size_t)r] != RAD_OK && rcs[(size_t)r] != RAD_LINK_ENDED) ||
+                (int64_t)o[(size_t)r].size() < W * bytes) { ++bad_hm; continue; }
+            for (int sr = 0; sr < W; ++sr)
+                for (int64_t i = 0; i < bytes; ++i)
+                    if (o[(size_t)r][(size_t)sr * (size_t)bytes + (size_t)i] != (uint8_t)((i * 13 + tag + sr * 29) & 0xFF))
+                        ++bad_hm;
+        }
+    };
+    chk_hm(hm0, m0 * 4, 11); chk_hm(hm1, m1 * 2, 17); chk_hm(hm2, m2 * 2, 23);
+    ok(fmt("%s: 3-segment small shared_host_mb gather (31744 B) across 4 ranks", name).c_str(),
+       bad_hm == 0, std::to_string(bad_hm) + " mismatches");
 }
 
 static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const char* name) {
@@ -42782,6 +43086,177 @@ static void device_phase(const Plugin& pl) {
             }
         }
         gdn_gated_norm_sliced_gate(pl);
+        if (sel("gdn_chunk_scan_gnorm_had_i8g_k128_v128_c64_bf16") ||
+            sel("gdn_chunk_scan_gnorm_had_i8g")) {
+            const char* cname = "gdn_chunk_scan_gnorm_had_i8g_k128_v128_c64_bf16";
+            const RadKernelInfo* r_fus  = find(pl, cname);
+            const RadKernelInfo* r_scan = find(pl, "gdn_chunk_scan_k128_v128_c64_bf16");
+            const RadKernelInfo* r_gn   = find(pl, "gdn_gated_rmsnorm_had_quant_i8g_h128");
+            if (!r_fus || !r_scan || !r_gn) {
+                ok(cname, false, "row absent");
+            } else {
+                auto test_one = [&](const char* tag, int64_t TT, const std::vector<int32_t>& hcu,
+                                    const char* act, bool fp16_st) {
+                    const int64_t NN = (int64_t)hcu.size() - 1;
+                    const int64_t z_stride = 4096, z_off = 2560;
+                    const uint32_t st_dt = fp16_st ? RAD_F16 : RAD_F32;
+                    const size_t st_es = fp16_st ? 2u : 4u;
+                    const float q_scale = 1.0f / std::sqrt((float)K);
+                    const double eps = 1e-6;
+
+                    uint32_t rng = 0x9e3779b9u ^ (uint32_t)(TT * 13 + NN * 7 + fp16_st * 31);
+                    auto rf = [&]() -> float {
+                        rng = rng * 1664525u + 1013904223u;
+                        return ((int32_t)(rng >> 8) / 8388608.0f - 1.0f);
+                    };
+                    std::vector<uint16_t> hq((size_t)TT * Hg * K), hk((size_t)TT * Hg * K);
+                    std::vector<uint16_t> hv((size_t)TT * H * V), hA((size_t)TT * H * chunk);
+                    std::vector<float> hg((size_t)TT * H), hbt((size_t)TT * H), hw((size_t)V);
+                    std::vector<uint16_t> hin((size_t)TT * z_stride, 0x1234);
+                    for (auto& x : hq)  x = h_to_bf16(rf() * 0.25f);
+                    for (auto& x : hk)  x = h_to_bf16(rf() * 0.25f);
+                    for (auto& x : hv)  x = h_to_bf16(rf() * 0.5f);
+                    for (auto& x : hA)  x = h_to_bf16(rf() * 0.25f);
+                    for (auto& x : hg)  x = -0.05f - 0.15f * std::fabs(rf());
+                    for (auto& x : hbt) x = 0.1f + 0.4f * std::fabs(rf());
+                    for (auto& x : hw)  x = 0.5f + std::fabs(rf());
+                    for (int64_t t = 0; t < TT; ++t)
+                        for (int64_t d = 0; d < H * V; ++d)
+                            hin[(size_t)t * z_stride + z_off + d] = h_to_bf16(rf() * 1.5f);
+
+                    const size_t st_elems = (size_t)NN * H * V * K;
+                    std::vector<uint8_t> hh0(st_elems * st_es, 0);
+                    for (size_t i = 0; i < st_elems; ++i) {
+                        const float val = rf() * 0.1f;
+                        if (fp16_st) {
+                            _Float16 f16 = (_Float16)val;
+                            std::memcpy(hh0.data() + i * 2, &f16, 2);
+                        } else {
+                            std::memcpy(hh0.data() + i * 4, &val, 4);
+                        }
+                    }
+
+                    Guarded gq = galloc(hq.size() * 2), gk = galloc(hk.size() * 2);
+                    Guarded gv = galloc(hv.size() * 2), gA = galloc(hA.size() * 2);
+                    Guarded gg = galloc(hg.size() * 4), gbt = galloc(hbt.size() * 4);
+                    Guarded gh0 = galloc(hh0.size()), gin = galloc(hin.size() * 2), gw = galloc(hw.size() * 4);
+                    Guarded gcu = galloc(hcu.size() * 4);
+                    Guarded go = galloc((size_t)TT * H * V * 2);
+                    Guarded ght0 = galloc(hh0.size()), ght1 = galloc(hh0.size());
+                    Guarded goq0 = galloc((size_t)TT * H * V), goq1 = galloc((size_t)TT * H * V);
+                    Guarded gos0 = galloc((size_t)TT * H * 4), gos1 = galloc((size_t)TT * H * 4);
+                    st_memcpy(gq.p, hq.data(), hq.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(gk.p, hk.data(), hk.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(gv.p, hv.data(), hv.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(gA.p, hA.data(), hA.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(gg.p, hg.data(), hg.size() * 4, hipMemcpyHostToDevice);
+                    st_memcpy(gbt.p, hbt.data(), hbt.size() * 4, hipMemcpyHostToDevice);
+                    st_memcpy(gh0.p, hh0.data(), hh0.size(), hipMemcpyHostToDevice);
+                    st_memcpy(gin.p, hin.data(), hin.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(gw.p, hw.data(), hw.size() * 4, hipMemcpyHostToDevice);
+                    st_memcpy(gcu.p, hcu.data(), hcu.size() * 4, hipMemcpyHostToDevice);
+                    st_memset(go.p, 0x00, (size_t)TT * H * V * 2);
+                    st_memset(ght0.p, 0x33, hh0.size());
+                    st_memset(ght1.p, 0x44, hh0.size());
+                    st_memset(goq0.p, 0xA5, (size_t)TT * H * V);
+                    st_memset(goq1.p, 0xA5, (size_t)TT * H * V);
+                    st_memset(gos0.p, 0x5A, (size_t)TT * H * 4);
+                    st_memset(gos1.p, 0x5A, (size_t)TT * H * 4);
+
+                    /* Unfused reference: scan over full cu, then gnorm_had on each sequence range. */
+                    {
+                        std::vector<RadTensor> sts = {
+                            T(gq.p, RAD_BF16, { TT, Hg, K }), T(gk.p, RAD_BF16, { TT, Hg, K }),
+                            T(gv.p, RAD_BF16, { TT, H, V }),  T(gA.p, RAD_BF16, { TT, H, chunk }),
+                            T(gg.p, RAD_F32,  { TT, H }),     T(gbt.p, RAD_F32, { TT, H }),
+                            T(gh0.p, st_dt,   { NN, H, V, K }), T(gcu.p, RAD_I32, { NN + 1 }),
+                            T(go.p, RAD_BF16, { TT, H, V }),  T(ght0.p, st_dt, { NN, H, V, K }),
+                        };
+                        std::vector<RadParam> sps = {
+                            PI("M", TT), PI("head_k", K), PI("head_v", V), PI("chunk", chunk),
+                            PF("scale", q_scale), PI("state_fp16", fp16_st ? 1 : 0),
+                        };
+                        run_case(r_scan, sts, sps);
+                        for (int64_t si = 0; si < NN; ++si) {
+                            const int64_t b = hcu[(size_t)si], e = hcu[(size_t)si + 1], len = e - b;
+                            RadTensor tz = T((uint16_t*)gin.p + (size_t)b * z_stride + z_off,
+                                             RAD_BF16, { len, H * V });
+                            tz.stride[0] = z_stride;
+                            std::vector<RadTensor> gts = {
+                                T((uint16_t*)go.p + (size_t)b * H * V, RAD_BF16, { len, H, V }),
+                                tz,
+                                T(gw.p, RAD_F32, { V }),
+                                T((uint8_t*)goq0.p + (size_t)b * H * V, RAD_I8, { len, H * V }),
+                                T((float*)gos0.p + (size_t)b * H, RAD_F32, { len, H }),
+                            };
+                            std::vector<RadParam> gps = {
+                                PI("M", len), PI("channels", V), PF("eps", eps),
+                                PS("act", act), PI("group", V),
+                            };
+                            run_case(r_gn, gts, gps);
+                        }
+                    }
+
+                    /* Fused op. */
+                    {
+                        RadTensor tz = T((uint16_t*)gin.p + z_off, RAD_BF16, { TT, H * V });
+                        tz.stride[0] = z_stride;
+                        std::vector<RadTensor> fts = {
+                            T(gq.p, RAD_BF16, { TT, Hg, K }), T(gk.p, RAD_BF16, { TT, Hg, K }),
+                            T(gv.p, RAD_BF16, { TT, H, V }),  T(gA.p, RAD_BF16, { TT, H, chunk }),
+                            T(gg.p, RAD_F32,  { TT, H }),     T(gbt.p, RAD_F32, { TT, H }),
+                            T(gh0.p, st_dt,   { NN, H, V, K }), T(gcu.p, RAD_I32, { NN + 1 }),
+                            tz, T(gw.p, RAD_F32, { V }),
+                            T(goq1.p, RAD_I8, { TT, H * V }), T(gos1.p, RAD_F32, { TT, H }),
+                            T(ght1.p, st_dt,  { NN, H, V, K }),
+                        };
+                        std::vector<RadParam> fps = {
+                            PI("M", TT), PI("head_k", K), PI("head_v", V), PI("chunk", chunk),
+                            PF("scale", q_scale), PI("state_fp16", fp16_st ? 1 : 0),
+                            PF("eps", eps), PS("act", act), PI("group", V),
+                        };
+                        run_case(r_fus, fts, fps);
+                    }
+
+                    std::vector<uint8_t> q0((size_t)TT * H * V), q1(q0.size());
+                    std::vector<uint8_t> s0((size_t)TT * H * 4), s1(s0.size());
+                    std::vector<uint8_t> t0(hh0.size()), t1(hh0.size());
+                    st_memcpy(q0.data(), goq0.p, q0.size(), hipMemcpyDeviceToHost);
+                    st_memcpy(q1.data(), goq1.p, q1.size(), hipMemcpyDeviceToHost);
+                    st_memcpy(s0.data(), gos0.p, s0.size(), hipMemcpyDeviceToHost);
+                    st_memcpy(s1.data(), gos1.p, s1.size(), hipMemcpyDeviceToHost);
+                    st_memcpy(t0.data(), ght0.p, t0.size(), hipMemcpyDeviceToHost);
+                    st_memcpy(t1.data(), ght1.p, t1.size(), hipMemcpyDeviceToHost);
+
+                    size_t dq = 0, ds = 0, dt = 0, sent_bad = 0;
+                    for (size_t i = 0; i < q0.size(); ++i) if (q0[i] != q1[i]) dq++;
+                    for (size_t i = 0; i < s0.size(); ++i) if (s0[i] != s1[i]) ds++;
+                    for (size_t i = 0; i < t0.size(); ++i) if (t0[i] != t1[i]) dt++;
+                    /* Verify bytes outside cu ranges stayed sentinel 0xA5 / 0x5A. */
+                    const int64_t b0 = hcu.front(), eN = hcu.back();
+                    for (int64_t t = 0; t < b0; ++t) {
+                        for (int64_t d = 0; d < H * V; ++d)
+                            if (q1[(size_t)t * H * V + d] != 0xA5) sent_bad++;
+                        for (int64_t d = 0; d < H * 4; ++d)
+                            if (s1[(size_t)t * H * 4 + d] != 0x5A) sent_bad++;
+                    }
+                    for (int64_t t = eN; t < TT; ++t) {
+                        for (int64_t d = 0; d < H * V; ++d)
+                            if (q1[(size_t)t * H * V + d] != 0xA5) sent_bad++;
+                        for (int64_t d = 0; d < H * 4; ++d)
+                            if (s1[(size_t)t * H * 4 + d] != 0x5A) sent_bad++;
+                    }
+                    const std::string lbl = std::string(cname) + " " + tag;
+                    const bool good = (dq == 0 && ds == 0 && dt == 0 && sent_bad == 0);
+                    ok(lbl.c_str(), good,
+                       "diff oq=" + std::to_string(dq) + " os=" + std::to_string(ds) +
+                       " ht=" + std::to_string(dt) + " sent=" + std::to_string(sent_bad));
+                };
+                test_one("T=2048 N=1 sigmoid fp32", 2048, { 0, 2048 }, "sigmoid", false);
+                test_one("T=2003 N=2 silu fp16",    2003, { 0, 997, 2003 }, "silu", true);
+                test_one("T=256 cu={13,141} sigmoid fp32", 256, { 13, 141 }, "sigmoid", false);
+            }
+        }
     }
 
     /* --- dflash conv --- */
@@ -43125,6 +43600,10 @@ static void device_phase(const Plugin& pl) {
         i8a8_numeric(pl, "gemm_i8a8_nt_m16", 64, 512, 640);
         i8a8_numeric(pl, "gemm_i8a8_tiled", 200, 256, 640);
         i8a8_numeric(pl, "gemm_i8a8_tiled", 2048, 512, 2560);
+        i8a8_scale_add_case(pl, 256, 256, 128, "sigmoid", false);
+        i8a8_scale_add_case(pl, 300, 2560, 128, "sigmoid", true);
+        i8a8_scale_add_case(pl, 2048, 2560, 128, "sigmoid", true);
+        i8a8_scale_add_case(pl, 300, 2560, 128, "none", true);
         i8a8_numeric(pl, "gemm_i8a8_rb8_tiled", 200, 256, 640, 8);
         i8a8_numeric(pl, "gemm_i8a8_rb8_tiled", 2048, 512, 2560, 8);
         i8a8_numeric(pl, "gemm_i8a8_rb8_tiled", 300, 256, 5120, 8);
@@ -43551,6 +44030,7 @@ static void device_phase(const Plugin& pl) {
         }
         qsa_qprep_case(pl);
         topk_scatter_case(pl);
+        router_gemm_topk_case(pl);
         router_gemm_fused_case(pl);
         scatter_protect_case(pl);
         moe_gather_case(pl);
