@@ -94,18 +94,9 @@ struct SlotSink {
  * lanes and stores are addressed by `m`, so the grid shape cannot change the answer. That lets the
  * fused kernels run this same code from a one-workgroup grid, byte-identically. */
 template <uint32_t MAXOWN>
-__device__ __forceinline__ void router_topk_row(
-    const uint16_t* __restrict__ lg, int32_t* __restrict__ ids, uint16_t* __restrict__ w,
-    uint32_t m, uint32_t n_expert, uint32_t top_k, uint32_t lg_ld, int norm, uint32_t lane,
-    SlotSink snk) {
-
-    const uint16_t* row = lg + (size_t)m * lg_ld;
-    uint16_t raw[MAXOWN];
-#pragma unroll
-    for (uint32_t i = 0; i < MAXOWN; ++i) {
-        const uint32_t e = lane + i * kWave;
-        raw[i] = row[e < n_expert ? e : 0u];
-    }
+__device__ __forceinline__ void router_topk_from_raw(
+    const uint16_t raw[MAXOWN], int32_t* __restrict__ ids, uint16_t* __restrict__ w,
+    uint32_t m, uint32_t n_expert, uint32_t top_k, int norm, uint32_t lane, SlotSink snk) {
     float    v[MAXOWN];
     uint32_t key[MAXOWN];    /* (order-preserving value, ~id); 0 = absent or already chosen */
 #pragma unroll
@@ -178,6 +169,22 @@ __device__ __forceinline__ void router_topk_row(
         const bool    ok = lane < nsel && e >= 0 && e < (int32_t)snk.n_local;
         snk.e[m * top_k + lane] = ok ? sort_place(e, snk.n_local, snk.prot) : -1;
     }
+}
+
+template <uint32_t MAXOWN>
+__device__ __forceinline__ void router_topk_row(
+    const uint16_t* __restrict__ lg, int32_t* __restrict__ ids, uint16_t* __restrict__ w,
+    uint32_t m, uint32_t n_expert, uint32_t top_k, uint32_t lg_ld, int norm, uint32_t lane,
+    SlotSink snk) {
+
+    const uint16_t* row = lg + (size_t)m * lg_ld;
+    uint16_t raw[MAXOWN];
+#pragma unroll
+    for (uint32_t i = 0; i < MAXOWN; ++i) {
+        const uint32_t e = lane + i * kWave;
+        raw[i] = row[e < n_expert ? e : 0u];
+    }
+    router_topk_from_raw<MAXOWN>(raw, ids, w, m, n_expert, top_k, norm, lane, snk);
 }
 
 /* The block's wave count for a one-workgroup fused form: a wave per row, rounded to a power of two

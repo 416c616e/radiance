@@ -1116,6 +1116,32 @@ extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
             if (i < j && op_a[i] < op_a[j] + 4 * nb_a[j] && op_a[j] < op_a[i] + 4 * nb_a[i])
                 return R2D_NO(RAD_E_INVAL);
         }
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
+                             tot_bytes <= in->host_slot_bytes;
+    if (use_host_mb) {
+        R2dArCfg cfgv;
+        r2d_cfg_ar(a, &cfgv);
+        const long words16 = tot_bytes / 16;
+        int nb = cfgv.nblocks > 0 ? cfgv.nblocks : 4;
+        int nt = cfgv.nthreads > 0 ? cfgv.nthreads : 512;
+        if (r2d_pgeti_or(a->p, a->n_p, "nblocks", 0) <= 0) {
+            if (words16 <= 512) {
+                nb = 1;
+                nt = (words16 <= 64) ? 256 : 512;
+            } else if (nb > 4) {
+                nb = 4;
+            }
+        }
+        if (nt > 512) nt = 512;
+        R2D_TRY("ar_gather_pack_4rank_host_mb",
+            r2d_ar_gather_pack_4rank_host_mb(
+                in->peer_scratch_host[0], in->peer_scratch_host[1], in->peer_scratch_host[2],
+                in->peer_flags_host[0], in->peer_flags_host[1], in->peer_flags_host[2],
+                in->my_scratch_host, in->my_flags_host, in->my_seq_host, in->host_slot16,
+                nseg, inp_ptrs, out_ptrs, nbytes_arr, in->rank, (long)(uintptr_t)s,
+                nb, nt, cfgv.drain, /*acq=*/2, cfgv.pub));
+        return RAD_OK;
+    }
     if (tot_bytes / 16 > in->slot16) return R2D_NO(RAD_E_SCRATCH);
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     R2dArCfg cfgv;
@@ -1146,6 +1172,16 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
     const long n = (long)r2d_numel(x);
     if (n <= 0 || (n % 256) != 0 || (long)r2d_numel(y) != n / 4) return R2D_NO(RAD_E_SHAPE);
     if (n > in->max_numel) return R2D_NO(RAD_E_SHAPE);
+    const long col_off   = (long)r2d_pgeti_or(a->p, a->n_p, "col_off", 0);
+    const long col_n     = (long)r2d_pgeti_or(a->p, a->n_p, "col_n", 0);
+    const long row_pitch = (long)r2d_pgeti_or(a->p, a->n_p, "row_pitch", 0);
+    if (col_off != 0 || col_n != 0 || row_pitch != 0) {
+        if (row_pitch <= 0 || col_n <= 0 || col_off < 0 ||
+            col_n > row_pitch || col_off > row_pitch - col_n ||
+            (row_pitch % 64) != 0 || (col_off % 64) != 0 || (col_n % 64) != 0 ||
+            (n % (4L * row_pitch)) != 0)
+            return R2D_NO(RAD_E_SHAPE);
+    }
     if (!r2d_aligned(x->data, 16) || !r2d_aligned(y->data, 16)) return R2D_NO(RAD_E_ALIGN);
     const uintptr_t xp = (uintptr_t)x->data;
     const uintptr_t yp = (uintptr_t)y->data;
@@ -1162,7 +1198,8 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
             in->peer_scratch_coarse[2], in->peer_flags[0], in->peer_flags[1],
             in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
             in->slot16, r2d_addr(x), r2d_addr(y), n, in->rank,
-            (long)(uintptr_t)s, nb, gate, gate ? in->gate_ctr : 0L));
+            (long)(uintptr_t)s, nb, gate, gate ? in->gate_ctr : 0L,
+            col_off, col_n, row_pitch));
     return gate ? RAD_LINK_ENDED : RAD_OK;
 }
 

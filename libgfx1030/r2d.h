@@ -510,13 +510,20 @@ void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
                                          long my_scratch, long my_flags, long seq_ctrs,
                                          long slot_stride16, long inp, long out, long n_elem,
                                          long rank, long stream, long nblocks,
-                                         long gate, long gate_ctr);
+                                         long gate, long gate_ctr,
+                                         long col_off = 0, long col_n = 0, long row_pitch = 0);
 extern "C" void r2d_ar_gather_pack_4rank_coarse(
     long peer_scratch0, long peer_scratch1, long peer_scratch2,
     long peer_flags0, long peer_flags1, long peer_flags2, long my_scratch,
     long my_flags, long seq_ctrs, long slot_stride16,
     int nseg, const long* inp_ptrs, const long* out_ptrs, const long* nbytes_arr,
     long rank, long stream, long nblocks, long gate);
+extern "C" void r2d_ar_gather_pack_4rank_host_mb(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2, long my_scratch,
+    long my_flags, long seq_ctrs, long slot_stride16,
+    int nseg, const long* inp_ptrs, const long* out_ptrs, const long* nbytes_arr,
+    long rank, long stream, long nblocks, long nthreads, long drain, long acq, long pub);
 void r2d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                 long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                 long peer_scratch6, long peer_flags0, long peer_flags1,
