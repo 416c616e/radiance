@@ -4557,7 +4557,8 @@ static void moe_gather_case(const Plugin& pl) {
         {   40, 2560, 10, "sigmoid", false },   /* a decode step: the self-scan form */
         {  100,  512, 20, "sigmoid", false },   /* top_k past the wide form's registers */
         {  100,  260, 10, nullptr,   false },   /* a width sixteen-byte pieces do not tile */
-        {  115, 2560, 10, nullptr,   true  },   /* TP8 c=2 geometry: gather_wide without shared arm */
+        {  113, 2560, 10, nullptr,   true  },   /* TP8 c=2 geometry (PR #109): gather_wide without shared arm */
+        {  115, 2560, 10, nullptr,   true  },   /* TP8 c=2 geometry (PR #93): gather_wide without shared arm */
         { 2048, 2560, 10, "sigmoid", true  },   /* Qwen3.8-Flash-Next's chunk, timed */
     };
     for (const MoeGatherShape& sh : kSh) moe_gather_at(pl, r, sh);
