@@ -1843,7 +1843,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * arena packer alias w.inv_strip onto blk.%d.moe_prot_gu / moe_prot_ff on the first layer
      * that touches it (e.g. TP8 rank 7). */
     const bool want_strip_dn =
-        !act_bf16() && w.edn_strip && w.inv_strip && !separate_fp32_combine &&
+        w.edn_strip && w.inv_strip && !separate_fp32_combine &&
         !c.cyclic6 && !c.calib && ncls == 4 && cohorts.size() == 1 &&
         !src.experts_down_bias && g.n_embd == kDnStrips * kDnStripW &&
         rad_op_declared(b, "moe_scatter_inv") && rad_op_declared(b, "moe_gather_inv_strip") &&
@@ -2364,35 +2364,31 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         co.op[1] = rw(b, h, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff}, {w.edn});
     }
     op_dn = cohorts.empty() ? 0 : cohorts[0].op[1];
-    if (w.edn_strip && w.inv_strip && !c.cyclic6 && ncls == 4 && cohorts.size() == 1 &&
-        !src.experts_down_bias && !c.calib &&
-        g.n_embd == kDnStrips * kDnStripW && rad_op_declared(b, "moe_gather_inv_strip")) {
+    if (want_strip_dn && op_scatter_strip) {
         const Cohort& co = cohorts[0];
         const char* const dn_dt = edtype_of(co, 1);
-        if (dn_dt && !std::strcmp(dn_dt, "w4nl64a8i8h")) {
-            const std::vector<rad_weight> tab = tables(co, w_dn, w_dns);
-            bool all_ok = true;
-            for (int s = 0; s < kDnStrips && all_ok; ++s) {
-                RadParam p4s[18] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
-                                     RAD_INT("K", wq[0]), RAD_INT("n_expert", co.len),
-                                     RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
-                                     RAD_STR("a_order", "sorted"), RAD_STR("dtype", dn_dt),
-                                     RAD_INT("N_1", g.n_embd), RAD_INT("K_1", wq[1]),
-                                     RAD_INT("N_2", g.n_embd), RAD_INT("K_2", wq[2]),
-                                     RAD_INT("N_3", g.n_embd), RAD_INT("K_3", wq[3]),
-                                     RAD_INT("parts", 1), RAD_INT("a_group", dn_g),
-                                     RAD_INT("col_off", s * kDnStripW),
-                                     RAD_INT("col_n", kDnStripW) };
-                std::vector<RadParam> ps(p4s, p4s + 18);
-                if (rad_deterministic_on()) ps.push_back(RAD_INT("dot_wide", 1));
-                rad_op hd = rad_decl_op_optional(b, "moe_gemm_q_mod4", ps.data(), (int)ps.size(),
-                                                 tab.data(), (int)tab.size());
-                if (hd) op_dn_strip[s] = rw(b, hd, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff},
-                                            {w.edn_strip});
-                all_ok = (op_dn_strip[s] != 0);
-            }
-            dn_strip_ok = all_ok;
+        const std::vector<rad_weight> tab = tables(co, w_dn, w_dns);
+        bool all_ok = true;
+        for (int s = 0; s < kDnStrips && all_ok; ++s) {
+            RadParam p4s[18] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
+                                 RAD_INT("K", wq[0]), RAD_INT("n_expert", co.len),
+                                 RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
+                                 RAD_STR("a_order", "sorted"), RAD_STR("dtype", dn_dt),
+                                 RAD_INT("N_1", g.n_embd), RAD_INT("K_1", wq[1]),
+                                 RAD_INT("N_2", g.n_embd), RAD_INT("K_2", wq[2]),
+                                 RAD_INT("N_3", g.n_embd), RAD_INT("K_3", wq[3]),
+                                 RAD_INT("parts", 1), RAD_INT("a_group", dn_g),
+                                 RAD_INT("col_off", s * kDnStripW),
+                                 RAD_INT("col_n", kDnStripW) };
+            std::vector<RadParam> ps(p4s, p4s + 18);
+            if (rad_deterministic_on()) ps.push_back(RAD_INT("dot_wide", 1));
+            rad_op hd = rad_decl_op_optional(b, "moe_gemm_q_mod4", ps.data(), (int)ps.size(),
+                                             tab.data(), (int)tab.size());
+            if (hd) op_dn_strip[s] = rw(b, hd, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff},
+                                        {w.edn_strip});
+            all_ok = (op_dn_strip[s] != 0);
         }
+        dn_strip_ok = all_ok;
     }
     /* ---- The protected experts' own GEMM pair. Their weights belong to the layer group, not to
      * expert slots: each container expert unit has a fixed size and these are four times larger, so
