@@ -152,13 +152,14 @@ jobs:
           build-args: |
             GPU_TARGETS=${{ vars.RADIANCE_GPU_TARGETS || 'gfx1030' }}
             JOBS=${{ vars.RADIANCE_MAX_JOBS || vars.VLLM_RDNA_MAX_JOBS || '4' }}
+            TEST_JOBS=${{ vars.RADIANCE_TEST_JOBS || '6' }}
             TEST_CPU_BUDGET_SCALE=${{ vars.RADIANCE_TEST_CPU_BUDGET_SCALE || '5' }}
             TEST_EXCLUDE=${{ vars.RADIANCE_TEST_EXCLUDE || '' }}
             VERSION=${{ steps.metadata.outputs.version }}
             REVISION=${{ steps.metadata.outputs.short_commit }}
             IMAGE_TAG=${{ steps.metadata.outputs.image_tag }}
-          cache-from: type=gha,scope=radiance-rocm10.2.0
-          cache-to: type=gha,mode=max,scope=radiance-rocm10.2.0,ignore-error=true
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-rocm${{ env.ROCM_VERSION }}
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-rocm${{ env.ROCM_VERSION }},mode=max,image-manipulation=true,ignore-error=true
 
       - name: Build and push nightly image by digest
         id: build-nightly
@@ -176,13 +177,14 @@ jobs:
           build-args: |
             GPU_TARGETS=${{ vars.RADIANCE_GPU_TARGETS || 'gfx1030' }}
             JOBS=${{ vars.RADIANCE_MAX_JOBS || vars.VLLM_RDNA_MAX_JOBS || '4' }}
+            TEST_JOBS=${{ vars.RADIANCE_TEST_JOBS || '6' }}
             TEST_CPU_BUDGET_SCALE=${{ vars.RADIANCE_TEST_CPU_BUDGET_SCALE || '5' }}
             TEST_EXCLUDE=${{ vars.RADIANCE_TEST_EXCLUDE || '' }}
             VERSION=${{ steps.metadata.outputs.version }}
             REVISION=${{ steps.metadata.outputs.short_commit }}
             IMAGE_TAG=${{ steps.metadata.outputs.image_tag }}
-          cache-from: type=gha,scope=radiance-rocm10.2.0
-          cache-to: type=gha,mode=max,scope=radiance-rocm10.2.0,ignore-error=true
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-rocm${{ env.ROCM_VERSION }}
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-rocm${{ env.ROCM_VERSION }},mode=max,image-manipulation=true,ignore-error=true
 
   promote-nightly:
     needs: build
