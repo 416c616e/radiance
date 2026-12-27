@@ -48,6 +48,14 @@ jobs:
           echo "::add-mask::$token"
           echo "token=$token" >> "$GITHUB_OUTPUT"
 
+      # Self-hosted runners install node/npm system-wide, so a global
+      # `npm install -g` (done by the OCR action) hits EACCES on /usr/lib.
+      # Give npm a runner-owned prefix and put it on PATH for later steps.
+      - name: Prepare npm global prefix
+        run: |
+          echo "NPM_CONFIG_PREFIX=$HOME/.npm-global" >> "$GITHUB_ENV"
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+
       - name: OpenCodeReview
         uses: alibaba/open-code-review@6678704e617c22fdfd339dddf45b8a8d2fe8e99e # v1.15.3
         with:
