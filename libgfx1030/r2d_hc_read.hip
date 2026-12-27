@@ -3621,8 +3621,7 @@ __device__ __forceinline__ float hcf_qperm(float v) {
 template <int MR, class CH = R2dUnchained>
 __global__ __launch_bounds__(128)
 void hcf_up_dec1_kernel(
-    const float* __restrict__ P, long pslice, int pw, int ns,
-    const uint8_t* __restrict__ up, long uld,
+    const uint16_t* __restrict__ Dd, const uint8_t* __restrict__ up, long uld,
     uint16_t* __restrict__ out_sg, int HN) {
     if constexpr (CH::on) r2d_chain_wait();
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
@@ -3635,14 +3634,14 @@ void hcf_up_dec1_kernel(
     const float ws2 = hcf_qperm<0xAA>(my_sc);
     const float ws3 = hcf_qperm<0xFF>(my_sc);
 
-    /* Overlap first W_up GDDR6 fetch with folded dsum reduction + sDd LDS staging barrier. */
+    __shared__ __align__(16) uint16_t sDd[MR * 320];
+    constexpr int kDdVecs = (MR * 320) / 8;
+    for (int idx = tid; idx < kDdVecs; idx += 128)
+        ((uint4*)sDd)[idx] = ((const uint4*)Dd)[idx];
+    /* Overlap first W_up GDDR6 fetch with sDd LDS staging barrier when MR <= 8 (high occupancy). */
     r2d_u32x4 cur_v{};
     if constexpr (MR <= 8)
         cur_v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + sublane * 16));
-    __shared__ __align__(16) uint16_t sDd[MR * 320];
-#pragma unroll 1
-    for (int m = 0; m < MR; ++m)
-        hcf_dsum_dec1_to_sdd(P, pslice, pw, ns, m, sDd, tid);
     __syncthreads();
 
     float acc[MR];
@@ -4269,7 +4268,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                     if (hipGetDevice(&cur_dev) == hipSuccess) {
                         size_t free_b = 0, tot_b = 0;
                         if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
-                            free_b >= alloc_bytes + (128ull << 20)) {
+                            free_b >= alloc_bytes + (256ull << 20)) {
                             uint8_t* ptr = nullptr;
                             if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
                                 int8_t* wup_q = (int8_t*)(ptr + o_wup_q);
@@ -4314,9 +4313,9 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                         } else {
                             static bool warned = false;
                             if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
-                                std::fprintf(stderr, "r2d_hc_read: HcWCache starved on dev %d (free=%.1f MiB, need=%.1f MiB)\n",
+                                std::fprintf(stderr, "r2d_hc_read: HcWCache headroom guard on dev %d (free=%.1f MiB, need=%.1f MiB); using scratch decode\n",
                                              cur_dev, (double)free_b / (1024*1024),
-                                             (double)(alloc_bytes + (128ull << 20)) / (1024*1024));
+                                             (double)(alloc_bytes + (256ull << 20)) / (1024*1024));
                         }
                     }
                 }
@@ -4638,8 +4637,10 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
             break;                                                                                 \
         }                                                                                          \
     }                                                                                              \
+    hcf_dsum_dec1_kernel<MR_, CH><<<dim3((unsigned)rows), 128, 0, st>>>(P, pslice, pw, S, Dd);     \
+    if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
     hcf_up_dec1_kernel<MR_, CH><<<dim3((unsigned)(HN / 32)), 128, 0, st>>>(                        \
-        P, pslice, pw, S, upp, uld, Sg, (int)HN);                                                  \
+        Dd, upp, uld, Sg, (int)HN);                                                                \
     if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
     hcf_mix_quant_dec1_kernel<CH><<<dim3((unsigned)(n / 128), (unsigned)rows), 32, 0, st>>>(       \
         Sg, Nf, xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow,                             \
