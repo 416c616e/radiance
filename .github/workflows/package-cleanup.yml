@@ -25,7 +25,7 @@ concurrency:
 jobs:
   prune:
     if: github.repository == 'opengfx1030/radiance'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RADIANCE_RUNNER }}
     permissions:
       contents: read
       packages: write
