@@ -24,6 +24,7 @@
 #include "r2d.h"
 #include "r2d_ar_shards.h"
 #include "r2d_ar_links.h"
+#include "r2d_ar_wide.h"
 #include "r2d_chain.h"
 
 #include <condition_variable>
@@ -564,7 +565,8 @@ void release(ArInst* in) {
 
 /* ------------------------------------------------------------------ init / fini */
 
-static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, void** out) {
+static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, void** out,
+                   bool need_coarse = false) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
 
@@ -577,8 +579,13 @@ static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, vo
     const int dt = r2d_ar_dtype_code(r2d_pgets(p, n_p, "dtype"));
     if (dt < 0) return RAD_E_DTYPE;
 
-    const long long numel = pgeti_hi(p, n_p, "numel", 0);
+    long long numel = pgeti_hi(p, n_p, "numel", 0);
     if (numel <= 0) return RAD_E_INVAL;
+    if (need_coarse && !host && world == 4) {
+        const long long es = r2d_ar_esize(dt);
+        const long long min_n = (131072LL + es - 1) / es;
+        if (numel < min_n) numel = min_n;
+    }
 
     ArInst* in = nullptr;
     int rc = acquire(CacheKey{ rank, world, dt, numel, host }, &in);
@@ -594,6 +601,9 @@ extern "C" void r2d_ar8_test_settings(const R2dAr8Settings* s) {
 
 extern "C" int r2d_rad_ar_init(const RadParam* p, int n_p, int rank, int world, void** out) {
     return ar_init(p, n_p, rank, world, 0, out);
+}
+extern "C" int r2d_rad_ar_coarse_init(const RadParam* p, int n_p, int rank, int world, void** out) {
+    return ar_init(p, n_p, rank, world, 0, out, true);
 }
 extern "C" int r2d_rad_ar_host_init(const RadParam* p, int n_p, int rank, int world, void** out) {
     return ar_init(p, n_p, rank, world, 1, out);
@@ -695,6 +705,31 @@ extern "C" int r2d_rad_ar_mhc_wide_host_init(const RadParam* p, int n_p, int ran
 extern "C" void r2d_rad_ar_fini(void* instance) {
     /* One fini per successful init; the instance is shared, so the last release frees it. */
     release((ArInst*)instance);
+}
+
+extern "C" int r2d_ar_hc_wide_info(void* instance, R2dArHcWideInfo* out) {
+    const ArInst* in = static_cast<const ArInst*>(instance);
+    if (!in || !out || in->world != 4) return RAD_E_INVAL;
+    for (int i = 0; i < 3; ++i) {
+        out->peer_scratch[i] = in->peer_scratch[i];
+        out->peer_flags[i] = in->peer_flags[i];
+        out->peer_scratch_host[i] = in->peer_scratch_host[i];
+        out->peer_flags_host[i] = in->peer_flags_host[i];
+    }
+    out->my_scratch = in->my_scratch;
+    out->my_flags = in->my_flags;
+    out->my_seq = in->my_seq;
+    out->gate_ctr = in->gate_ctr;
+    out->slot16 = in->slot16;
+    out->my_scratch_host = in->my_scratch_host;
+    out->my_flags_host = in->my_flags_host;
+    out->my_seq_host = in->my_seq_host;
+    out->host_slot_bytes = in->host_slot_bytes;
+    out->host_slot16 = in->host_slot16;
+    out->rank = in->rank;
+    out->host = in->host;
+    out->shared_host_mb = in->shared_host_mb;
+    return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ launch helpers */
@@ -962,8 +997,20 @@ extern "C" int r2d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
                 (long)(uintptr_t)s, nb, early, (long)dpitch, (long)spitch));
         return early ? RAD_LINK_ENDED : RAD_OK;
     }
-    const bool use_host_mb = in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
                              (long long)c.numel * in->esize <= in->host_slot_bytes;
+    int nb = c.nblocks;
+    int nt = c.nthreads;
+    if (use_host_mb && r2d_pgeti_or(a->p, a->n_p, "nblocks", 0) <= 0) {
+        const long words16 = (long)c.numel * in->esize / 16;
+        if (words16 <= 512) {
+            nb = 1;
+            nt = (words16 <= 64) ? 256 : 512;
+        } else if (nb > 4) {
+            nb = 4;
+        }
+    }
+    const long early_mb = (in->host || use_host_mb) ? 0L : gate;
     R2D_TRY("ar_gather_4rank",
         r2d_ar_gather_4rank(use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
                             use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
@@ -976,19 +1023,21 @@ extern "C" int r2d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
                             use_host_mb ? in->my_seq_host : in->my_seq,
                             use_host_mb ? in->host_slot16 : in->slot16,
                             c.inp, c.out, c.numel, in->dtype, in->rank, (long)row,
-                            (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq, c.pub,
-                            early, early ? in->gate_ctr : 0L, (long)dpitch, (long)spitch,
+                            (long)(uintptr_t)s, nb, nt, c.drain, use_host_mb ? 2 : c.acq, c.pub,
+                            early_mb, early_mb ? in->gate_ctr : 0L, (long)dpitch, (long)spitch,
                             chain));
-    return early ? RAD_LINK_ENDED : RAD_OK;
+    return early_mb ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
+    if (!a) return R2D_NO(RAD_E_INVAL);
     const int nseg = (int)r2d_pgeti_or(a->p, a->n_p, "n_seg", 0);
     if (nseg < 1 || nseg > 6) return R2D_NO(RAD_E_INVAL);
-    const ArInst* in = static_cast<const ArInst*>(a ? a->instance : nullptr);
+    const ArInst* in = static_cast<const ArInst*>(a->instance);
     if (!in || in->world != 4 || in->host || in->my_scratch_coarse == 0)
         return R2D_NO(RAD_E_STATE);
     long inp_ptrs[6]{}, out_ptrs[6]{}, nbytes_arr[6]{};
+    uintptr_t ip_a[6]{}, op_a[6]{}, nb_a[6]{};
     long tot_bytes = 0;
     for (int k = 0; k < nseg; ++k) {
         const RadTensor* xi = r2d_opt(a, 2 * k);
@@ -999,10 +1048,51 @@ extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
         const long nb_out = (long)rad_dtype_bytes(yi->dtype, r2d_numel(yi));
         if (nb_in <= 0 || (nb_in % 16) != 0 || nb_out != 4L * nb_in) return R2D_NO(RAD_E_SHAPE);
         if (!r2d_aligned(xi->data, 16) || !r2d_aligned(yi->data, 16)) return R2D_NO(RAD_E_ALIGN);
+        const uintptr_t ip = (uintptr_t)xi->data;
+        const uintptr_t op = (uintptr_t)yi->data;
+        const bool self_in_place = (op + (uintptr_t)in->rank * (uintptr_t)nb_in == ip);
+        if (!self_in_place && ip < op + (uintptr_t)nb_out && op < ip + (uintptr_t)nb_in)
+            return R2D_NO(RAD_E_INVAL);
+        ip_a[k]       = ip;
+        op_a[k]       = op;
+        nb_a[k]       = (uintptr_t)nb_in;
         inp_ptrs[k]   = r2d_addr(xi);
         out_ptrs[k]   = r2d_addr(yi);
         nbytes_arr[k] = nb_in;
         tot_bytes    += nb_in;
+    }
+    for (int i = 0; i < nseg; ++i)
+        for (int j = 0; j < nseg; ++j) {
+            if (i != j && ip_a[j] < op_a[i] + 4 * nb_a[i] && op_a[i] < ip_a[j] + nb_a[j])
+                return R2D_NO(RAD_E_INVAL);
+            if (i < j && op_a[i] < op_a[j] + 4 * nb_a[j] && op_a[j] < op_a[i] + 4 * nb_a[i])
+                return R2D_NO(RAD_E_INVAL);
+        }
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
+                             tot_bytes <= in->host_slot_bytes;
+    if (use_host_mb) {
+        R2dArCfg cfgv;
+        r2d_cfg_ar(a, &cfgv);
+        const long words16 = tot_bytes / 16;
+        int nb = cfgv.nblocks > 0 ? cfgv.nblocks : 4;
+        int nt = cfgv.nthreads > 0 ? cfgv.nthreads : 512;
+        if (r2d_pgeti_or(a->p, a->n_p, "nblocks", 0) <= 0) {
+            if (words16 <= 512) {
+                nb = 1;
+                nt = (words16 <= 64) ? 256 : 512;
+            } else if (nb > 4) {
+                nb = 4;
+            }
+        }
+        if (nt > 512) nt = 512;
+        R2D_TRY("ar_gather_pack_4rank_host_mb",
+            r2d_ar_gather_pack_4rank_host_mb(
+                in->peer_scratch_host[0], in->peer_scratch_host[1], in->peer_scratch_host[2],
+                in->peer_flags_host[0], in->peer_flags_host[1], in->peer_flags_host[2],
+                in->my_scratch_host, in->my_flags_host, in->my_seq_host, in->host_slot16,
+                nseg, inp_ptrs, out_ptrs, nbytes_arr, in->rank, (long)(uintptr_t)s,
+                nb, nt, cfgv.drain, /*acq=*/2, cfgv.pub));
+        return RAD_OK;
     }
     if (tot_bytes / 16 > in->slot16) return R2D_NO(RAD_E_SCRATCH);
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
@@ -1033,7 +1123,22 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
     if (!r2d_contig(x) || !r2d_contig(y)) return R2D_NO(RAD_E_STRIDE);
     const long n = (long)r2d_numel(x);
     if (n <= 0 || (n % 256) != 0 || (long)r2d_numel(y) != n / 4) return R2D_NO(RAD_E_SHAPE);
+    if (n > in->max_numel) return R2D_NO(RAD_E_SHAPE);
+    const long col_off   = (long)r2d_pgeti_or(a->p, a->n_p, "col_off", 0);
+    const long col_n     = (long)r2d_pgeti_or(a->p, a->n_p, "col_n", 0);
+    const long row_pitch = (long)r2d_pgeti_or(a->p, a->n_p, "row_pitch", 0);
+    if (col_off != 0 || col_n != 0 || row_pitch != 0) {
+        if (row_pitch <= 0 || col_n <= 0 || col_off < 0 ||
+            col_n > row_pitch || col_off > row_pitch - col_n ||
+            (row_pitch % 64) != 0 || (col_off % 64) != 0 || (col_n % 64) != 0 ||
+            (n % (4L * row_pitch)) != 0)
+            return R2D_NO(RAD_E_SHAPE);
+    }
     if (!r2d_aligned(x->data, 16) || !r2d_aligned(y->data, 16)) return R2D_NO(RAD_E_ALIGN);
+    const uintptr_t xp = (uintptr_t)x->data;
+    const uintptr_t yp = (uintptr_t)y->data;
+    if (xp < yp + (uintptr_t)(n / 4) * 2 && yp < xp + (uintptr_t)n * 2)
+        return R2D_NO(RAD_E_INVAL);
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     R2dArCfg cfgv;
     r2d_cfg_ar(a, &cfgv);
@@ -1045,7 +1150,8 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
             in->peer_scratch_coarse[2], in->peer_flags[0], in->peer_flags[1],
             in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
             in->slot16, r2d_addr(x), r2d_addr(y), n, in->rank,
-            (long)(uintptr_t)s, nb, gate, gate ? in->gate_ctr : 0L));
+            (long)(uintptr_t)s, nb, gate, gate ? in->gate_ctr : 0L,
+            col_off, col_n, row_pitch));
     return gate ? RAD_LINK_ENDED : RAD_OK;
 }
 
@@ -1283,9 +1389,17 @@ extern "C" int r2d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
     const bool use_host = in->shared_host_mb && in->my_scratch_host != 0 &&
                           msg_bytes <= in->host_slot_bytes;
     int nb = c.nblocks;
+    int nt = c.nthreads;
     if (use_host && in->shared_host_mb &&
-        r2d_pgeti_or(a->p, a->n_p, "nblocks", 0) <= 0 && nb > 4)
-        nb = 4;
+        r2d_pgeti_or(a->p, a->n_p, "nblocks", 0) <= 0) {
+        if (words16 <= 512) {
+            nb = 2;
+            nt = 256;
+        } else if (nb > 4) {
+            nb = 4;
+        }
+        if (in->max_blocks > 0 && nb > in->max_blocks) nb = in->max_blocks;
+    }
     const long gate = link_gate(a), early = (in->host || use_host) ? 0L : gate;
     R2D_TRY("ar_oneshot_4rank_exact",
         r2d_ar_oneshot_4rank_exact(
@@ -1300,7 +1414,7 @@ extern "C" int r2d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
             use_host ? in->my_seq_host : in->my_seq,
             use_host ? in->host_slot16 : in->slot16,
             c.inp, c.out, c.numel, in->dtype, in->rank,
-            (long)(uintptr_t)s, nb, c.nthreads, c.drain, c.acq,
+            (long)(uintptr_t)s, nb, nt, c.drain, use_host ? 2 : c.acq,
             c.pub, early, early ? in->gate_ctr : 0L,
             r2d_geti_or(a, "chain", 0)));
     return early ? RAD_LINK_ENDED : RAD_OK;
@@ -1630,6 +1744,7 @@ extern "C" int r2d_rad_ar_ln_had_quant_i8(const RadArgs* a, RadStream s) {
 
     R2dArCfg cfgv;
     r2d_cfg_ar(a, &cfgv);
+    const int overlap = r2d_geti_or(a, "overlap", 0) != 0 ? 1 : 0;
     int nthreads = cfgv.nthreads;
     if (nthreads != 128 && nthreads != 256 && nthreads != 512 && nthreads != 1024)
         return RAD_E_INVAL;
@@ -1638,6 +1753,7 @@ extern "C" int r2d_rad_ar_ln_had_quant_i8(const RadArgs* a, RadStream s) {
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(M * K * 2 / 16, in->max_blocks);
     if (nblocks > (int)M) nblocks = (int)M;
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;   // a tuned count under R2D_AR_MAX_BLOCKS too
+    if (overlap && cfgv.nblocks <= 0 && M > 64 && nblocks > 8) nblocks = 8;
     /* LDS floor on the block count. The compressed wire stages every row a block owns, so a count
      * chosen for the push alone can exceed LDS (at K = 5120, more than two rows per block). Raise
      * the count to the kernel's floor; refuse shapes no count within the flag capacity serves.
@@ -1754,11 +1870,13 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
      * Block count changes no bytes: a block owns whole rows, the wire's 512-element chunk tiles a
      * row, and every reduction closes over one row. A tuned `nblocks` may name a smaller count; the
      * entry point refuses one whose LDS does not fit. The caps bound the flag array. */
+    const int overlap = r2d_geti_or(a, "overlap", 0) != 0 ? 1 : 0;
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
     if (nblocks > (int)M) nblocks = (int)M;
     constexpr int kNbCap = 256;
     if (nblocks > kNbCap) nblocks = kNbCap;
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    if (overlap && cfgv.nblocks <= 0 && M > 64 && nblocks > 8) nblocks = 8;
     if (nblocks < 1) nblocks = 1;
 
     const int e = hi8
@@ -2091,6 +2209,11 @@ extern "C" int r2d_rad_ar_gather_hc_write_4rank(const RadArgs* a, RadStream s) {
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     const bool use_host = !in->host && in->my_scratch_host != 0 &&
                           (long)(g.M * g.n * 2) <= in->host_slot_bytes;
+    int nt = cfgv.nthreads;
+    if (use_host && cfgv.nblocks <= 0 && words16 <= 512) {
+        nblocks = 1;
+        nt = 512;
+    }
     const long gate = link_gate(a), early = (in->host || use_host) ? 0L : gate;
     R2dChainScope cs(r2d_geti_or(a, "chain", 0) != 0 && g.M <= 64);
 
@@ -2110,7 +2233,8 @@ extern "C" int r2d_rad_ar_gather_hc_write_4rank(const RadArgs* a, RadStream s) {
             (long)g.irow, (long)g.hrow, r2d_addr(g.ye), r2d_addr(g.ew), r2d_addr(g.so),
             g.sh ? r2d_addr(g.sh) : 0L, g.sh ? r2d_addr(g.sg) : 0L, (long)g.ye_ld,
             (long)g.ew_ld, (long)g.sh_ld, (long)g.sg_ld, (long)g.top_k, (long)g.sig,
-            (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq,
+            (long)in->rank, (long)(uintptr_t)s, nblocks, nt, cfgv.drain,
+            use_host ? 2 : cfgv.acq,
             cfgv.pub, g.has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
             early ? in->gate_ctr : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
@@ -2234,6 +2358,11 @@ extern "C" int r2d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
      * handshake are local VRAM traffic, so the kernel ends the hold once the pushes land. */
     const bool use_host = !in->host && in->my_scratch_host != 0 &&
                           (long)(w.M * w.n * 2) <= in->host_slot_bytes;
+    int nt = cfgv.nthreads;
+    if (use_host && cfgv.nblocks <= 0 && words16 <= 512) {
+        nblocks = 1;
+        nt = 512;
+    }
     const long gate = link_gate(a), early = (in->host || use_host) ? 0L : gate;
     R2dChainScope cs(r2d_geti_or(a, "chain", 0) != 0 && w.M <= 64);
 
@@ -2251,8 +2380,8 @@ extern "C" int r2d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
             use_host ? in->host_slot16 : in->slot16,
                               r2d_addr(w.y), r2d_addr(w.inj), r2d_addr(w.h),
                               (long)w.M, (long)w.n, (long)w.hc, (long)w.irow, (long)w.hrow,
-                              (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
-                              cfgv.drain, cfgv.acq, cfgv.pub, early,
+                              (long)in->rank, (long)(uintptr_t)s, nblocks, nt,
+                              cfgv.drain, use_host ? 2 : cfgv.acq, cfgv.pub, early,
                               early ? in->gate_ctr : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
@@ -2412,9 +2541,17 @@ extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
     const int tail_nbt = mhc_tail_nbt(a, cfgv, in, rows, n);
-    const bool use_host_mb = in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+    /* Payload-aware transport: a peer (device.p2p == 1) world-4 instance owns the same shared
+     * pinned-host mailbox as the host instance (ar_setup sets shared_host_mb and rank 0's
+     * sc_h/fl_h). A small decode-band message uses that mailbox; a prefill-sized one stays on the
+     * peer scratch once it no longer fits host_slot_bytes. Pure function of the message and the
+     * instance geometry, so every rank takes the same branch; the fold is unchanged. */
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
                              in->world == 4 && tail_nbt == 0 &&
                              rows * n * 2 <= in->host_slot_bytes;
+    /* Through the host mailbox the fold reads the peers' bytes across the link, so the launch
+     * keeps the link hold and the engine releases it behind the launch (as the one-shot does). */
+    const long early_x = use_host_mb ? 0L : early;
 #define R2D_AMP_REST                                                                               \
         (use_host_mb ? in->my_scratch_host : in->my_scratch),                                      \
         (use_host_mb ? in->my_flags_host : in->my_flags),                                          \
@@ -2426,8 +2563,8 @@ extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
         w.dtype == RAD_F32 ? 1 : 0, r2d_addr(&y), (long)y_ld,                                      \
         (int)rows, (int)n, (int)hc, (float)r2d_getf(a, "eps", 1e-6),                              \
         (float)r2d_getf(a, "wadd", 0.0), (float)r2d_getf(a, "mult", 1.0),                          \
-        (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, cfgv.pub, early,         \
-        early ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain
+        (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, cfgv.pub, early_x,       \
+        early_x ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain
     const int e = in->world == 3
         ? r2d_ar_mhc_pcn_3rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_flags[0],
                                in->peer_flags[1], R2D_AMP_REST)
@@ -2440,7 +2577,7 @@ extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
                                R2D_AMP_REST);
 #undef R2D_AMP_REST
     if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
-    return early ? RAD_LINK_ENDED : RAD_OK;
+    return early_x ? RAD_LINK_ENDED : RAD_OK;
 }
 
 /* Three or four ranks, wire 0 exact (or 4-rank wire 6 tiered-int8): `all_reduce` of `x` fused
@@ -2506,9 +2643,12 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
     const int tail_nbt = mhc_tail_nbt(a, cfgv, in, rows, n);
-    const bool use_host_mb = in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+    /* As in r2d_rad_ar_mhc_post_collapse_rmsnorm: the peer instance's shared pinned-host mailbox
+     * carries the small decode-band message, the peer scratch the prefill-sized one. */
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
                              expect_world == 4 && tail_nbt == 0 &&
                              rows * n * 2 <= in->host_slot_bytes;
+    const long early_x = use_host_mb ? 0L : early;
     const int e =
         expect_world == 4
             ? r2d_ar_mhc_post_4rank(
@@ -2526,7 +2666,7 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
                   r2d_addr(&po), (long)po.stride[0], r2d_addr(&cb),
                   (long)cb.stride[0], r2d_addr(&o), (long)o.stride[0], (int)rows, (int)n,
                   (int)hc, (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq,
-                  cfgv.pub, early, early ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain)
+                  cfgv.pub, early_x, early_x ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain)
             : r2d_ar_mhc_post_3rank(
                   in->peer_scratch[0], in->peer_scratch[1], in->peer_flags[0], in->peer_flags[1],
                   in->my_scratch, in->my_flags, in->my_seq, in->slot16, r2d_addr(&xi),
@@ -2536,7 +2676,7 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
                   cfgv.drain, cfgv.acq, cfgv.pub, early, early ? in->gate_ctr : 0L, tail_ctr,
                   tail_nbt, chain);
     if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
-    return early ? RAD_LINK_ENDED : RAD_OK;
+    return early_x ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r2d_rad_ar_mhc_post_3rank(const RadArgs* a, RadStream s) {

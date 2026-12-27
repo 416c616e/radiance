@@ -225,7 +225,17 @@ constexpr uint32_t kGatherWideSlots = 16;      /* top_k at most this: the slots 
 constexpr uint32_t kGatherWideCols  = 8;       /* columns a lane, one sixteen-byte load */
 static_assert(kGatherWideSlots <= kWave, "slot j is read off lane j");
 
-template <uint32_t NW, uint32_t MAX_SLOTS = kGatherWideSlots>
+__device__ __forceinline__ uint4 mg_load_u4_nt(const uint4* p) {
+    typedef uint32_t u4v __attribute__((ext_vector_type(4)));
+    u4v v = __builtin_nontemporal_load((const u4v*)p);
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+__device__ __forceinline__ void mg_store_u4_nt(uint4* p, uint4 v) {
+    typedef uint32_t u4v __attribute__((ext_vector_type(4)));
+    __builtin_nontemporal_store(u4v{ v.x, v.y, v.z, v.w }, (u4v*)p);
+}
+
+template <uint32_t NW, uint32_t MAX_SLOTS = kGatherWideSlots, bool USE_NT = false, bool PIPE2 = false>
 __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
     const uint16_t* __restrict__ ye, const uint16_t* __restrict__ ew,
     const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
@@ -252,42 +262,77 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
         sw[j] = bf16_to_f32((uint16_t)__builtin_amdgcn_readlane(wl, (int)j));
     }
     if (c >= n) return;
-    /* No break or continue in these loops: an early exit keeps the slot loop rolled and `yv` goes
-     * to scratch. Uniform branches over a constant trip count keep every slot in a register. */
-    typedef unsigned int u4v_t __attribute__((ext_vector_type(4)));
-    bool  lv[MAX_SLOTS];
-    uint4 yv[MAX_SLOTS];
-#pragma unroll
-    for (uint32_t j = 0; j < MAX_SLOTS; ++j) {
-        lv[j] = j < top_k && si[j] >= 0;
-        yv[j] = make_uint4(0, 0, 0, 0);
-        if (lv[j]) {
-            const u4v_t tmp = __builtin_nontemporal_load(
-                reinterpret_cast<const u4v_t*>(ye + (size_t)si[j] * ye_ld + c));
-            yv[j] = make_uint4(tmp[0], tmp[1], tmp[2], tmp[3]);
-        }
-    }
-    /* The shared arm after the slots, so its loads do not delay theirs. */
-    float gate = 0.0f;
-    uint4 shv  = make_uint4(0, 0, 0, 0);
-    if (sh) {
-        const float v0 = bf16_to_f32(sg[(size_t)t * sg_ld]);
-        gate = sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
-        shv  = *(const uint4*)(sh + (size_t)t * sh_ld + c);
-    }
-
     float acc[kGatherWideCols];
 #pragma unroll
     for (uint32_t q = 0; q < kGatherWideCols; ++q) acc[q] = 0.0f;
+
+    float gate = 0.0f;
+    uint4 shv  = make_uint4(0, 0, 0, 0);
+    if constexpr (PIPE2) {
+        auto ld = [&](const uint16_t* p) -> uint4 {
+            return USE_NT ? mg_load_u4_nt((const uint4*)p) : *(const uint4*)p;
+        };
+        if (sh) {
+            const float v0 = bf16_to_f32(sg[(size_t)t * sg_ld]);
+            gate = sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+            shv  = ld(sh + (size_t)t * sh_ld + c);
+        }
 #pragma unroll
-    for (uint32_t j = 0; j < MAX_SLOTS; ++j) {
-        if (lv[j]) {
-            const float    wj   = sw[j];
-            const uint32_t d[4] = { yv[j].x, yv[j].y, yv[j].z, yv[j].w };
+        for (uint32_t j = 0; j < MAX_SLOTS; j += 2) {
+            const bool lv0 = (j < top_k) && (si[j] >= 0);
+            const bool lv1 = (j + 1 < top_k) && (si[j + 1] >= 0);
+            const uint4 y0 = lv0 ? ld(ye + (size_t)si[j] * ye_ld + c) : make_uint4(0, 0, 0, 0);
+            const uint4 y1 = lv1 ? ld(ye + (size_t)si[j + 1] * ye_ld + c) : make_uint4(0, 0, 0, 0);
+            if (lv0) {
+                const float wj = sw[j];
+                const uint32_t d[4] = { y0.x, y0.y, y0.z, y0.w };
 #pragma unroll
-            for (uint32_t q = 0; q < 4; ++q) {
-                acc[2 * q]     += wj * bf16_to_f32((uint16_t)(d[q] & 0xFFFFu));
-                acc[2 * q + 1] += wj * bf16_to_f32((uint16_t)(d[q] >> 16));
+                for (uint32_t q = 0; q < 4; ++q) {
+                    acc[2 * q]     += wj * bf16_to_f32((uint16_t)(d[q] & 0xFFFFu));
+                    acc[2 * q + 1] += wj * bf16_to_f32((uint16_t)(d[q] >> 16));
+                }
+            }
+            if (lv1) {
+                const float wj = sw[j + 1];
+                const uint32_t d[4] = { y1.x, y1.y, y1.z, y1.w };
+#pragma unroll
+                for (uint32_t q = 0; q < 4; ++q) {
+                    acc[2 * q]     += wj * bf16_to_f32((uint16_t)(d[q] & 0xFFFFu));
+                    acc[2 * q + 1] += wj * bf16_to_f32((uint16_t)(d[q] >> 16));
+                }
+            }
+        }
+    } else {
+        /* No break or continue in these loops: an early exit keeps the slot loop rolled and `yv` goes
+         * to scratch. Uniform branches over a constant trip count keep every slot in a register. */
+        bool  lv[MAX_SLOTS];
+        uint4 yv[MAX_SLOTS];
+#pragma unroll
+        for (uint32_t j = 0; j < MAX_SLOTS; ++j) {
+            lv[j] = j < top_k && si[j] >= 0;
+            yv[j] = make_uint4(0, 0, 0, 0);
+            if (lv[j]) {
+                yv[j] = USE_NT ? mg_load_u4_nt((const uint4*)(ye + (size_t)si[j] * ye_ld + c))
+                               : *(const uint4*)(ye + (size_t)si[j] * ye_ld + c);
+            }
+        }
+        /* The shared arm after the slots, so its loads do not delay theirs. */
+        if (sh) {
+            const float v0 = bf16_to_f32(sg[(size_t)t * sg_ld]);
+            gate = sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+            shv  = *(const uint4*)(sh + (size_t)t * sh_ld + c);
+        }
+
+#pragma unroll
+        for (uint32_t j = 0; j < MAX_SLOTS; ++j) {
+            if (lv[j]) {
+                const float    wj   = sw[j];
+                const uint32_t d[4] = { yv[j].x, yv[j].y, yv[j].z, yv[j].w };
+#pragma unroll
+                for (uint32_t q = 0; q < 4; ++q) {
+                    acc[2 * q]     += wj * bf16_to_f32((uint16_t)(d[q] & 0xFFFFu));
+                    acc[2 * q + 1] += wj * bf16_to_f32((uint16_t)(d[q] >> 16));
+                }
             }
         }
     }
@@ -305,7 +350,8 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
         }
         o[q] = (uint32_t)lo | ((uint32_t)hi << 16);
     }
-    *(uint4*)(y + (size_t)t * y_ld + c) = make_uint4(o[0], o[1], o[2], o[3]);
+    if constexpr (USE_NT) mg_store_u4_nt((uint4*)(y + (size_t)t * y_ld + c), make_uint4(o[0], o[1], o[2], o[3]));
+    else *(uint4*)(y + (size_t)t * y_ld + c) = make_uint4(o[0], o[1], o[2], o[3]);
 }
 
 /* ================================================================== the plugin entries */
@@ -434,7 +480,12 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
     if (!ye->data || !ew->data || !sorted->data || !Y->data) return R2D_NO(RAD_E_INVAL);
     const long long n = r2d_geti_or(a, "n", 0);
     const long long top_k = r2d_geti_or(a, "top_k", 0);
-    if (n <= 0 || top_k <= 0) return R2D_NO(RAD_E_SHAPE);
+    const long long col_off = r2d_geti_or(a, "col_off", 0);
+    const long long col_n   = r2d_geti_or(a, "col_n", 0);
+    if (n <= 0 || top_k <= 0 || col_off < 0 || col_n < 0) return R2D_NO(RAD_E_SHAPE);
+    if (col_n > 0 && col_off + col_n > n) return R2D_NO(RAD_E_SHAPE);
+    if (col_n == 0 && col_off != 0) return R2D_NO(RAD_E_SHAPE);
+    const long long eff_n = col_n > 0 ? col_n : n;
     if (ye->dtype != RAD_BF16 || (ew->dtype != RAD_BF16 && ew->dtype != RAD_F32) ||
         Y->dtype != RAD_BF16)
         return R2D_NO(RAD_E_DTYPE);
@@ -447,7 +498,7 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
     const long long y_ld = r2d_rows_pitch(Y, n, &M);
     if (y_ld < 0 || M <= 0) return R2D_NO(RAD_E_STRIDE);
     long long Te = 0;
-    const long long ye_ld = r2d_rows_pitch(ye, n, &Te);
+    const long long ye_ld = r2d_rows_pitch(ye, eff_n, &Te);
     if (ye_ld < 0) return R2D_NO(RAD_E_STRIDE);
     long long Mw = 0;
     const long long ew_ld = r2d_rows_pitch(ew, top_k, &Mw);
@@ -488,6 +539,9 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
         else if (act && std::strcmp(act, "none"))  return R2D_NO(RAD_E_UNSUPPORTED);
     }
 
+    uint16_t* Y_ptr = (uint16_t*)Y->data + col_off;
+    const uint16_t* sh_ptr = sh ? ((const uint16_t*)sh->data + col_off) : nullptr;
+
     /* The prefill form (gather_wide_kernel, a wave per token, sixteen bytes per lane) past the
      * self-scan bound, where top_k fits kGatherWideSlots and every row is 16-byte aligned. Same sums
      * as gather_kernel, which serves everything else. */
@@ -496,51 +550,49 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
     };
     const bool wide_ok = ew->dtype == RAD_BF16 && !small &&
                          top_k <= (long long)kGatherWideSlots &&
-                         n % (long long)kGatherWideCols == 0 && al16(ye->data, ye_ld) &&
-                         al16(Y->data, y_ld) && (!sh || al16(sh->data, sh_ld));
+                         eff_n % (long long)kGatherWideCols == 0 && al16(ye->data, ye_ld) &&
+                         al16(Y_ptr, y_ld) && (!sh || al16(sh_ptr, sh_ld));
     const int gpin = g_moe_gather_pin;
     if (gpin < 0 || gpin > 2) return R2D_NO(RAD_E_INVAL);
     if (gpin >= 2 && !wide_ok) return R2D_NO(RAD_E_UNSUPPORTED);
     if ((gpin == 0 && wide_ok) || gpin >= 2) {
         constexpr uint32_t NW = 8;
         const unsigned gw =
-            (unsigned)((n + kWave * kGatherWideCols - 1) / (kWave * kGatherWideCols));
+            (unsigned)((eff_n + kWave * kGatherWideCols - 1) / (kWave * kGatherWideCols));
         const int rc2 = top_k <= 10
-            ? R2D_EMIT(s, (gather_wide_kernel<NW, 10u>),
+            ? R2D_EMIT(s, (gather_wide_kernel<NW, 10u, true, true>),
                        dim3((unsigned)((M + NW - 1) / NW), gw), dim3(NW * kWave), 0,
                        (const uint16_t*)ye->data, (const uint16_t*)ew->data, inv,
-                       (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,
+                       Y_ptr, (uint32_t)M, (uint32_t)eff_n, (uint32_t)top_k,
                        (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
-                       sh ? (const uint16_t*)sh->data : nullptr,
-                       sh ? (const uint16_t*)sg->data : nullptr,
+                       sh_ptr, sh ? (const uint16_t*)sg->data : nullptr,
                        (uint32_t)sh_ld, (uint32_t)sg_ld, sig)
-            : R2D_EMIT(s, (gather_wide_kernel<NW, kGatherWideSlots>),
+            : R2D_EMIT(s, (gather_wide_kernel<NW, kGatherWideSlots, true, true>),
                        dim3((unsigned)((M + NW - 1) / NW), gw), dim3(NW * kWave), 0,
                        (const uint16_t*)ye->data, (const uint16_t*)ew->data, inv,
-                       (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,
+                       Y_ptr, (uint32_t)M, (uint32_t)eff_n, (uint32_t)top_k,
                        (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
-                       sh ? (const uint16_t*)sh->data : nullptr,
-                       sh ? (const uint16_t*)sg->data : nullptr,
+                       sh_ptr, sh ? (const uint16_t*)sg->data : nullptr,
                        (uint32_t)sh_ld, (uint32_t)sg_ld, sig);
         if (rc2 != RAD_OK) return rc2;
         R2D_MOE_CHK();
         return RAD_OK;
     }
 
-    const bool vec8_ok = (n % 8) == 0 && (ye_ld % 8) == 0 && (y_ld % 8) == 0 &&
+    const bool vec8_ok = (eff_n % 8) == 0 && (ye_ld % 8) == 0 && (y_ld % 8) == 0 &&
                          (!sh || (sh_ld % 8) == 0) && ((uintptr_t)ye->data & 15u) == 0 &&
-                         ((uintptr_t)Y->data & 15u) == 0 && (!sh || ((uintptr_t)sh->data & 15u) == 0);
-    const unsigned gy = vec8_ok ? (unsigned)((n / 8 + 255) / 256) : (unsigned)((n + 255) / 256);
+                         ((uintptr_t)Y_ptr & 15u) == 0 && (!sh || ((uintptr_t)sh_ptr & 15u) == 0);
+    const unsigned gy = vec8_ok ? (unsigned)((eff_n / 8 + 255) / 256) : (unsigned)((eff_n + 255) / 256);
     int rc2;
 #define R2D_GATHER_GO(F32_, VEC_)                                                                  \
     R2D_EMIT(s, (r2d_chain_flag() ? gather_kernel<256, F32_, r4dchain, VEC_>                       \
                                   : gather_kernel<256, F32_, R2dUnchained, VEC_>),                 \
              dim3((unsigned)M, gy), dim3(256), 0,                                                  \
-             (const uint16_t*)ye->data, ew->data, inv, (uint16_t*)Y->data,                         \
-             (uint32_t)M, (uint32_t)n, (uint32_t)top_k, (uint32_t)ye_ld,                           \
+             (const uint16_t*)ye->data, ew->data, inv, Y_ptr,                                      \
+             (uint32_t)M, (uint32_t)eff_n, (uint32_t)top_k, (uint32_t)ye_ld,                       \
              (uint32_t)ew_ld, (uint32_t)y_ld,                                                      \
              self ? (const int32_t*)sorted->data : nullptr, (uint32_t)T,                           \
-             sh ? (const uint16_t*)sh->data : nullptr,                                             \
+             sh_ptr,                                                                               \
              sh ? (const uint16_t*)sg->data : nullptr,                                             \
              (uint32_t)sh_ld, (uint32_t)sg_ld, sig)
     if (ew->dtype == RAD_F32) rc2 = vec8_ok ? R2D_GATHER_GO(true, true) : R2D_GATHER_GO(true, false);

@@ -39,6 +39,7 @@
 #include "rad_mtp_traversal.h"
 #include "../plugin/spechub/spechub.h"
 #include "sched/draft_depth.h"
+#include "sched/mtp_couple_bind.h"
 
 #include <algorithm>
 #include <functional>
@@ -1284,6 +1285,35 @@ TEST(draft_depth_rule_decides_each_round_from_the_rounds_it_may_read) {
     CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) == 0.6);
     CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_PATH) == 0.3);
     CHECK(draft_depth_stat(st, 1, DRAFT_DEPTH_TOP) < 0);   /* another round's state */
+    /* greedy row with T=1 Q (status == 2): top & path stats valid; accepted uncoupled, rejected sampled */
+    st.status = 2; st.round = 2; st.x = 5;
+    CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) == 0.6);
+    CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_PATH) == 0.6);
+    st.x = 42;   /* idx[0] not in Q support -> path returns < 0, top remains valid */
+    CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) == 0.6);
+    CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_PATH) < 0);
+    {
+        RadMtpCoupleState st1 = st;
+        st1.status = 2; st1.round = 1; st1.x = 5;
+        RadMtpCoupleDraw d{};
+        d.seed = 7; d.base = 11; d.seq = 1; d.card = 3; d.mode = 0;
+        st1.draw = d;
+        MtpCoupleBindPoint bp{};
+        bp.found = true; bp.live = true; bp.n_out = 10;
+        StepSlot slot{};
+        slot.tok[1] = 5;
+        RadMtpCoupleState bound[1]{};
+        int n_bound = 0;
+        std::string why;
+        CHECK_EQ(mtp_couple_bind_rounds(bp, d, &st1, 1, 1, slot, 1024, bound, &n_bound, &why), RAD_OK);
+        CHECK_EQ(n_bound, 1);
+        CHECK_EQ(bound[0].status, 2);
+        d.mode = 1; st1.draw = d;
+        n_bound = 0; why.clear();
+        CHECK_EQ(mtp_couple_bind_rounds(bp, d, &st1, 1, 1, slot, 1024, bound, &n_bound, &why), RAD_E_STATE);
+        CHECK_EQ(n_bound, 0);
+        CHECK(!why.empty());
+    }
     st.status = 0;
     CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) < 0);
 }
@@ -1318,6 +1348,25 @@ TEST(block_drafter_cut_is_the_stop_rule_and_a_row_with_no_law_verifies_the_lawle
             CHECK_EQ(draft_depth_block_cut(st, 1, mn, mx, stat, stop, 4), draft_depth_of(c, s, 7));
         }
     }
+    /* min >= max: the cut is max for any states (draft_depth_block_cut_fixed lets the engine skip
+     * its wait for them), sampled, lawless or mixed */
+    for (int it = 0; it < 2000; ++it) {
+        double s[7];
+        for (int i = 0; i < 7; ++i) {
+            h = H(h + (uint64_t)i);
+            s[i] = (h & 7u) == 0 ? -1.0 : (double)(float)((double)(h >> 40) / (double)(1ull << 24));
+        }
+        mk(st, s, 7);
+        const int mx = 1 + it % 7, mn = mx + (it / 7) % 3;
+        const double stop = 0.1 * (double)(it % 11);
+        for (int stat = 0; stat < 2; ++stat)
+            CHECK_EQ(draft_depth_block_cut(st, 1, mn, mx, stat, stop, 1 + (it / 21) % 7),
+                     draft_depth_block_cut_fixed(mn, mx));
+    }
+    CHECK_EQ(draft_depth_block_cut_fixed(3, 3), 3);
+    CHECK_EQ(draft_depth_block_cut_fixed(5, 3), 3);
+    CHECK_EQ(draft_depth_block_cut_fixed(1, 3), 0);
+    CHECK_EQ(draft_depth_block_cut_fixed(1, 0), 0);
     /* a greedy row (no law at any round): the lawless count, bounded by max, at least min */
     const double g[7] = { -1, -1, -1, -1, -1, -1, -1 };
     mk(st, g, 7);

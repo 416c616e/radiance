@@ -577,28 +577,39 @@ void r2d_ar_twoshot_4rank_exact_coarse(long peer_scratch0, long peer_scratch1, l
   hipStream_t st = (hipStream_t)stream;
 #define R2D_TS4_EXACT_C_LAUNCH(T, LN)                                                            \
   do {                                                                                           \
+    auto chk_launch = [](const char* what) {                                                     \
+      hipError_t e = hipGetLastError();                                                          \
+      if (e != hipSuccess)                                                                       \
+        throw std::runtime_error(std::string("ts4 exact coarse ar: ") + what + ": " +            \
+                                 hipGetErrorString(e));                                          \
+    };                                                                                           \
     r2d_ar_aql_next_fence(st, kR2dArFenceRelSys);                                                \
     r2d_ar_ts4_exact_push1_kernel<<<nb, 512, 0, st>>>(                                           \
         (const int4*)inp, peers, (const unsigned int*)seq_ctrs, sh, (int)slot_stride16,          \
         (int)rank);                                                                              \
+    chk_launch("push1");                                                                         \
     r2d_ar_hip_sys_fence(st);                                                                    \
     r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                                 \
     r2d_ar_ts4_exact_barrier1_kernel<<<1, 32, 0, st>>>(                                          \
         peers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank);                     \
+    chk_launch("barrier1");                                                                      \
     r2d_ar_hip_sys_fence(st);                                                                    \
     r2d_ar_aql_next_fence(st, kR2dArFenceBothSys);                                               \
     r2d_ar_ts4_exact_reduce_push2_kernel<T, LN><<<nb, 512, 0, st>>>(                             \
         (const int4*)inp, peers, (const int4*)my_scratch, (int4*)out,                            \
         (const unsigned int*)seq_ctrs, sh, (int)slot_stride16, (int)rank);                       \
+    chk_launch("reduce_push2");                                                                  \
     r2d_ar_hip_sys_fence(st);                                                                    \
     r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                                 \
     r2d_ar_ts4_exact_barrier2_kernel<<<1, 32, 0, st>>>(                                          \
         peers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank, (long long*)gate);    \
+    chk_launch("barrier2");                                                                      \
     r2d_ar_hip_sys_fence(st);                                                                    \
     r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);                                                \
     r2d_ar_ts4_exact_assemble_kernel<<<nb, 512, 0, st>>>(                                        \
         (const int4*)my_scratch, (int4*)out, (const unsigned int*)seq_ctrs, sh,                  \
         (int)slot_stride16, (int)rank);                                                          \
+    chk_launch("assemble");                                                                      \
   } while (0)
   if (dtype == 0) R2D_TS4_EXACT_C_LAUNCH(__hip_bfloat16, 8);
   else if (dtype == 1) R2D_TS4_EXACT_C_LAUNCH(__half, 8);
@@ -701,30 +712,43 @@ void r2d_ar_twoshot_4rank_exact_coded_coarse(long peer_scratch0, long peer_scrat
     r2d_ar_check_extent(pf[i], flag_bytes, "coded_u4 coarse ar", "peer flags");
   }
 
+  auto chk_launch = [](const char* what) {
+    hipError_t e = hipGetLastError();
+    if (e != hipSuccess)
+      throw std::runtime_error(std::string("coded_u4 coarse ar: ") + what + ": " +
+                               hipGetErrorString(e));
+  };
   hipStream_t st = (hipStream_t)stream;
   r2d_ar_aql_next_fence(st, kR2dArFenceRelSys);
   r2d_coded4::coded4_coarse_push1_kernel<<<nb, 512, 0, st>>>(
       (const int4*)inp, peers, (const unsigned int*)seq_ctrs, sh, slot_stride_bytes,
       base_off, shad_off, (int)rank);
+  chk_launch("push1");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
   r2d_ar_ts4_exact_barrier1_kernel<<<1, 32, 0, st>>>(
       bpeers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank);
+  chk_launch("barrier1");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceBothSys);
   r2d_coded4::coded4_coarse_reduce2_kernel<<<nb, 512, 0, st>>>(
       (const int4*)inp, peers, (const char*)my_scratch, (int4*)out,
       (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, b_off,
       (int)rank);
+  chk_launch("reduce2");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
   r2d_ar_ts4_exact_barrier2_kernel<<<1, 32, 0, st>>>(
       bpeers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank, (long long*)gate);
+  chk_launch("barrier2");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
-  r2d_coded4::coded4_coarse_assemble_kernel<<<nb, 512, 0, st>>>(
+  int nb_local = (sh.sc_max < 72) ? sh.sc_max : 72;
+  if (nb_local < 1) nb_local = 1;
+  r2d_coded4::coded4_coarse_assemble_kernel<<<nb_local, 512, 0, st>>>(
       (const char*)my_scratch, (int4*)out, (const unsigned int*)seq_ctrs, sh,
       slot_stride_bytes, base_off, shad_off, b_off, (int)rank);
+  chk_launch("assemble");
 }
 
 void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
@@ -733,7 +757,8 @@ void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
                                          long my_scratch, long my_flags, long seq_ctrs,
                                          long slot_stride16, long inp, long out, long n_elem,
                                          long rank, long stream, long nblocks,
-                                         long gate, long gate_ctr) {
+                                         long gate, long gate_ctr,
+                                         long col_off, long col_n, long row_pitch) {
   (void)gate_ctr;
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
@@ -741,7 +766,23 @@ void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
     throw std::runtime_error("coded_u4 coarse rs: rank out of range");
   if (n_elem % (r2d_coded4::kGroup * WS) != 0)
     throw std::runtime_error("coded_u4 coarse rs: n_elem must be multiple of 256");
-  const long n_groups = n_elem / r2d_coded4::kGroup;
+  const bool stripped = (col_off != 0 || col_n != 0 || row_pitch != 0);
+  int row_g = 0, pitch_g = 0, off_g = 0;
+  long active_elem = n_elem;
+  if (stripped) {
+    if (row_pitch <= 0 || col_n <= 0 || col_off < 0 ||
+        col_n > row_pitch || col_off > row_pitch - col_n ||
+        (row_pitch % r2d_coded4::kGroup) != 0 ||
+        (col_off % r2d_coded4::kGroup) != 0 ||
+        (col_n % r2d_coded4::kGroup) != 0 ||
+        (n_elem % ((long)WS * row_pitch)) != 0)
+      throw std::runtime_error("coded_u4 coarse rs: bad strip geometry");
+    active_elem = (n_elem / row_pitch) * col_n;
+    row_g   = (int)(col_n / r2d_coded4::kGroup);
+    pitch_g = (int)(row_pitch / r2d_coded4::kGroup);
+    off_g   = (int)(col_off / r2d_coded4::kGroup);
+  }
+  const long n_groups = active_elem / r2d_coded4::kGroup;
   if (n_groups < WS) throw std::runtime_error("coded_u4 coarse rs: empty message");
 
   long off[WS + 1];
@@ -791,20 +832,45 @@ void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
     r2d_ar_check_extent(pf[i], flag_bytes, "coded_u4 coarse rs", "peer flags");
   }
 
+  auto chk_launch = [](const char* what) {
+    hipError_t e = hipGetLastError();
+    if (e != hipSuccess)
+      throw std::runtime_error(std::string("coded_u4 coarse rs: ") + what + ": " +
+                               hipGetErrorString(e));
+  };
   hipStream_t st = (hipStream_t)stream;
   r2d_ar_aql_next_fence(st, kR2dArFenceRelSys);
+  unsigned int row_mul = 0u, row_sh = 0u;
+  if (row_g > 0) {
+    const unsigned d = (unsigned)row_g;
+    if ((d & (d - 1u)) == 0u) {
+      row_mul = 0u;
+      row_sh  = (unsigned)__builtin_ctz(d);
+    } else {
+      const unsigned s = 32u - (unsigned)__builtin_clz(d - 1u);
+      row_sh  = s - 1u;
+      row_mul = (unsigned)(((1ULL << (32u + row_sh)) + (unsigned long long)d - 1ULL) /
+                           (unsigned long long)d);
+    }
+  }
   r2d_coded4::coded4_coarse_push1_kernel<<<nb, 512, 0, st>>>(
       (const int4*)inp, peers, (const unsigned int*)seq_ctrs, sh, slot_stride_bytes,
-      base_off, shad_off, (int)rank);
+      base_off, shad_off, (int)rank, row_g, pitch_g, off_g, row_mul, row_sh);
+  chk_launch("push1");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
   r2d_ar_ts4_exact_barrier1_kernel<<<1, 32, 0, st>>>(
       bpeers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank, (long long*)gate);
+  chk_launch("barrier1");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
-  r2d_coded4::coded4_coarse_reduce_local_kernel<<<nb, 512, 0, st>>>(
+  int nb_local = (sh.sc_max < 72) ? sh.sc_max : 72;
+  if (nb_local < 1) nb_local = 1;
+  r2d_coded4::coded4_coarse_reduce_local_kernel<<<nb_local, 512, 0, st>>>(
       (const int4*)inp, (const char*)my_scratch, (int4*)out,
-      (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, (int)rank);
+      (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, (int)rank,
+      row_g, pitch_g, off_g, row_mul, row_sh);
+  chk_launch("reduce_local");
 }
 
 void r2d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,

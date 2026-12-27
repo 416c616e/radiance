@@ -1114,6 +1114,8 @@ TEST(libr4d_resolves_the_fused_mhc_collapse_at_three_ranks_on_the_exact_wire_onl
     };
     r.set_device_fact(RAD_FACT_P2P, 1);
     CHECK_EQ(band_names(bands(3, 0)), "32:ar_mhc_post_collapse_rmsnorm_3rank ");
+    CHECK_EQ(band_names(bands(6, 0)), "32:ar_mhc_post_collapse_rmsnorm_6rank ");
+    for (const Band& b : bands(6, 6)) CHECK(!b.dom[RAD_DOMAIN_DEVICE]);
     CHECK(band_names(bands(4, 0)).find("3rank") == std::string::npos);
     CHECK(band_names(bands(4, 0)).find("ar_mhc_post_collapse_rmsnorm_4rank") != std::string::npos);
     for (const Band& b : bands(3, 6)) CHECK(!b.dom[RAD_DOMAIN_DEVICE]);
@@ -1708,6 +1710,37 @@ TEST(registry_share_preserves_multi_device_code_filter) {
     base.close();
     CHECK_OK(base.load_dir(kernels_dir(), { "radtest_base" }));
     CHECK(base.plugin_runs_on_device(0));
+}
+
+/* Gemma 4's decode layer on gfx1030 takes its sandwich joins, expert_scale and the q/k norm from
+ * libgeneric, and the drafter's `scale` from libgfx1030. A row missing from its library's
+ * rad_kernel_chain runs behind the packet processor's barrier in a chained step, a launch gap a
+ * layer each (4-9 us on a V620). Each answers 2: the chained forms wait in gen_chain_wait /
+ * r2d_chain_wait, which empty the scalar data cache behind the fence. */
+TEST(gemma4s_decode_rows_chain_on_gfx1030) {
+    const std::string gen = home() + "/kernels/libgeneric.so";
+    if (access(gen.c_str(), R_OK) != 0) SKIP("no libgeneric at %s", gen.c_str());
+    auto chains = [](const Registry& r, const char* plugin, const char* name) {
+        for (const KernelRow& k : r.rows())
+            if (k.plugin == plugin && k.info->name && std::string(k.info->name) == name) {
+                if (!k.chain || !k.chain_fenced)
+                    fprintf(stderr, "    %s %s: chain %d fenced %d\n", plugin, name, k.chain, k.chain_fenced);
+                return k.chain && k.chain_fenced;
+            }
+        fprintf(stderr, "    %s has no row %s\n", plugin, name);
+        return false;
+    };
+    Registry g;
+    REQUIRE_EQ(g.load_plugin(gen, 0), RAD_OK);
+    for (const char* name : { "norm_add_norm_bf16", "norm_add_norm_route_bf16", "norm_add_norm_route_i8g_bf16",
+                              "join_add_scale_bf16", "expert_scale_bf16", "qk_norm_rope_bf16" })
+        CHECK(chains(g, "libgeneric", name));
+
+    const std::string so = libgfx1030();
+    if (so.empty()) return;
+    Registry r;
+    if (r.load_plugin(so, 0) != RAD_OK) return;   /* declines on a host with no RDNA2 node */
+    for (const char* name : { "gelu_mul_bf16", "scale_bf16" }) CHECK(chains(r, "libgfx1030", name));
 }
 
 TEST(libgfx1030_resolves_tp8_all_reduce_gather_and_gqa3_bs4) {

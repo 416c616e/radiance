@@ -260,7 +260,8 @@ __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
     uint16_t* __restrict__ yr = y ? y + (size_t)row * y_ld : nullptr;
     uint8_t*  __restrict__ qr = q + (size_t)row * q_ld;
 
-    for (uint32_t kb = wave; kb < nkb; kb += blockDim.x / kWave) {
+    const uint32_t wpb = blockDim.x / kWave;
+    for (uint32_t kb = blockIdx.y * wpb + wave; kb < nkb; kb += gridDim.y * wpb) {
         float v[SUB][4];
         uint32_t c0[SUB];
 #pragma unroll
@@ -319,7 +320,8 @@ __global__ __launch_bounds__(1024) void gate_quant_fp8_kernel(
     uint16_t* __restrict__ yr = y ? y + (size_t)row * y_ld : nullptr;
     uint8_t*  __restrict__ qr = q + (size_t)row * q_ld;
 
-    for (uint32_t kb = wave; kb < nkb; kb += blockDim.x / kWave) {
+    const uint32_t wpb = blockDim.x / kWave;
+    for (uint32_t kb = blockIdx.y * wpb + wave; kb < nkb; kb += gridDim.y * wpb) {
         float v[SUB][4];
         uint32_t c0[SUB];
 #pragma unroll
@@ -907,9 +909,15 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     const int grp = wide ? 2 * (int)kGroup : (int)kGroup;
     const int nkb = (n + grp - 1) / grp;
     if (!s_ld) s_ld = nkb;
-    // One wave per group, capped at r2d_act_threads' width. The width does not affect the numerics:
-    // there is no cross-row reduction and the rotation is wave-local (r2d_fwht.h).
-    const int thr = std::min(nkb, r2d_act_threads(M, n) / (int)kWave) * (int)kWave;
+    // One wave per group, capped at r2d_act_threads' width. For small M, split across grid.y
+    // so decode/draft passes saturate all WGPs (zero LDS, zero cross-wave dependency).
+    int thr = std::min(nkb, r2d_act_threads(M, n) / (int)kWave) * (int)kWave;
+    int gblocks = 1;
+    if (M < 36 && nkb > 1) {
+        const int wpb = (M <= 2) ? 1 : (M <= 8 ? 2 : 4);
+        thr = std::min(nkb, wpb) * (int)kWave;
+        gblocks = (nkb + wpb - 1) / wpb;
+    }
     /* The chained form at decode heights, the rotated forms only (libr4d's rule). */
     const bool ch = chain && rot && M <= (wide ? 64 : 64 * 16);
 #define R2D_GQ_R(a, R, I) R2D_GQ_RS(a, R, I, 1u)
@@ -917,8 +925,8 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     do { if (ch) R2D_GQ_RSC(a, R, I, SUB, r4dchain);                                           \
          else    R2D_GQ_RSC(a, R, I, SUB, R2dUnchained); } while (0)
 #define R2D_GQ_RSC(a, R, I, SUB, CH_)                                                           \
-    emit_rc = R2D_EMIT(stream, (gated_quant_fp8_kernel<a, R, I, SUB, CH_>), dim3((uint32_t)M),  \
-                       dim3(thr), \
+    emit_rc = R2D_EMIT(stream, (gated_quant_fp8_kernel<a, R, I, SUB, CH_>),                     \
+                       dim3((uint32_t)M, (uint32_t)gblocks), dim3(thr), \
                        0, (const uint16_t*)gu, (uint16_t*)y, (uint8_t*)q,                      \
                        (float*)s, (uint32_t)n, (uint32_t)nkb, (uint32_t)gu_ld, (uint32_t)y_ld,  \
                        (uint32_t)q_ld, (uint32_t)s_ld)
@@ -988,8 +996,14 @@ static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, in
     const int grp = wide ? 2 * (int)kGroup : (int)kGroup;
     const int nkb = (n + grp - 1) / grp;
     if (!s_ld) s_ld = nkb;
-    // A wave a group, capped at r2d_act_threads' width, as gated_quant_fp8 above.
-    const int thr = std::min(nkb, r2d_act_threads(M, n) / (int)kWave) * (int)kWave;
+    // A wave a group, capped at r2d_act_threads' width, split across grid.y for small M.
+    int thr = std::min(nkb, r2d_act_threads(M, n) / (int)kWave) * (int)kWave;
+    int gblocks = 1;
+    if (M < 36 && nkb > 1) {
+        const int wpb = (M <= 2) ? 1 : (M <= 8 ? 2 : 4);
+        thr = std::min(nkb, wpb) * (int)kWave;
+        gblocks = (nkb + wpb - 1) / wpb;
+    }
     /* A row is a (token, head) pair: decode heights are 64 tokens of up to 32 heads. The chained
      * form for the rotated forms only (libr4d's rule). */
     const bool ch = chain && rot && M <= 64 * 32;
@@ -998,8 +1012,8 @@ static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, in
     do { if (ch) R2D_GTQ_KC(a, I, R, SUB, r4dchain);                                           \
          else    R2D_GTQ_KC(a, I, R, SUB, R2dUnchained); } while (0)
 #define R2D_GTQ_KC(a, I, R, SUB, CH_)                                                           \
-    emit_rc = R2D_EMIT(stream, (gate_quant_fp8_kernel<a, I, R, SUB, CH_>), dim3((uint32_t)M),   \
-                       dim3(thr), 0, \
+    emit_rc = R2D_EMIT(stream, (gate_quant_fp8_kernel<a, I, R, SUB, CH_>),                      \
+                       dim3((uint32_t)M, (uint32_t)gblocks), dim3(thr), 0, \
                        (const uint16_t*)g, (const uint16_t*)x,                                 \
                        (uint16_t*)y, (uint8_t*)q, (float*)s, (uint32_t)n, (uint32_t)nkb,        \
                        (uint32_t)g_ld, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)q_ld,          \
@@ -1292,10 +1306,13 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     if (gp < 0 || qp < 0 || sp < 0 || yp < 0) return R2D_NO(RAD_E_STRIDE);
     const int mode = act_mode(a, 0);                 /* silu: the gated MLP */
     if (mode < 0) return R2D_NO(RAD_E_UNSUPPORTED);
+    if (r2d_getf(a, "gate_cap", 0.0) > 0.0 || r2d_getf(a, "up_cap", 0.0) > 0.0 ||
+        r2d_geti_or(a, "ue8m0", 0) != 0)
+        return R2D_NO(RAD_E_UNSUPPORTED);
     const int e = gated_quant_fp8_launch(r2d_addr(gu), y ? r2d_addr(y) : 0, r2d_addr(q),
                                          r2d_addr(sc), (int)M, (int)K, mode, (int)gp, (int)yp,
                                          (int)qp, (int)sp, stream, rot, q->dtype == RAD_I8, wide,
-                                         r2d_geti_or(a, "chain", 0) != 0 && M <= 64);   /* decode heights */
+                                         r2d_geti_or(a, "chain", 0) != 0 && M <= (wide ? 64 : 64 * 16));   /* decode heights */
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
@@ -1368,7 +1385,7 @@ static int rad_gate_quant(const RadArgs* a, RadStream stream, bool rot) {
                                       r2d_addr(q), r2d_addr(sc), (int)M, (int)K, mode,
                                       (int)gp, (int)xp, (int)yp, (int)qp, (int)sp, stream,
                                       q->dtype == RAD_I8, rot, wide,
-                                      r2d_geti_or(a, "chain", 0) != 0 && M <= 64);   /* decode heights */
+                                      r2d_geti_or(a, "chain", 0) != 0 && M <= 64 * 32);   /* decode heights */
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
@@ -1381,3 +1398,92 @@ extern "C" int r2d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream stream) {
     return rad_gate_quant(a, stream, true);
 }
 
+
+
+// Clamped SwiGLU (silu(min(gate, limit)) * clamp(up, -limit, limit)) -> bf16 round -> FWHT128 -> i8
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(1024) void swiglu_clamped_had_quant_i8g_kernel(
+    const uint16_t* __restrict__ gu, uint16_t* __restrict__ y, uint8_t* __restrict__ q,
+    float* __restrict__ s, uint32_t n, uint32_t nkb, float limit,
+    uint32_t gu_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld) {
+    if constexpr (CH::on) r2d_chain_wait();
+    const uint32_t row = blockIdx.x;
+    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    const uint16_t* __restrict__ gr = gu + (size_t)row * gu_ld;
+    uint16_t* __restrict__ yr = y ? y + (size_t)row * y_ld : nullptr;
+    uint8_t*  __restrict__ qr = q + (size_t)row * q_ld;
+
+    for (uint32_t kb = wave; kb < nkb; kb += blockDim.x / kWave) {
+        float v[1][4];
+        uint32_t c0[1];
+        c0[0] = kb * kGroup + lane * 4u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[0][j] = 0.0f;
+        if (c0[0] < n) {
+            const uint2 gv2 = *(const uint2*)(gr + c0[0]);
+            const uint2 uv2 = *(const uint2*)(gr + n + c0[0]);
+            const uint16_t gb[4] = { (uint16_t)(gv2.x & 0xffffu), (uint16_t)(gv2.x >> 16),
+                                     (uint16_t)(gv2.y & 0xffffu), (uint16_t)(gv2.y >> 16) };
+            const uint16_t ub[4] = { (uint16_t)(uv2.x & 0xffffu), (uint16_t)(uv2.x >> 16),
+                                     (uint16_t)(uv2.y & 0xffffu), (uint16_t)(uv2.y >> 16) };
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float g = fminf(bf2f(gb[j]), limit);
+                const float u = fmaxf(-limit, fminf(bf2f(ub[j]), limit));
+                const float a = g / (1.0f + expf(-g));
+                const uint16_t h = f2bf(a * u);
+                if (yr) yr[c0[0] + j] = h;
+                v[0][j] = bf2f(h);
+            }
+        }
+        r2d_fwht_wave<(int)kGroup>(v[0], (int)lane);
+        quant_groups<true, 1>(v, s, qr, (size_t)row * s_ld + kb, c0, n, lane);
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+extern "C" int r2d_rad_swiglu_clamped_had_quant_i8g(const RadArgs* a, RadStream stream) {
+    const RadTensor* gu = r2d_opt(a, GQ_GU);
+    const RadTensor* q  = r2d_opt(a, GQ_Q);
+    const RadTensor* sc = r2d_opt(a, GQ_S);
+    const RadTensor* y  = r2d_opt(a, GQ_Y);
+    if (!gu || !q || !sc) return R2D_NO(RAD_E_INVAL);
+    if (gu->dtype != RAD_BF16 || q->dtype != RAD_I8 || sc->dtype != RAD_F32) return R2D_NO(RAD_E_DTYPE);
+    if (y && y->dtype != RAD_BF16) return R2D_NO(RAD_E_DTYPE);
+    if (gu->rank != 2 || q->rank != 2 || sc->rank != 2) return R2D_NO(RAD_E_SHAPE);
+    const long long M = gu->shape[0], K = q->shape[1];
+    const long long grp = r2d_geti_or(a, "group", 128);
+    if (M <= 0 || K <= 0 || grp != 128 || (K % 128) != 0) return R2D_NO(RAD_E_SHAPE);
+    const long long nkb = K / 128;
+    if (gu->shape[1] != 2 * K || q->shape[0] != M || sc->shape[0] != M || sc->shape[1] != nkb)
+        return R2D_NO(RAD_E_SHAPE);
+    if (y && (y->rank != 2 || y->shape[0] != M || y->shape[1] != K)) return R2D_NO(RAD_E_SHAPE);
+    const long long gp = r2d_row_pitch(gu), qp = r2d_row_pitch(q), sp = r2d_row_pitch(sc);
+    const long long yp = y ? r2d_row_pitch(y) : 0;
+    if (gp < 2 * K || qp < K || sp < nkb || (y && yp < K)) return R2D_NO(RAD_E_STRIDE);
+    if (gp > UINT32_MAX || qp > UINT32_MAX || sp > UINT32_MAX || yp > UINT32_MAX ||
+        K > UINT32_MAX || nkb > UINT32_MAX)
+        return R2D_NO(RAD_E_SHAPE);
+    if (((uintptr_t)r2d_addr(gu) & 7u) != 0 || (gp % 4) != 0 ||
+        ((uintptr_t)r2d_addr(q) & 3u) != 0 || (qp % 4) != 0)
+        return R2D_NO(RAD_E_ALIGN);
+    const double limit_d = r2d_getf(a, "limit", 10.0);
+    if (!std::isfinite(limit_d) || limit_d <= 0.0) return R2D_NO(RAD_E_INVAL);
+    const float limit = (float)limit_d;
+    const int thr = min((int)r2d_act_threads((int)M, (int)K), (int)(nkb * kWave));
+    const bool chain = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    if (chain) {
+        return R2D_EMIT(stream, swiglu_clamped_had_quant_i8g_kernel<r4dchain>,
+                        dim3((uint32_t)M), dim3((uint32_t)thr), 0,
+                        (const uint16_t*)r2d_addr(gu), (uint16_t*)(y ? r2d_addr(y) : 0),
+                        (uint8_t*)r2d_addr(q), (float*)r2d_addr(sc),
+                        (uint32_t)K, (uint32_t)nkb, limit,
+                        (uint32_t)gp, (uint32_t)yp, (uint32_t)qp, (uint32_t)sp);
+    }
+    return R2D_EMIT(stream, swiglu_clamped_had_quant_i8g_kernel<R2dUnchained>,
+                    dim3((uint32_t)M), dim3((uint32_t)thr), 0,
+                    (const uint16_t*)r2d_addr(gu), (uint16_t*)(y ? r2d_addr(y) : 0),
+                    (uint8_t*)r2d_addr(q), (float*)r2d_addr(sc),
+                    (uint32_t)K, (uint32_t)nkb, limit,
+                    (uint32_t)gp, (uint32_t)yp, (uint32_t)qp, (uint32_t)sp);
+}
