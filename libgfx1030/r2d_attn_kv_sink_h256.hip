@@ -47,6 +47,7 @@
  * Nothing here allocates or synchronises. Wave32 (RDNA4, gfx12 WMMA).
  */
 #include <hip/hip_runtime.h>
+#include "r2d_common.h"
 #include "r2d_hy4_wmma.h"
 
 #include <cstdint>
@@ -100,21 +101,6 @@ struct Args {
     int   n_seq, n_rows, n_keys, window;
 };
 
-__device__ __forceinline__ float shfl_xor(float v, int m) {
-    const int l = (int)(threadIdx.x & 31u);
-    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ m) << 2, __float_as_int(v)));
-}
-__device__ __forceinline__ int shfl_up(int v, int d) {
-    const int l = (int)(threadIdx.x & 31u);
-    return __builtin_amdgcn_ds_bpermute((l >= d ? l - d : l) << 2, v);
-}
-__device__ __forceinline__ float ex2(float x) {
-#if __has_builtin(__builtin_amdgcn_exp2f)
-    return __builtin_amdgcn_exp2f(x);   /* v_exp_f32: exp2(-inf) = 0 */
-#else
-    return exp2f(x);
-#endif
-}
 __device__ __forceinline__ int imin(int a, int b) { return a < b ? a : b; }
 __device__ __forceinline__ int imax(int a, int b) { return a > b ? a : b; }
 
@@ -163,11 +149,7 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
             const int ql = cu[s + 1] - cu[s];
             nt = ql > 0 ? (ql + BQ - 1) / BQ : 0;
         }
-        int x = nt;
-        for (int d = 1; d < 32; d <<= 1) {
-            const int y = shfl_up(x, d);
-            if (lane >= d) x += y;
-        }
+        const int x = (int)r2d_wave_prefix_u32((uint32_t)nt, lane);
         if (lane == 31) s_scan[wave] = x;
         __syncthreads();
         int before = 0, total = 0;
@@ -350,7 +332,7 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
                 mx = __builtin_fmaxf(mx, sv[e]);
             }
         }
-        mx = __builtin_fmaxf(mx, shfl_xor(mx, 16));
+        mx = __builtin_fmaxf(mx, swap16(mx));
         const float mn = __builtin_fmaxf(mrun, mx);
         const float corr = mn == -__builtin_inff() ? 1.0f : ex2(mrun - mn);
         /* P in f16, and the denominator summed from P as rounded: a row is a weighted mean of V */
@@ -375,7 +357,7 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
     }
 
     /* ---- out: the row's denominator is its two lanes' partial sums and the sink */
-    const float lt2 = l + shfl_xor(l, 16);
+    const float lt2 = l + swap16(l);
     if (rval) {
         float inv = 0.0f;
         if (mrun != -__builtin_inff()) {

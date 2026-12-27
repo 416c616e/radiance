@@ -1497,8 +1497,7 @@ __global__ __launch_bounds__(128) void mla_row_norm_rope_store_kernel(
         v[j] = bf16_to_f32(rp[c0 + j]);
         ss = fmaf(v[j], v[j], ss);
     }
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) ss += __shfl_xor(ss, mask, 32);
+    ss = r2d_wave_sum(ss);
     __shared__ float ws[4];
     if (lane == 0) ws[wave] = ss;
 

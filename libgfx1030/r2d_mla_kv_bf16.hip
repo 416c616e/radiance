@@ -663,8 +663,187 @@ int kvp_emit(RadStream s, unsigned heads, const uint16_t* x, const uint16_t* w, 
 }
 
 
-/* Fast native RDNA2 GEMV for decode (mode=absorb, M <= 8): 128 threads/WG handle 128 contiguous
- * output columns with 100% coalesced reads of Wk[k][col] and in-LDS WHT(128) when ROT=true. */
+typedef _Float16 kv_f16x2 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ float kv_fdot2(uint32_t a, uint32_t b, float c) {
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(kv_f16x2, a),
+                                  __builtin_bit_cast(kv_f16x2, b), c, false);
+}
+
+/* Fast native RDNA2 GEMV for decode (mode=absorb, M <= 8, aligned):
+ * 128 threads (4 waves) split K=192 into 4x48 steps; each lane owns 4 contiguous output columns
+ * via 64-bit uint2 loads (4x fewer load instructions, 256 B/wave coalesced, 1x kv_b read across
+ * all M <= 8 rows). In-register r2d_fwht_wave<128> when ROT=true: ZERO ds_bpermute_b32, ZERO WHT
+ * LDS barriers. */
+template <bool ROT, int MR_MAX, typename CH>
+__global__ __launch_bounds__(128) void kv_absorb_gemv_vec_kernel(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+    uint16_t* __restrict__ y, KvProjectMeta m) {
+    if constexpr (CH::on) r2d_chain_wait();
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, wave = tid >> 5;
+    const int head = (int)blockIdx.y;
+    const int n_r = m.rows < MR_MAX ? m.rows : MR_MAX;
+    const int col0 = (int)blockIdx.x * 128;
+
+    __shared__ float sx[MR_MAX][kKd];
+    for (int r = 0; r < n_r; ++r) {
+        const uint16_t* const xr = x + (long)r * m.xr + (long)head * m.xh;
+        sx[r][tid] = bf16_to_f32(xr[tid]);
+        if (tid < kKd - 128) sx[r][tid + 128] = bf16_to_f32(xr[tid + 128]);
+    }
+    __syncthreads();
+
+    constexpr int kChunk = kKd / 4; /* 48 */
+    const int k_beg = wave * kChunk;
+    const uint16_t* const wb = w + (long)head * kRows * m.wp + col0 + lane * 4;
+    float acc[MR_MAX][4];
+#pragma unroll
+    for (int r = 0; r < MR_MAX; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[r][c] = 0.0f;
+
+#pragma unroll 4
+    for (int k = k_beg; k < k_beg + kChunk; ++k) {
+        const uint2 w4 = *(const uint2*)(wb + (long)k * m.wp);
+        const float wf0 = bf16w_lo(w4.x), wf1 = bf16w_hi(w4.x);
+        const float wf2 = bf16w_lo(w4.y), wf3 = bf16w_hi(w4.y);
+#pragma unroll
+        for (int r = 0; r < MR_MAX; ++r) {
+            if (r < n_r) {
+                const float xv = sx[r][k];
+                acc[r][0] = fmaf(xv, wf0, acc[r][0]);
+                acc[r][1] = fmaf(xv, wf1, acc[r][1]);
+                acc[r][2] = fmaf(xv, wf2, acc[r][2]);
+                acc[r][3] = fmaf(xv, wf3, acc[r][3]);
+            }
+        }
+    }
+
+    __shared__ float part[4][MR_MAX][128];
+#pragma unroll
+    for (int r = 0; r < MR_MAX; ++r) {
+        if (r < n_r) {
+            float* const p = &part[wave][r][lane * 4];
+            p[0] = acc[r][0]; p[1] = acc[r][1]; p[2] = acc[r][2]; p[3] = acc[r][3];
+        }
+    }
+    __syncthreads();
+
+    for (int r = wave; r < n_r; r += 4) {
+        float v[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int ci = lane * 4 + c;
+            v[c] = ((part[0][r][ci] + part[1][r][ci]) + part[2][r][ci]) + part[3][r][ci];
+        }
+        if constexpr (ROT) {
+            r2d_fwht_wave<128>(v, lane);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) v[c] *= 0.08838834764831845f;
+        }
+        const uint2 out4 = make_uint2(bf16x2_rne(v[0], v[1]), bf16x2_rne(v[2], v[3]));
+        *(uint2*)(y + (long)r * m.yr + (long)head * m.yh + col0 + lane * 4) = out4;
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+/* Direct non-DPP v_dot2_f32_f16 tiled GEMM for mode=absorb (M > 8, aligned):
+ * Replaces emulated DPP8 WMMA + load_tr_b128 (V=256, 236B spill, 768 ds_bpermute) with native
+ * v_dot2_f32_f16, bank-free LDS staging (12.5 KiB), V <= 96, PRIV=0, and in-register WHT128. */
+template <bool ROT, int BM, typename CH>
+__global__ __launch_bounds__(BM * 4) void kv_absorb_tiled_fdot2_kernel(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+    uint16_t* __restrict__ y, KvProjectMeta m) {
+    static_assert(BM == 32 || BM == 64, "BM 32 (4 waves) or 64 (8 waves)");
+    constexpr int NT = BM * 4;
+    constexpr int NW = BM / 8;
+    if constexpr (CH::on) r2d_chain_wait();
+
+    __shared__ uint32_t sX[BM][18];
+    __shared__ uint32_t sW[4][16][32];
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, wave = tid >> 5;
+    const int col0 = (int)blockIdx.x * 128;
+    const int head = (int)blockIdx.y;
+    const int t0 = (int)blockIdx.z * BM;
+    const uint16_t* const wb = w + (long)head * kRows * m.wp + col0;
+
+    float acc[8][4];
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[r][c] = 0.0f;
+
+    const int xr_row = tid >> 2;
+    const int xr_c8 = (tid & 3) * 8;
+    const int tg_load = min(t0 + xr_row, m.rows - 1);
+    const uint16_t* const xp_load = x + (long)tg_load * m.xr + (long)head * m.xh + xr_c8;
+
+    for (int kb = 0; kb < kKd; kb += 32) {
+        /* 1. Stage X[BM][32] -> sX[BM][16 f16x2] */
+        const uint4 xf = _hy4_bf16x8_to_f16x8(*(const uint4*)(xp_load + kb));
+        uint32_t* const sxp = &sX[xr_row][(tid & 3) * 4];
+        sxp[0] = xf.x; sxp[1] = xf.y; sxp[2] = xf.z; sxp[3] = xf.w;
+
+        /* 2. Stage W[32][128] -> sW[4][16][32] (bank-free paired f16x2 along K) */
+#pragma unroll
+        for (int idx = tid; idx < 256; idx += NT) {
+            const int k2 = idx >> 4;
+            const int cg = (idx & 15) * 8;
+            const int l0 = (idx & 15) * 2;
+            const uint4 fl = _hy4_bf16x8_to_f16x8(*(const uint4*)(wb + (long)(kb + 2 * k2) * m.wp + cg));
+            const uint4 fh = _hy4_bf16x8_to_f16x8(*(const uint4*)(wb + (long)(kb + 2 * k2 + 1) * m.wp + cg));
+            sW[0][k2][l0]     = __builtin_amdgcn_perm(fh.x, fl.x, 0x05040100u);
+            sW[1][k2][l0]     = __builtin_amdgcn_perm(fh.x, fl.x, 0x07060302u);
+            sW[2][k2][l0]     = __builtin_amdgcn_perm(fh.y, fl.y, 0x05040100u);
+            sW[3][k2][l0]     = __builtin_amdgcn_perm(fh.y, fl.y, 0x07060302u);
+            sW[0][k2][l0 + 1] = __builtin_amdgcn_perm(fh.z, fl.z, 0x05040100u);
+            sW[1][k2][l0 + 1] = __builtin_amdgcn_perm(fh.z, fl.z, 0x07060302u);
+            sW[2][k2][l0 + 1] = __builtin_amdgcn_perm(fh.w, fl.w, 0x05040100u);
+            sW[3][k2][l0 + 1] = __builtin_amdgcn_perm(fh.w, fl.w, 0x07060302u);
+        }
+        __syncthreads();
+
+        /* 3. Compute 8x4 output tile via native v_dot2_f32_f16 */
+        const int rw0 = wave * 8;
+#pragma unroll
+        for (int k2 = 0; k2 < 16; ++k2) {
+            const uint32_t w0 = sW[0][k2][lane];
+            const uint32_t w1 = sW[1][k2][lane];
+            const uint32_t w2 = sW[2][k2][lane];
+            const uint32_t w3 = sW[3][k2][lane];
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const uint32_t xv = sX[rw0 + r][k2];
+                acc[r][0] = kv_fdot2(xv, w0, acc[r][0]);
+                acc[r][1] = kv_fdot2(xv, w1, acc[r][1]);
+                acc[r][2] = kv_fdot2(xv, w2, acc[r][2]);
+                acc[r][3] = kv_fdot2(xv, w3, acc[r][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int rw0 = t0 + wave * 8;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int tg = rw0 + r;
+        if (tg >= m.rows) break;
+        if constexpr (ROT) {
+            r2d_fwht_wave<128>(acc[r], lane);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[r][c] *= 0.08838834764831845f;
+        }
+        const uint2 out4 = make_uint2(bf16x2_rne(acc[r][0], acc[r][1]),
+                                      bf16x2_rne(acc[r][2], acc[r][3]));
+        *(uint2*)(y + (long)tg * m.yr + (long)head * m.yh + col0 + lane * 4) = out4;
+    }
+    (void)NW;
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+/* Fallback unaligned GEMV for decode (mode=absorb, M <= 8, !vec): zero ds_bpermute_b32. */
 template <bool ROT, typename CH>
 __global__ __launch_bounds__(128) void kv_absorb_gemv_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
@@ -700,11 +879,11 @@ __global__ __launch_bounds__(128) void kv_absorb_gemv_kernel(
         const int lane = tid & 31;
         for (int r = 0; r < n_r; ++r) {
             float v = acc[r];
-#pragma unroll
-            for (int h = 1; h < 32; h <<= 1) {
-                const float o = __shfl_xor(v, h, 32);
-                v = (lane & h) ? (o - v) : (v + o);
-            }
+            { const float o = r2d_xor_lane<1>(v);  v = (lane & 1)  ? (o - v) : (v + o); }
+            { const float o = r2d_xor_lane<2>(v);  v = (lane & 2)  ? (o - v) : (v + o); }
+            { const float o = r2d_xor_lane<4>(v);  v = (lane & 4)  ? (o - v) : (v + o); }
+            { const float o = r2d_xor_lane<8>(v);  v = (lane & 8)  ? (o - v) : (v + o); }
+            { const float o = r2d_xor_lane<16>(v); v = (lane & 16) ? (o - v) : (v + o); }
             rw[tid] = v;
             __syncthreads();
             {
@@ -734,6 +913,26 @@ int kvp_pick(RadStream s, unsigned heads, int mb, bool vec, bool chain, bool sta
              const KvProjectMeta& m) {
     if constexpr (ABSORB && !GATE) {
         if (m.rows <= 8) {
+            if (vec) {
+                const dim3 grid(kLatent / 128, heads, 1u);
+                if (m.rows <= 4) {
+                    if (rot) {
+                        return chain ? R2D_EMIT(s, (kv_absorb_gemv_vec_kernel<true, 4, r4dchain>), grid, dim3(128), 0, x, w, y, m)
+                                     : R2D_EMIT(s, (kv_absorb_gemv_vec_kernel<true, 4, R2dUnchained>), grid, dim3(128), 0, x, w, y, m);
+                    } else {
+                        return chain ? R2D_EMIT(s, (kv_absorb_gemv_vec_kernel<false, 4, r4dchain>), grid, dim3(128), 0, x, w, y, m)
+                                     : R2D_EMIT(s, (kv_absorb_gemv_vec_kernel<false, 4, R2dUnchained>), grid, dim3(128), 0, x, w, y, m);
+                    }
+                } else {
+                    if (rot) {
+                        return chain ? R2D_EMIT(s, (kv_absorb_gemv_vec_kernel<true, 8, r4dchain>), grid, dim3(128), 0, x, w, y, m)
+                                     : R2D_EMIT(s, (kv_absorb_gemv_vec_kernel<true, 8, R2dUnchained>), grid, dim3(128), 0, x, w, y, m);
+                    } else {
+                        return chain ? R2D_EMIT(s, (kv_absorb_gemv_vec_kernel<false, 8, r4dchain>), grid, dim3(128), 0, x, w, y, m)
+                                     : R2D_EMIT(s, (kv_absorb_gemv_vec_kernel<false, 8, R2dUnchained>), grid, dim3(128), 0, x, w, y, m);
+                    }
+                }
+            }
             const dim3 grid(kLatent / 128, heads, (unsigned)((m.rows + 3) / 4));
             if (rot) {
                 return chain ? R2D_EMIT(s, (kv_absorb_gemv_kernel<true, r4dchain>), grid, dim3(128), 0, x, w, y, m)
@@ -741,6 +940,25 @@ int kvp_pick(RadStream s, unsigned heads, int mb, bool vec, bool chain, bool sta
             } else {
                 return chain ? R2D_EMIT(s, (kv_absorb_gemv_kernel<false, r4dchain>), grid, dim3(128), 0, x, w, y, m)
                              : R2D_EMIT(s, (kv_absorb_gemv_kernel<false, R2dUnchained>), grid, dim3(128), 0, x, w, y, m);
+            }
+        }
+        if (vec) {
+            if (m.rows <= 64) {
+                const dim3 grid(kLatent / 128, heads, (unsigned)((m.rows + 31) / 32));
+                if (rot) {
+                    return chain ? R2D_EMIT(s, (kv_absorb_tiled_fdot2_kernel<true, 32, r4dchain>), grid, dim3(128), 0, x, w, y, m)
+                                 : R2D_EMIT(s, (kv_absorb_tiled_fdot2_kernel<true, 32, R2dUnchained>), grid, dim3(128), 0, x, w, y, m);
+                } else {
+                    return chain ? R2D_EMIT(s, (kv_absorb_tiled_fdot2_kernel<false, 32, r4dchain>), grid, dim3(128), 0, x, w, y, m)
+                                 : R2D_EMIT(s, (kv_absorb_tiled_fdot2_kernel<false, 32, R2dUnchained>), grid, dim3(128), 0, x, w, y, m);
+                }
+            } else {
+                const dim3 grid(kLatent / 128, heads, (unsigned)((m.rows + 63) / 64));
+                if (rot) {
+                    return R2D_EMIT(s, (kv_absorb_tiled_fdot2_kernel<true, 64, R2dUnchained>), grid, dim3(256), 0, x, w, y, m);
+                } else {
+                    return R2D_EMIT(s, (kv_absorb_tiled_fdot2_kernel<false, 64, R2dUnchained>), grid, dim3(256), 0, x, w, y, m);
+                }
             }
         }
     }
