@@ -378,10 +378,10 @@ static_assert(kSamp + kBins <= kWideBins, "the sample and its histogram share th
 __device__ __forceinline__ void lds_kth(const uint32_t* keys, int cnt, uint32_t want,
                                         uint32_t* hist, uint32_t* suf, uint32_t* wsum,
                                         uint32_t* sh_T, uint32_t* sh_need, uint32_t* T,
-                                        uint32_t* need) {
+                                        uint32_t* need, int min_shift = 0) {
     const int t = (int)threadIdx.x;
     uint32_t fixed = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
+    for (int shift = 24; shift >= min_shift; shift -= 8) {
         for (int i = t; i < kBins; i += kThreads) hist[i] = 0;
         __syncthreads();
         const uint32_t mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
@@ -468,7 +468,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
         uint32_t ms = (uint32_t)(((uint64_t)topk * 2u * kSamp + (uint64_t)n - 1u) / (uint64_t)n) + 8u;
         if (ms > (uint32_t)kSamp) ms = (uint32_t)kSamp;
         uint32_t lo, lo_need;
-        lds_kth(samp, kSamp, ms, wide + kSamp, suf, wsum, &sh_T, &sh_need, &lo, &lo_need);
+        lds_kth(samp, kSamp, ms, wide + kSamp, suf, wsum, &sh_T, &sh_need, &lo, &lo_need, 16);
 
         /* ---- one pass: every key at or above the bound, with its block, in block order. */
         uint32_t* const lkey = wide + kBins;
@@ -549,9 +549,28 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
         /* ---- the first digit, over global memory. */
         for (int i = t; i < kWideBins; i += kThreads) wide[i] = 0;
         __syncthreads();
-        for (int b = t; b < n; b += kThreads) {
-            const uint32_t k = keyof<Signed>(sc[b], tb[b]);
-            if (k != 0u) atomicAdd(&wide[k >> kWideShift], 1u);
+        const bool vec_h = (((uintptr_t)sc | (uintptr_t)tb) & 15u) == 0u;
+        if (vec_h) {
+            const int n4 = n & ~3;
+            for (int b = t * 4; b < n4; b += kThreads * 4) {
+                const float4 sv = *(const float4*)(sc + b);
+                const int4   pv = *(const int4*)(tb + b);
+                const uint32_t k0 = keyof<Signed>(sv.x, pv.x), k1 = keyof<Signed>(sv.y, pv.y);
+                const uint32_t k2 = keyof<Signed>(sv.z, pv.z), k3 = keyof<Signed>(sv.w, pv.w);
+                if (k0 != 0u) atomicAdd(&wide[k0 >> kWideShift], 1u);
+                if (k1 != 0u) atomicAdd(&wide[k1 >> kWideShift], 1u);
+                if (k2 != 0u) atomicAdd(&wide[k2 >> kWideShift], 1u);
+                if (k3 != 0u) atomicAdd(&wide[k3 >> kWideShift], 1u);
+            }
+            for (int b = n4 + t; b < n; b += kThreads) {
+                const uint32_t k = keyof<Signed>(sc[b], tb[b]);
+                if (k != 0u) atomicAdd(&wide[k >> kWideShift], 1u);
+            }
+        } else {
+            for (int b = t; b < n; b += kThreads) {
+                const uint32_t k = keyof<Signed>(sc[b], tb[b]);
+                if (k != 0u) atomicAdd(&wide[k >> kWideShift], 1u);
+            }
         }
         __syncthreads();
 

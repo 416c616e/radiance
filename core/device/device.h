@@ -490,6 +490,9 @@ struct DeviceBackend {
     bool    (*trim_idle)(int device);
     /* Like vram_used, but only this process's allocations. Null without a process counter. */
     int     (*process_vram)(int device, int64_t* out);
+    /* Eagerly load and freeze registered device code modules onto the given cards while idle
+     * (avoids lazy hsa_executable_freeze() during live TP > 1 collectives). Null if unused. */
+    int     (*code_preload)(const int* cards, int n);
 };
 
 
@@ -519,6 +522,7 @@ int     dev_process_vram(int device, int64_t* out);
  * every plugin runs (1). */
 size_t  dev_code_mark();
 int     dev_code_runs(size_t from, size_t to, int device, std::string* why);
+int     dev_code_preload(const int* cards, int n);
 
 /* The current backend's DeviceBackend::integrated. */
 bool    dev_integrated(int device);
