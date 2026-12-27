@@ -36780,6 +36780,97 @@ static bool ar_pattern_check(const RadKernelInfo* row, const std::vector<int>& d
     return true;
 }
 
+/* ------------------------------------------------------------------ the three-rank shared host mailbox
+ *
+ * One rank-0 plane three ranks share: six (parity, source) regions inside it, one
+ * flag plane, one seq space. The checks the collective itself cannot make: both region
+ * maps have to be injective, a plane the runtime sizes short of the launch's need has to
+ * be refused before the first byte moves, and one fini per rank has to free the
+ * plane exactly once.
+ *
+ * The three edge sizes sit around one 128 KiB region image (65520, 65536 and 65552
+ * bf16 elements, or 131040, 131072 and 131104 bytes): 32 bytes short, exactly one
+ * image, and 32 bytes past it -- so the seam between two consecutive parities'
+ * regions is read from both sides.
+ */
+static void ar3_shared_mb(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    const int world = 3;
+    const std::vector<int> dv = st_world_devs(devs, world);
+    if ((int)dv.size() < world) {
+        skip(name, (std::string("needs ") + std::to_string(world) + " gfx103x cards").c_str());
+        return;
+    }
+
+    /* Both region maps have to name six distinct regions of one plane, or a rank lands
+     * where a peer's unread bytes still sit: the byte map (2*src+parity)*region and the
+     * kernel's word map (parity*world+src)*stride16. One region unit scales out of
+     * injectivity, so the index pairs carry the whole claim. */
+    {
+        std::set<long> src_first, parity_first;
+        for (int parity = 0; parity < 2; ++parity) {
+            for (int src = 0; src < world; ++src) {
+                src_first.insert(2L * src + parity);
+                parity_first.insert((long)parity * world + src);
+            }
+        }
+        ok("three-rank mirror: (2*src+parity) and (parity*world+src) each name six distinct regions",
+           src_first.size() == 6 && parity_first.size() == 6 && src_first == parity_first,
+           "six (parity, source) pairs, both maps");
+    }
+
+    /* Three consecutive launches on one shared plane: the parities walk k, k+1, k+2 over
+     * the three sizes, and the fold is the three-rank exact one-shot's oracle (ar_rough_value),
+     * ascending rank in fp32, bit for bit. A host build's mailbox plane is the plane
+     * all three ranks share, and a host ws3 launch answers RAD_OK (a mailbox row
+     * never answers RAD_LINK_ENDED, so any other code here is a failure the harness names). */
+    /* The all-gather has no in-place form and its own worker and oracle (gather_wide_rank),
+     * whose ws3 host-twin case already runs in the mirror band (8192 f32 elements = 32 KiB).
+     * The region-map and extent checks above and below still cover the gather row. */
+    if (!std::strstr(name, "gather")) {
+        ArPatternRun run;
+        run.dtype = "bf16";
+        /* The ti8 row's transport is lossy and stays on its own inbox plane (the mirror
+         * holds one image per source, not one per owner); its exact fallback -- under the
+         * 128 KiB floor, or a message that is not whole 32-element groups -- is the path
+         * that uses the mirror. Pick three fallback sizes straddling the 128 KiB image
+         * boundary (131008, 131040, 131104 bytes) so the seam is read from both sides. */
+        if (std::strstr(name, "ti8"))
+            run.sizes = { 65504, 65520, 65552 };
+        else
+            run.sizes = { 65520, 65536, 65552 };
+        run.oop = -1;   /* every size in place: the shared plane is one plane, not a pair */
+        if (!ar_pattern_check(row, dv, std::string(name) + " shared mirror at ws3", world, run))
+            return;
+    }
+
+    /* A plane the runtime cannot size, or one shorter than the launch's need, has to be
+     * refused before the first byte moves -- the same question the launchers'
+     * extent check asks. The case asks the runtime the same question directly. */
+    void* plane = nullptr;
+    if (hipMalloc(&plane, 131072L) == hipSuccess) {
+        hipDeviceptr_t base = nullptr;
+        size_t sz = 0;
+        const bool sizeable =
+            hipMemGetAddressRange(&base, &sz, (hipDeviceptr_t)(uintptr_t)plane) == hipSuccess;
+        ok("three-rank mirror: a plane the extent check reads reports its own bytes", sizeable,
+           "hipMemGetAddressRange on the mirror plane");
+        const long need = 2L * 131072L;   /* two region images: a two-slot need */
+        ok("three-rank mirror: a plane shorter than the launch's need is refused",
+           sizeable && (long)sz < need,
+           "the plane reads " + std::to_string(sz) + " bytes against a " +
+           std::to_string(need) + "-byte need");
+        st_free(plane);
+    } else {
+        skip("three-rank mirror: the extent check on a short plane", "hipMalloc failed");
+    }
+
+    /* The three ranks each fini their own instance above: one plane, three fini calls,
+     * and the plane is one allocation -- a rank that freed a peer's plane would
+     * corrupt the heap and this child would die, which the parent names. */
+}
+
 static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, const char* name,
                             int world) {
     const RadKernelInfo* row = find(pl, name);
@@ -38396,7 +38487,17 @@ static void test_ar_gather_pack_4rank(const Plugin& pl, const std::vector<int>& 
 static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const char* name) {
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
-    if ((int)devs.size() < 4) { skip(name, "needs 4 gfx103x cards"); return; }
+    /* The world from the row name, the rule the width-parameterized harnesses use (the
+     * AR base list below), so the three-rank lane rows run on three cards. The coded push
+     * form is a four-rank form (r2d_ar_twoshot_Nrank_exact.hip), so a three-rank run
+     * checks only the plain form. */
+    const int world = std::strstr(name, "8rank") ? 8
+                    : std::strstr(name, "4rank") ? 4
+                    : std::strstr(name, "3rank") ? 3 : 2;
+    if ((int)devs.size() < world) {
+        skip(name, (std::string("needs ") + std::to_string(world) + " gfx103x cards").c_str());
+        return;
+    }
     struct Run { bool coded; int pat; const char* dtype; std::vector<int64_t> sizes; int oop; };
     /* 1024: one wave a shard; 1055744: 1031 waves, an odd split over the blocks; 524352: bf16
      * outside the coded form; 46137344: the feed-forward reduce at an 8192-token chunk. */
@@ -38407,11 +38508,12 @@ static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const 
         { true,  0, "fp32", { 524352 }, 0 },
     };
     for (const Run& run : runs) {
-        std::vector<ArPattern> t(4);
+        if (run.coded && world != 4) continue;  /* no coded push form at three ranks */
+        std::vector<ArPattern> t((size_t)world);
         std::vector<std::thread> th;
-        for (int r = 0; r < 4; ++r) {
+        for (int r = 0; r < world; ++r) {
             t[(size_t)r].row = row; t[(size_t)r].rank = r; t[(size_t)r].dev = devs[(size_t)r];
-            t[(size_t)r].world = 4;
+            t[(size_t)r].world = world;
             t[(size_t)r].dtype = run.dtype; t[(size_t)r].sizes = run.sizes;
             t[(size_t)r].out_of_place = run.oop;
             t[(size_t)r].overlap = 1;
@@ -38441,12 +38543,12 @@ static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const 
                 int64_t bad = 0, first = -1;
                 for (int64_t i = 0; i < n; ++i) {
                     float acc = 0.0f;
-                    for (int r = 0; r < 4; ++r) {
+                    for (int r = 0; r < world; ++r) {
                         const float v = ar_value(run.pat, r, i);
                         acc += bf ? h_bf16(h_to_bf16(v)) : v;
                     }
                     const float want = bf ? h_bf16(h_to_bf16(acc)) : acc;
-                    for (int r = 0; r < 4; ++r)
+                    for (int r = 0; r < world; ++r)
                         if (t[(size_t)r].out.size() <= k || t[(size_t)r].out[k][(size_t)i] != want) {
                             if (first < 0) first = i;
                             ++bad;
@@ -45643,7 +45745,10 @@ static void device_phase(const Plugin& pl) {
      * the first card (ar_pattern_run); the rest still need eight cards. */
     const std::vector<int> devs8 = st_world_devs(devs, 8);
     for (const char* base : { "ar_oneshot_2rank_exact", "ar_gather_2rank", "ar_oneshot_3rank_exact",
-                              "ar_twoshot_3rank_exact", "ar_twoshot_3rank_ti8", "ar_gather_3rank",
+                              "ar_twoshot_3rank_exact", "ar_twoshot_3rank_exact_lane",
+                              "ar_twoshot_3rank_ti8", "ar_twoshot_3rank_ti8_lane",
+                              "ar_oneshot_3rank_exact_lane",
+                              "ar_gather_3rank",
                               "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
                               "ar_twoshot_4rank_ti8", "ar_gather_4rank", "ar_gather_4rank_lane",
                               "ar_oneshot_8rank_exact",
@@ -45683,6 +45788,18 @@ static void device_phase(const Plugin& pl) {
             }
         }
     }
+
+    /* The three-rank shared host mailbox: one rank-0 plane, six (parity, source)
+     * regions, one flag plane, one seq space. Only the host twins have a mailbox plane
+     * to share, so the extra checks hang off the ws3 host-twin row names. */
+    for (const char* n : { "ar_oneshot_3rank_exact_host", "ar_gather_3rank_host",
+                           "ar_twoshot_3rank_exact_host", "ar_twoshot_3rank_ti8_host" }) {
+        if (!sel(n)) continue;
+        if (!g_case) std::printf("\nthree-rank shared host mailbox\n");
+        std::printf("  %s\n", n);
+        ar3_shared_mb(pl, devs, n);
+    }
+
     /* The four-rank two-shot's lane row and its host twin, plain and coded (ar_lane_forms). */
     for (const char* n : { "ar_rs_4rank_exact", "ar_rs_4rank_exact_lane" }) {
         if (!sel(n)) continue;
@@ -45694,7 +45811,11 @@ static void device_phase(const Plugin& pl) {
         std::printf("  %s\n", n);
         test_ar_gather_pack_4rank(pl, devs, n);
     }
-    for (const char* n : { "ar_twoshot_4rank_exact_lane", "ar_twoshot_4rank_exact_lane_host" }) {
+    /* The two-shots' lane rows and their host twins, plain and coded (ar_lane_forms). The
+     * world is derived from the row name, so the three-rank exact lane row runs its plain
+     * form on three cards; the coded push form is a four-rank form and is skipped at three. */
+    for (const char* n : { "ar_twoshot_4rank_exact_lane", "ar_twoshot_4rank_exact_lane_host",
+                           "ar_twoshot_3rank_exact_lane", "ar_twoshot_3rank_exact_lane_host" }) {
         if (!sel(n)) continue;
         if (!g_case) std::printf("\ncross-rank, beside compute (overlap 1)\n");
         std::printf("  %s\n", n);

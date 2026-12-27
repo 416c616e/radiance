@@ -1108,6 +1108,12 @@ static const RadConstraint cArExact3[] = {
     C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_P2P,
 };
+/* The row above at `overlap` 1: the two-rank lane row's narrow 8 x 256 point (tArLane) beside
+ * compute at three ranks. Same predicate set as the wide row plus `overlap` 1. */
+static const RadConstraint cArExact3Lane[] = {
+    C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_EQ("overlap", 1), C_P2P,
+};
 static const RadConstraint cArExact4[] = {
     C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_P2P,
@@ -1122,6 +1128,14 @@ static const RadConstraint cArTsExact3[] = {
     C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_GE("numel", R2D_AR_WIDE_ONESHOT_MAX_ELEMS + 1), C_LE("numel", R2D_AR_TWOSHOT_WIDE_MAX_ELEMS),
     C_P2P,
+};
+/* The same at `overlap` 1 (tArTs3Lane), so a pipelined prefill at three ranks does not get the
+ * wide launch above, which holds a third of the card beside the other piece's work. Still no
+ * DIV: the three-rank shard stays uneven and ar_setup's 16-byte push check is all it needs. */
+static const RadConstraint cArTsExact3Lane[] = {
+    C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_GE("numel", R2D_AR_WIDE_ONESHOT_MAX_ELEMS + 1), C_LE("numel", R2D_AR_TWOSHOT_WIDE_MAX_ELEMS),
+    C_EQ("overlap", 1), C_P2P,
 };
 static const RadConstraint cArTsExact4[] = {
     C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
@@ -1160,6 +1174,12 @@ static const RadConstraint cArWht6Lane[] = {
 static const RadConstraint cArTi8Ts3[] = {
     C_EQ("world_size", 3), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 32),
     C_P2P,
+};
+/* The same at `overlap` 1 (tArTs3Lane). DIV 32, not 96: the three-rank split stays uneven in
+ * whole groups (r2d_ar_twoshot_3rank_ti8). */
+static const RadConstraint cArTi8Ts3Lane[] = {
+    C_EQ("world_size", 3), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 32),
+    C_EQ("overlap", 1), C_P2P,
 };
 static const RadConstraint cArTi8Ts4[] = {
     C_EQ("world_size", 4), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 128),
@@ -2084,6 +2104,19 @@ static const RadTunable tArQ84[] = {
 static const int64_t kArNblocksLane4[] = { 0, 4, 8, 16, 24 };
 static const RadTunable tArTs4Lane[] = {
   { "nblocks",  kArNblocksLane4, NELEM(kArNblocksLane4), 4, "blocks in the grid. 0 = scale with the message and clamp" },
+  { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "threads per block" },
+  { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_waitcnt_vscnt, 1 = vmcnt" },
+  { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
+  { "ts_min",   kArTsMin,    NELEM(kArTsMin),    32768, "unused here (tAr says why it is declared)" },
+};
+/* The same axes at three ranks (tArTs3Lane): the 4 x 1024 lane point, and the block list stops
+ * at 16 where the four-rank list runs to 24 -- a third of the message is a wider shard than a
+ * quarter, so the same grid covers more per block and 16 already covers the measured prefill
+ * band (2048-row pieces). No point below the 4-block default has run on three cards; the entry
+ * clamps the grid (r2d_ar_entry.hip) so a stale tune cache cannot re-widen it. */
+static const int64_t kArNblocksLane3[] = { 0, 4, 8, 16 };
+static const RadTunable tArTs3Lane[] = {
+  { "nblocks",  kArNblocksLane3, NELEM(kArNblocksLane3), 4, "blocks in the grid. 0 = scale with the message and clamp" },
   { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "threads per block" },
   { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_waitcnt_vscnt, 1 = vmcnt" },
   { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
@@ -5138,6 +5171,23 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_twoshot_3rank_exact, nullptr, nullptr, nullptr,
   r2d_shape_all_reduce },
 
+/* The row above at `overlap` 1: the same entry point and the same arithmetic, a narrow launch
+ * that leaves the CUs to the compute running beside it (tArTs3Lane). The three-rank shard stays
+ * uneven, so no even-shard requirement is added; the entry clamps the grid so a stale tune
+ * count cannot re-widen the launch beside the other piece's work (r2d_ar_entry.hip). */
+{ "ar_twoshot_3rank_exact_lane", "all_reduce", "ar",
+  "all-reduce (sum), reduce-scatter + all-gather over P2P IPC scratch; narrow launch beside "
+  "compute",
+  "exactly 3 ranks, all peer-accessible, overlap 1; messages above "
+  R2D_XSTR(R2D_AR_WIDE_ONESHOT_MAX_ELEMS) " elements; shards as even as the word count allows; "
+  "in place; cudagraph-safe",
+  "bf16 / fp16 / fp32 payload, fp32 accumulate in ascending rank order, bit-identical across ranks "
+  "and to the wide row",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_TWOSHOT + 1,
+  ROW(cArTsExact3Lane), ROW(tArTs3Lane), nullptr,
+  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_twoshot_3rank_exact, nullptr, nullptr, nullptr,
+  r2d_shape_all_reduce },
+
 { "ar_twoshot_4rank_exact", "all_reduce", "ar",
   "all-reduce (sum), reduce-scatter + all-gather over P2P IPC scratch, per-block pipelined "
   "handshake",
@@ -5317,6 +5367,19 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cArExact3), ROW(tAr), nullptr,
   r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_oneshot_3rank_exact, nullptr, nullptr, nullptr,
   r2d_shape_all_reduce },
+
+/* The row above at `overlap` 1: the same entry point and arithmetic, the two-rank lane row's
+ * narrow 8 x 256 point (tArLane) beside compute. The one-shot's own (ws-1)*N push is small
+ * enough that the wide grid fits beside a GEMM already, so only the block ceiling changes. */
+{ "ar_oneshot_3rank_exact_lane", "all_reduce", "ar",
+  "all-reduce (sum), one-shot push over P2P IPC scratch, narrow launch beside compute",
+  "exactly 3 ranks, all peer-accessible, overlap 1; one scratch slot per (parity, source rank); "
+  "in place; cudagraph-safe",
+  "bf16 / fp16 / fp32 payload, fp32 accumulate, bit-identical across ranks and to the wide row",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT + 1,
+  ROW(cArExact3Lane), ROW(tArLane), nullptr,
+  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_oneshot_3rank_exact, nullptr, nullptr, nullptr,
+  r2d_shape_all_reduce },
 { "ar_oneshot_4rank_exact", "all_reduce", "ar",
   "all-reduce (sum), one-shot push over P2P IPC scratch, per-block handshake",
   "exactly 4 ranks, all peer-accessible; one scratch slot per (parity, source rank); in "
@@ -5346,6 +5409,22 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "ascending rank order, bit-identical across ranks",
   RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT,
   ROW(cArTi8Ts3), ROW(tAr), nullptr,
+  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_twoshot_3rank_ti8, nullptr, nullptr, nullptr,
+  r2d_shape_all_reduce },
+
+/* The row above at `overlap` 1: the same entry point and the same arithmetic, a launch that
+ * leaves the CUs to the compute running beside it (tArTs3Lane). Uneven shard split, so
+ * no even-group requirement is added; the entry clamps the grid so a stale tune count
+ * cannot re-widen the launch beside the other piece's work (r2d_ar_entry.hip). */
+{ "ar_twoshot_3rank_ti8_lane", "all_reduce", "ar",
+  "all-reduce (sum), reduce-scatter + all-gather on the tiered-int8 wire -- lossy; narrow launch "
+  "beside compute",
+  "exactly 3 ranks, all peer-accessible, overlap 1; groups of 32, split over the shards as evenly "
+  "as they divide; under min_bytes the exact one-shot; cudagraph-safe",
+  "bf16 / fp16 payload, int8 + fp16 scale + u32 record per group on the wire, fp32 accumulate in "
+  "ascending rank order, bit-identical across ranks and to the wide row",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT + 1,
+  ROW(cArTi8Ts3Lane), ROW(tArTs3Lane), nullptr,
   r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_twoshot_3rank_ti8, nullptr, nullptr, nullptr,
   r2d_shape_all_reduce },
 
