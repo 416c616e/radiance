@@ -52,11 +52,11 @@ Because GitHub-hosted PR runners do not have AMD GPUs attached, **PRs that modif
 
 ## PR & CI Process
 
-Every PR targeting `gfx1030` or `feat/**` runs [`PR CI`](.github/workflows/pr-ci.yml), and every PR (regardless of target branch) runs [`PR Policy`](.github/workflows/pr-policy.yml) on GitHub-hosted `ubuntu-latest` runners:
+Every PR targeting `gfx1030` or `feat/**` runs [`PR CI`](.github/workflows/pr-ci.yml), and every PR (regardless of target branch) runs [`PR Policy`](.github/workflows/pr-policy.yml) on the configured `RADIANCE_RUNNER` runners (falling back to `ubuntu-latest` on forks):
 
 | Check | What It Verifies |
 |---|---|
-| **PR Policy** | Base branch (`gfx1030`, never `upstream`; `feat/*` requires `stacked-pr` label), `<area>: <summary>` title, required PR template sections, upstream acknowledgment under `## Upstream / Fork Diff Impact` when files outside `libgfx1030/` change, and GPU verification fields when `libgfx1030/` or `.hip` files change |
+| **PR Policy** | Base branch (`gfx1030`, never `upstream`; `feat/*` requires `stacked-pr` label), `<area>: <summary>` title, required PR template sections, upstream acknowledgment under `## Upstream / Fork Diff Impact` when files outside `libgfx1030/` change, GPU verification fields when `libgfx1030/` or `.hip` files change, and workflow `runs-on:` entries using `vars.RADIANCE_RUNNER` or `vars.RADIANCE_IMAGE_RUNNER` |
 | **AI Template Audit (Advisory)** | Non-blocking GitHub Models semantic check of PR description vs. changed files |
 | **Static & Hygiene** | `vendor_sums.sh`, `artifact_sums.sh`, `dashboard_embed.py check`, `page_rules.sh`, `gpu_kernel_audit.py` (including PR-modified `libgfx1030` files) |
 | **Host Build & Fast Tests** | Host-only build (`-DRAD_WITH_HIP=OFF`) + `ctest -L '^fast$'` |
