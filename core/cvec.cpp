@@ -292,7 +292,8 @@ const char* canonical_arch_family(const std::string& s) {
     if (n == "qwen35" || n == "qwen35moe" || n == "qwen3_5" || n == "qwen3_5_moe")
         return "qwen35";
     if (n == "qwen4exp" || n == "qwen3_8" || n == "qwen4" || n == "qwen4_moe" ||
-        n == "qwen4_exp" || n == "qwen4_exp_moe" || n == "qwen3_8_flash_next")
+        n == "qwen4_exp" || n == "qwen4_exp_moe" || n == "qwen4_35b_a3b" ||
+        n == "qwen3_8_flash_next")
         return "qwen4exp";
     if (n == "deepseek41" || n == "deepseek4" || n == "deepseek_v4" || n == "deepseek_v4_1" ||
         n == "dsv4" || n == "dsv41" || n == "deepseek2")

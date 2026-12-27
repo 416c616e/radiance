@@ -2155,6 +2155,7 @@ TEST(glp_arch_hint_aliases_and_cross_family_refusal) {
         CHECK_EQ(l.rc == RAD_OK, expect_ok);
     };
     check_alias("qwen3_5", "qwen35", 1, nullptr, true);
+    check_alias("qwen4-35b-a3b", "qwen4exp", 1, "residual_stream_post_layer", true);
     check_alias("dsv41", "deepseek41", 3, "hc_fold_pre_engram", true);
     check_alias("glm_moe_dsa", "glm5next", 3, "hc_fold_pre_engram", true);
     check_alias("gemma4", "qwen4exp", 1, nullptr, false);
