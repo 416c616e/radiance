@@ -191,11 +191,11 @@ bool ar8_own_link(R2dArLink* l) {
 const int* ar8_weights_for(const ArInst* in, long numel) {
     return in->shard_weighted && numel >= in->weights_min ? in->shard_w : nullptr;
 }
-long long ar8_pieces_for(const ArInst* in, long numel, long long asked) {
+long long ar8_pieces_for(const ArInst* in, long numel, long long asked, bool lane = false) {
     if (numel < in->pieces_min) return 1;
     if (asked > 0) return asked;
     return in->world == 4 ? r2d_ar4_auto_pieces(numel)
-         : in->world == 3 ? r2d_ar3_auto_pieces(numel) : r2d_ar8_auto_pieces(numel);
+         : in->world == 3 ? r2d_ar3_auto_pieces(numel, lane) : r2d_ar8_auto_pieces(numel);
 }
 
 /* The eight-rank two-shot's settings, fixed before anything is sized: each rank publishes its own
@@ -1534,12 +1534,13 @@ extern "C" int r2d_rad_ar_twoshot_3rank_exact(const RadArgs* a, RadStream s) {
      * rule; a launch's `pieces` parameter overrides it. */
     const long long asked = r2d_pgeti_or(a->p, a->n_p, "pieces", in->pieces);
     if (asked < 0 || asked > R2D_AR_TS_MAX_PIECES) return RAD_E_INVAL;
-    const long long pieces = ar8_pieces_for(in, c.numel, asked);
+    const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
+    const long long pieces = ar8_pieces_for(in, c.numel, asked, lane);
     /* The lane row (overlap 1) shares this entry point: the resolved point is 4 blocks of
      * 1024 and nothing here runs a wider grid than 16 blocks, so a stale tune cache that
      * names the wide ws3 rule's count (24 blocks) cannot re-widen this launch beside the
      * other piece's work. */
-    if (r2d_geti_or(a, "overlap", 0) == 1 && c.nblocks > 4)
+    if (lane && c.nblocks > 4)
         c.nblocks = 4;
     /* The two-shot stays on its own inbox plane: its slot layout is one shard image per
      * (source, owner) pair, and in the shared mirror plane every owner's region collapses
