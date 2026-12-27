@@ -624,13 +624,15 @@ int  r2d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  r2d_rad_ar_hc_write(const RadArgs*, RadStream);
-/* ar_hc_write at four ranks, exact wire only, on an instance of the wide family keyed by its own
- * M bound. */
+/* ar_hc_write at three and four ranks, exact wire only, on an instance of the wide family keyed by
+ * its own M bound. */
 int  r2d_rad_ar_hc_wide_init(const RadParam*, int, int rank, int world, void** out);
+int  r2d_rad_ar_hc_write_3rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_hc_write_4rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_gather_hc_write(const RadArgs*, RadStream);
 int64_t r2d_rad_ar_gather_hc_write_scratch(const RadArgs*);
-/* ar_gather_hc_write at four ranks, exact wire only, on an instance from the same init. */
+/* ar_gather_hc_write at three and four ranks, exact wire only, on an instance from the same init. */
+int  r2d_rad_ar_gather_hc_write_3rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_gather_hc_write_4rank(const RadArgs*, RadStream);
 
 /* -- GEMM (r2d_gemm_*.hip) -- */
@@ -1141,8 +1143,11 @@ int     r2d_rad_engram_gate               (const RadArgs*, RadStream);
 int     r2d_rad_engram_gate_ihc_attn      (const RadArgs*, RadStream);
 int     r2d_rad_ihc_pre                   (const RadArgs*, RadStream);
 int     r2d_rad_ihc_post                  (const RadArgs*, RadStream);
+int     r2d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs*, RadStream);
 int     r2d_rad_rmsnorm_ihc_junction      (const RadArgs*, RadStream);
 int     r2d_rad_gate_mul                  (const RadArgs*, RadStream);
+int     r2d_rad_qsa_work_pool_tail        (const RadArgs*, RadStream);
+int     r2d_rad_qsa_norm_work_pool_tail   (const RadArgs*, RadStream);
 int     r2d_rad_idx_pool_gated            (const RadArgs*, RadStream);
 int     r2d_rad_idx_pool_gated_fp8        (const RadArgs*, RadStream);
 int     r2d_rad_idx_pool_gated_i8         (const RadArgs*, RadStream);
@@ -1153,6 +1158,7 @@ int     r2d_rad_mla_expand_gate_had_quant_i8g(const RadArgs*, RadStream);
 int     r2d_rad_mla_kv_split              (const RadArgs*, RadStream);
 int     r2d_rad_mla_attn_paged_sink       (const RadArgs*, RadStream);
 int64_t r2d_rad_mla_attn_paged_sink_scratch(const RadArgs*);
+int     r2d_rad_mla_row_norm_rope_store   (const RadArgs*, RadStream);
 int     r2d_rad_mla_attn_sel_sink         (const RadArgs*, RadStream);
 int64_t r2d_rad_mla_attn_sel_sink_scratch (const RadArgs*);
 int     r2d_rad_attn_kv_sink_h256         (const RadArgs*, RadStream);

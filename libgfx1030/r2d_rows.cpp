@@ -1712,6 +1712,15 @@ static const RadConstraint cArHcWrite[] = {
     C_EQ("world_size", 2),
     C_P2P,
 };
+/* The same at three ranks, with the wide family's handshake (r2d_ar_wide.h). Exact wire only: the
+ * three-rank lossy wire is the ti8 two-shot, which has no fused form, so `wire` 6 misses selection
+ * and the caller keeps the unfused pair. Callers must state `wire` 0, since a constraint on an
+ * absent key does not hold; init and the entry refuse other wires. */
+static const RadConstraint cArHcWrite3[] = {
+    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 3), C_EQ("wire", 0),
+    C_P2P,
+};
 /* The same at four ranks, with the wide family's handshake (r2d_ar_wide.h). Exact wire only: the
  * four-rank lossy wire is the ti8 two-shot, which has no fused form, so `wire` 6 misses selection
  * and the caller keeps the unfused pair. Callers must state `wire` 0, since a constraint on an
@@ -1725,6 +1734,12 @@ static const RadConstraint cArHcWrite4[] = {
 static const RadConstraint cArGatherHcWrite[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2), C_GE("top_k", 1), C_LE("top_k", 64),
+    C_P2P,
+};
+/* The same at three ranks, exact wire only (see cArHcWrite3). */
+static const RadConstraint cArGatherHcWrite3[] = {
+    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 3), C_EQ("wire", 0), C_GE("top_k", 1), C_LE("top_k", 64),
     C_P2P,
 };
 /* The same at four ranks, exact wire only (see cArHcWrite4). */
@@ -6793,6 +6808,22 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_ar_ln_init, r2d_rad_ar_fini, r2d_rad_ar_hc_write, nullptr, nullptr, nullptr,
   r2d_shape_ar_hc_write },
 
+{ "ar_hc_write_3rank", "ar_hc_write", "norm",
+  "the three-rank exact all-reduce and the gated residual's write that follows it, in one kernel: "
+  "h[s] += inj[s] * y over the reduced y",
+  "exactly 3 ranks, all peer-accessible; exact wire only; n a multiple of 8 and y unpitched, "
+  "because y is the message and a block pushes it as 16B words; the stream pitch a multiple of 8; "
+  "hc 2..8; the wide one-shot's handshake, slots and block partition, on an instance keyed by "
+  "its own M bound -- the wide family's flag/seq/slot discipline is what lets it share a stream, "
+  "or an instance where the keys agree, with the plain all-reduce; cudagraph-safe",
+  "bf16 throughout; the sum in fp32 in ascending rank order and rounded to bf16 exactly as the "
+  "three-rank exact all-reduce stores it, and the write in hc_write's arithmetic over that bf16 "
+  "value -- byte-identical to the pair it replaces",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArHcWrite3), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_hc_write_3rank, nullptr, nullptr, nullptr,
+  r2d_shape_ar_hc_write },
+
 { "ar_hc_write_4rank", "ar_hc_write", "norm",
   "the four-rank exact all-reduce and the gated residual's write that follows it, in one kernel: "
   "h[s] += inj[s] * y over the reduced y",
@@ -6823,6 +6854,26 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cArGatherHcWrite), ROW(tAr), nullptr,
   r2d_rad_ar_ln_init, r2d_rad_ar_fini, r2d_rad_ar_gather_hc_write,
+  r2d_rad_ar_gather_hc_write_scratch, nullptr, nullptr,
+  r2d_shape_ar_gather_hc_write, nullptr, r2d_fuse_ar_gather_hc_write },
+
+{ "ar_gather_hc_write_3rank", "ar_gather_hc_write", "norm",
+  "moe_gather folded in front of the three-rank ar_hc_write: each block sums its words' tokens "
+  "back from the routed experts' rows, keeps the result as its message and pushes it, and then "
+  "reduces and writes exactly as ar_hc_write_3rank does",
+  "exactly 3 ranks, all peer-accessible; exact wire only; n a multiple of 8, y unpitched and "
+  "y_expert's pitch a multiple of 8, because both move as 16B words; top_k <= 64; the stream "
+  "pitch a multiple of 8; hc 2..8; the wide one-shot's handshake and slots, on an instance keyed "
+  "by its own M bound as ar_hc_write_3rank's is; the grid widened until a block's slot table fits "
+  "in LDS, or the inverse table in the scratch where that would take more blocks than the "
+  "reduction asks for; cudagraph-safe",
+  "bf16 throughout; the gather's sums and narrows are moe_gather's (round-to-nearest-even, the "
+  "shared arm's product rounded before the add), the sum in fp32 in ascending rank order and "
+  "rounded to bf16 exactly as the three-rank exact all-reduce stores it, and the write in "
+  "hc_write's arithmetic over that bf16 value -- byte-identical to the three kernels it replaces",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArGatherHcWrite3), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_gather_hc_write_3rank,
   r2d_rad_ar_gather_hc_write_scratch, nullptr, nullptr,
   r2d_shape_ar_gather_hc_write, nullptr, r2d_fuse_ar_gather_hc_write },
 
@@ -7167,7 +7218,7 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
 
 { "attn_dense_h128_bf16", "attn_dense", "attn",
   "dense varlen attention over cu_seqlens, causal or bidirectional",
-  "head_dim 128, 1/2/4/8 query heads a KV head",
+  "head_dim 128, 1..8 query heads a KV head",
   "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cAttnDenseH128), NOTUNE,
@@ -7175,7 +7226,7 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
 
 { "attn_cross_h128_bf16", "attn_cross", "attn",
   "dense varlen attention with the keys bounded apart from the queries (cross attention)",
-  "head_dim 128, 1/2/4/8 query heads a KV head; attn_dense_h128's kernel",
+  "head_dim 128, 1..8 query heads a KV head; attn_dense_h128's kernel",
   "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cAttnDenseH128), NOTUNE,
@@ -7548,7 +7599,7 @@ const std::vector<HostTwin>& host_twins() {
         std::vector<HostTwin> t;
         for (const RadKernelInfo& k : kKernels) {
             const RadInitFn init = host_init_for(k.init);
-            if (!init) continue;
+            if (!init || !std::strcmp(k.name, "ar_rmsnorm_ihc_junction_4rank")) continue;
             HostTwin h;
             h.c.assign(k.constraints, k.constraints + k.n_constraints);
             int p2p = 0;
@@ -7703,6 +7754,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind
          * the routed gather (the exact wire's kernels; the rotated wire's stay plain) */
         "ar_hc_write", "ar_gather_hc_write",
+        "ar_hc_write_3rank", "ar_gather_hc_write_3rank",
         "ar_hc_write_4rank", "ar_gather_hc_write_4rank",
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
         "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
@@ -7780,13 +7832,23 @@ extern "C" int rad_kernel_chain(int i) {
     /* libr2d's own beyond libr4d's list: rows whose libr2d launch has a chained form where
      * libr4d's has none or folds the op elsewhere (the tp1 hc_write, the rotated int8 quantiser's
      * row beside quant_act_i8g's, the grouped GEMM's gather). */
-    static const char* const kChainedR2d[] = { "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
-                                                "had_quant_act_i8g", "moe_gather_bf16" };
+    static const char* const kChainedR2d[] = {
+        "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
+        "had_quant_act_i8g", "moe_gather_bf16",
+        /* Hy4.1-flash decode chain (all implement r4dchain wait/done): */
+        "mla_attn_paged_sink_bf16", "mla_attn_sel_sink_bf16",
+        "ihc_pre_bf16", "ihc_post_bf16", "rmsnorm_ihc_junction_bf16", "gate_mul_bf16",
+        "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
+        "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16",
+        "engram_gate_bf16", "engram_gate_ihc_attn_bf16",
+        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16_cols", "dfly_sel_i32"
+    };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;
     static const char* const kChainedHostTwins[] = {
         "ar_mhc_post_3rank_host", "ar_hc_write_host", "ar_gather_hc_write_host",
-        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host",
+        "ar_hc_write_3rank_host", "ar_gather_hc_write_3rank_host",
+        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host", "ar_rmsnorm_ihc_junction_4rank_host",
     };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;

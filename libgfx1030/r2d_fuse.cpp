@@ -741,8 +741,8 @@ extern "C" int r2d_fuse_attn_paged_gate_had_quant(const RadParam* p, int n_p, ui
  * Two declared ops with nothing in between: the gather writes `y`, the message that is then
  * reduced in place and written into the streams. The shared-arm pair is optional at the same
  * positions in both ops, so its absence propagates through the wiring. `wire` and `world_size` go
- * to the reducing step unchanged; `world_size` 4 selects ar_hc_write_4rank, as the four-rank row
- * runs.
+ * to the reducing step unchanged; `world_size` 3 or 4 selects ar_hc_write_3rank or _4rank, as those
+ * rows run.
  */
 extern "C" int r2d_fuse_ar_gather_hc_write(const RadParam* p, int n_p, uint64_t present, int step,
                                            RadFuseStep* out) {
