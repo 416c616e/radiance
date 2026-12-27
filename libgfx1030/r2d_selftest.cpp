@@ -4445,6 +4445,102 @@ static void moe_gather_at(const Plugin& pl, const RadKernelInfo* r, const MoeGat
     }
 }
 
+/* TP8 QFN sparse-drop stress check for moe_gather_bf16: 7/8 slots dropped (~1/8 local experts)
+ * plus tokens 0, 17, 63, 114 forced to have all 10 slots dropped, bf16 routing weights, no shared
+ * arm, and a 64-byte 0xa5 sentinel tail guarding d_y against out-of-bounds writes. */
+static void moe_gather_tp8_sparse(const Plugin& pl, const RadKernelInfo* r) {
+    const int64_t M = 115, n = 2560, k = 10, NS = M * k;
+    const std::string at = " (TP8 sparse M=115, n=2560, top 10, all-dropped tokens)";
+    uint64_t rs = 0xD1B54A32D192ED03ull;
+    auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+    auto is_all_dropped = [](int64_t t) { return t == 0 || t == 17 || t == 63 || t == 114; };
+    std::vector<int32_t> ex((size_t)NS, -1), sorted((size_t)NS, -1);
+    for (int64_t t = 0; t < M; ++t) {
+        if (is_all_dropped(t)) continue;
+        for (int64_t j = 0; j < k; ++j) {
+            const uint64_t v = rnd();
+            ex[(size_t)(t * k + j)] = (v % 8 == 0) ? (int32_t)((v >> 8) % 64) : -1;
+        }
+    }
+    {
+        int64_t pos = 0;
+        for (int32_t e = 0; e < 64; ++e)
+            for (int64_t i = 0; i < NS; ++i)
+                if (ex[(size_t)i] == e) sorted[(size_t)pos++] = (int32_t)i;
+    }
+    std::vector<uint16_t> ye((size_t)(NS * n)), ew((size_t)NS);
+    for (auto& v : ye) v = h_to_bf16((float)((int64_t)(rnd() % 4001) - 2000) / 512.0f);
+    for (auto& v : ew) v = h_to_bf16((float)(rnd() % 1000 + 1) / 1024.0f);
+    const size_t y_bytes = (size_t)(M * n) * 2, y_alloc = y_bytes + 64;
+    void* d_ye = dput(ye);
+    void* d_ew = dput(ew);
+    void* d_so = dput(sorted);
+    void* d_y  = dalloc(y_alloc);
+    if (!d_ye || !d_ew || !d_so || !d_y) {
+        ok(("moe_gather TP8 sparse" + at).c_str(), false, "hipMalloc failed");
+        return;
+    }
+    std::vector<RadTensor> ts = { T(d_ye, RAD_BF16, { NS, n }), T(d_ew, RAD_BF16, { M, k }),
+                                  T(d_so, RAD_I32, { NS }),
+                                  T(nullptr, RAD_BF16, { M, n }), T(nullptr, RAD_BF16, { M, 1 }),
+                                  T(d_y, RAD_BF16, { M, n }) };
+    absent(ts[3]);
+    absent(ts[4]);
+    std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("top_k", k) };
+    RadArgs a{};
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.world_size = 1;
+    const int64_t need = r->scratch ? r->scratch(&a) : 0;
+    if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
+
+    auto run = [&](int form, std::vector<uint8_t>& out) -> int {
+        st_memset(d_y, 0xa5, y_alloc);
+        pl.pin_gather(form);
+        const int rc = r->launch(&a, nullptr);
+        const hipError_t he = (hipError_t)st_stream_sync(nullptr);
+        pl.pin_gather(0);
+        if (rc == RAD_OK && he != hipSuccess) return RAD_E_DEVICE;
+        out.resize(y_alloc);
+        st_memcpy(out.data(), d_y, y_alloc, hipMemcpyDeviceToHost);
+        return rc;
+    };
+    auto check_tail_and_zeros = [&](const std::vector<uint8_t>& buf, bool& tail_ok, bool& zero_ok) {
+        tail_ok = true;
+        for (size_t i = y_bytes; i < y_alloc; ++i) tail_ok = tail_ok && buf[i] == 0xa5;
+        zero_ok = true;
+        for (int64_t t : { (int64_t)0, (int64_t)17, (int64_t)63, (int64_t)114 }) {
+            const size_t off = (size_t)(t * n) * 2;
+            for (size_t c = 0; c < (size_t)n * 2; ++c)
+                zero_ok = zero_ok && buf[off + c] == 0;
+        }
+    };
+    std::vector<uint8_t> base, got;
+    if (const int rc = run(1, base); rc != RAD_OK) {
+        ok(("moe_gather, a column a thread" + at).c_str(), false, "rc=" + std::to_string(rc));
+        return;
+    }
+    bool base_tail = false, base_zero = false;
+    check_tail_and_zeros(base, base_tail, base_zero);
+    ok(("moe_gather, a column a thread tail & all-dropped zeros" + at).c_str(),
+       base_tail && base_zero,
+       std::string("tail=") + (base_tail ? "ok" : "corrupt") +
+           " zero=" + (base_zero ? "ok" : "nonzero"));
+    struct Var { int form; const char* name; };
+    for (const Var& v : { Var{ 0, "the rule" }, Var{ 2, "a wave a token" } }) {
+        const std::string label = "moe_gather, " + std::string(v.name) + at;
+        const int rc = run(v.form, got);
+        if (rc != RAD_OK) { ok(label.c_str(), false, "rc=" + std::to_string(rc)); continue; }
+        bool tail_ok = false, zero_ok = false;
+        check_tail_and_zeros(got, tail_ok, zero_ok);
+        const bool match = std::memcmp(got.data(), base.data(), y_bytes) == 0;
+        ok(label.c_str(), match && tail_ok && zero_ok,
+           std::string("match=") + (match ? "ok" : "diff") +
+               " tail=" + (tail_ok ? "ok" : "corrupt") +
+               " zero=" + (zero_ok ? "ok" : "nonzero"));
+    }
+}
+
 static void moe_gather_case(const Plugin& pl) {
     if (!sel("moe_gather_bf16")) return;
     const RadKernelInfo* r = find(pl, "moe_gather_bf16");
@@ -4465,6 +4561,7 @@ static void moe_gather_case(const Plugin& pl) {
         { 2048, 2560, 10, "sigmoid", true  },   /* Qwen3.8-Flash-Next's chunk, timed */
     };
     for (const MoeGatherShape& sh : kSh) moe_gather_at(pl, r, sh);
+    moe_gather_tp8_sparse(pl, r);
     for (int64_t m : { 1, 4, 65 })
         for (bool shared : { false, true })
             moe_gather_at(pl, r, { m, 4096, 8, shared ? "none" : nullptr, false }, true);
@@ -27708,6 +27805,109 @@ static void moefuse_gather(const Plugin& pl, int64_t rows, bool slice, int iters
     fuse_line("gather alone", us_go, us_gn, same);
 }
 
+/* TP8 QFN parity check for moe_scatter_inv_i32 + moe_gather_inv_bf16 vs moe_scatter_i32 +
+ * moe_gather_bf16: 512 experts sliced to 64 ([64, 128)), top 10, width 2560, bf16 weights, no
+ * shared arm, tokens 0/17/63/114 forced entirely non-local (all 10 slots dropped to -1), and
+ * 64-byte 0xa5 sentinel tails on all 5 outputs. */
+static void moefuse_gather_tp8_qfn(const Plugin& pl) {
+    const char* what = "moe_gather_inv_bf16 TP8 QFN";
+    const RadKernelInfo* si = find(pl, "moe_scatter_inv_i32");
+    const RadKernelInfo* gi = find(pl, "moe_gather_inv_bf16");
+    const RadKernelInfo* so = find(pl, "moe_scatter_i32");
+    const RadKernelInfo* go = find(pl, "moe_gather_bf16");
+    if (!si || !gi || !so || !go) { ok(what, false, "a row is absent"); return; }
+    const int64_t rows = 115, ne = 512, nl = 64, base = 64, k = 10, n = 2560, slots = rows * k;
+    auto is_all_dropped = [](int64_t r) { return r == 0 || r == 17 || r == 63 || r == 114; };
+    std::vector<int32_t> ids((size_t)slots);
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t pool_n = is_all_dropped(r) ? base : ne;
+        std::vector<int32_t> pool((size_t)pool_n);
+        for (int64_t e = 0; e < pool_n; ++e) pool[(size_t)e] = (int32_t)e;
+        for (int64_t j = 0; j < k; ++j) {
+            const int64_t pick =
+                j + (int64_t)(st_mix32((uint32_t)(r * 131 + j + 17)) % (uint32_t)(pool_n - j));
+            std::swap(pool[(size_t)j], pool[(size_t)pick]);
+            ids[(size_t)(r * k + j)] = pool[(size_t)j];
+        }
+    }
+    std::vector<uint16_t> ye((size_t)(slots * n)), ew((size_t)slots);
+    for (size_t i = 0; i < ye.size(); ++i)
+        ye[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)i + 13u) % 2001) - 1000) / 1000.0f);
+    for (size_t i = 0; i < ew.size(); ++i)
+        ew[i] = h_to_bf16((float)(st_mix32((uint32_t)i + 29u) % 1000 + 1) / 2000.0f);
+    void* d_ids = dput(ids);
+    void* d_ye  = dput(ye);
+    void* d_ew  = dput(ew);
+    const size_t y_bytes = (size_t)(rows * n) * 2;
+    const size_t sz[5] = { (size_t)slots * 4 + 64, (size_t)(nl + 1) * 4 + 64, (size_t)nl * 4 + 64,
+                           y_bytes + 64, (size_t)slots * 4 + 64 };
+    void* o[2][5];
+    for (int f = 0; f < 2; ++f) for (int j = 0; j < 5; ++j) o[f][j] = dalloc(sz[j]);
+    if (!d_ids || !d_ye || !d_ew) { ok(what, false, "allocation failed"); return; }
+    for (int f = 0; f < 2; ++f) for (int j = 0; j < 5; ++j)
+        if (!o[f][j]) { ok(what, false, "allocation failed"); return; }
+    std::vector<RadParam> p_s = { PI("M", rows), PI("n_expert", nl), PI("top_k", k),
+                                  PI("expert_base", base) };
+    std::vector<RadParam> p_g = { PI("M", rows), PI("n", n), PI("top_k", k), PS("dtype", "bf16") };
+    std::vector<RadTensor> s_old = { T(d_ids, RAD_I32, { rows, k }), T(o[0][0], RAD_I32, { slots }),
+                                     T(o[0][1], RAD_I32, { nl + 1 }), T(o[0][2], RAD_I32, { nl }) };
+    std::vector<RadTensor> s_new = { s_old[0], T(o[1][0], RAD_I32, { slots }),
+                                     T(o[1][1], RAD_I32, { nl + 1 }), T(o[1][2], RAD_I32, { nl }),
+                                     T(o[1][4], RAD_I32, { slots }) };
+    auto gops = [&](void* table, void* y) {
+        std::vector<RadTensor> v = { T(d_ye, RAD_BF16, { slots, n }), T(d_ew, RAD_BF16, { rows, k }),
+                                     T(table, RAD_I32, { slots }), T(nullptr, RAD_BF16, { rows, n }),
+                                     T(nullptr, RAD_BF16, { rows, 1 }), T(y, RAD_BF16, { rows, n }) };
+        absent(v[3]);
+        absent(v[4]);
+        return v;
+    };
+    std::vector<RadTensor> g_old = gops(o[0][0], o[0][3]), g_new = gops(o[1][4], o[1][3]);
+    auto args = [](std::vector<RadTensor>& t, std::vector<RadParam>& p, const RadKernelInfo* r) {
+        RadArgs a{};
+        a.t = t.data(); a.n_t = (int)t.size(); a.p = p.data(); a.n_p = (int)p.size(); a.world_size = 1;
+        const int64_t need = r->scratch ? r->scratch(&a) : 0;
+        if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
+        return a;
+    };
+    RadArgs a_so = args(s_old, p_s, so), a_si = args(s_new, p_s, si);
+    RadArgs a_go = args(g_old, p_g, go), a_gi = args(g_new, p_g, gi);
+    for (int f = 0; f < 2; ++f) for (int j = 0; j < 5; ++j) st_memset(o[f][j], 0xa5, sz[j]);
+    const int orc = (so->launch(&a_so, nullptr) == RAD_OK) ? go->launch(&a_go, nullptr) : -1;
+    const int nrc = (si->launch(&a_si, nullptr) == RAD_OK) ? gi->launch(&a_gi, nullptr) : -1;
+    const bool ran = orc == RAD_OK && nrc == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+    bool same = ran;
+    int first = -1;
+    for (int j = 0; j < 4 && ran; ++j)
+        if (fetch_bytes(o[0][j], sz[j]) != fetch_bytes(o[1][j], sz[j])) {
+            same = false;
+            if (first < 0) first = j;
+        }
+    bool zero_ok = ran;
+    if (ran) {
+        std::vector<int32_t> srt((size_t)slots), inv((size_t)slots + 16), want((size_t)slots, -1);
+        st_memcpy(srt.data(), o[0][0], (size_t)slots * 4, hipMemcpyDeviceToHost);
+        st_memcpy(inv.data(), o[1][4], ((size_t)slots + 16) * 4, hipMemcpyDeviceToHost);
+        for (int64_t p = 0; p < slots; ++p) if (srt[(size_t)p] >= 0) want[(size_t)srt[(size_t)p]] = (int32_t)p;
+        bool tail = true;
+        for (int i = 0; i < 16; ++i) tail = tail && inv[(size_t)slots + (size_t)i] == (int32_t)0xa5a5a5a5;
+        if (!tail || !std::equal(want.begin(), want.end(), inv.begin())) { same = false; if (first < 0) first = 4; }
+        const std::vector<uint8_t> ybuf = fetch_bytes(o[1][3], sz[3]);
+        for (int64_t r : { (int64_t)0, (int64_t)17, (int64_t)63, (int64_t)114 }) {
+            const size_t off = (size_t)(r * n) * 2;
+            for (size_t c = 0; c < (size_t)n * 2; ++c)
+                zero_ok = zero_ok && ybuf[off + c] == 0;
+        }
+    }
+    static const char* const kOut[5] = { "sorted", "offsets", "counts", "gathered rows", "inverse" };
+    ok("moe_scatter_inv + moe_gather_inv at TP8 QFN M=115 slice [64,128) bf16 no-shared: "
+       "byte-identical to moe_scatter + moe_gather",
+       same && zero_ok,
+       !ran ? fmt("rc %d / %d", orc, nrc)
+            : !same ? fmt("%s differ", kOut[first])
+                    : !zero_ok ? "all-dropped row nonzero" : "");
+}
+
 /* swiglu_clamped_quant_fp8 against swiglu_clamped then quant_act_fp8 at limit 10, over `rows` rows
  * of width `n` (GLM at TP8: 256 for the routed and shared experts, 1536 for the dense layers).
  * `mode` 0 values far past the clamp, 1 the clamp edges and all-zero groups, 2 NaN and infinite
@@ -45023,6 +45223,7 @@ static void device_phase(const Plugin& pl) {
         /* 512 slots is moe_gather's self-scan bound, 1024 the sort's one workgroup. */
         for (int64_t rows : { 1, 6, 48, 64, 65, 128, 129, 256 })
             for (bool slice : { false, true }) moefuse_gather(pl, rows, slice, -1);
+        moefuse_gather_tp8_qfn(pl);
     }
     if (sel("moe_gather_inv_strip_bf16")) test_moe_gather_inv_strip(pl);
     if (sel("dsa_pool_fp8")) {
@@ -45287,9 +45488,9 @@ static void device_phase(const Plugin& pl) {
         /* 700 and 1000 put PF2's K chunks across a stream boundary and row tiles past the last
          * row; 4096 is the one-chunk epilogue. */
         for (int64_t m : { 65, 300, 700, 1000, 2048, 4096 }) hc_prefill(pl, m, 0, false);
-        /* 1 to 7 rows each hit a different up-product instantiation below eight; 8/12/16 cover
-         * hcf_dsum_dec1_kernel + hcf_up_dec1_kernel at MR <= 8 and MR = 9..16. */
-        for (int64_t m : { 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 33, 65, 300, 2048 }) {
+        /* 1 to 7 rows each hit a different up-product instantiation below eight; 8/9/12/16 cover
+         * hcf_dsum_dec1_kernel + hcf_up_dec1_kernel at MR <= 8 and MR = 9..16 (including MR=9 boundary). */
+        for (int64_t m : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 33, 65, 300, 2048 }) {
             hc_read_i8(pl, m, false, 0);
             hc_read_i8(pl, m, true, 0);
         }
