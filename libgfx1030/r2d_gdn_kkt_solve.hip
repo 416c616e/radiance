@@ -81,11 +81,11 @@ __device__ __forceinline__ float gdn_fdot2(uint32_t a, uint32_t b, float c) {
 #define NTHR (NW * 32)
 
 // LDS layout (13,824 B -> 4 blocks/CU = 16 waves/CU on gfx1030):
-//   - sK[16][64] (4,096 B) holds 32-element K tiles for the non-DPP Gram computation P = K K^T.
+//   - sK[2][16][64] (8,192 B) double-buffers 32-element K tiles for the non-DPP Gram computation.
 //   - A[64][72] (9,216 B) + TMP[32][32] (4,096 B) are formed in-place per v head.
 struct __attribute__((aligned(16))) KkSmem {
   union {
-    uint32_t sK[16][64];
+    uint32_t sK[2][16][64];
     struct {
       unsigned short A[BT][AP];
       float TMP[32][32];
@@ -141,30 +141,42 @@ void r2d_gdn_kkt_solve_kernel(const unsigned short* __restrict__ k,
 
   const int ld_r0 = tid >> 2, ld_r1 = ld_r0 + 32, ld_kg = tid & 3;
   const int sw_ld = ld_kg << 3;
-  for (int kt = 0; kt < 4; ++kt) {
-    const int k0 = kt * 32;
-    const uint4 kv0 = (ld_r0 < rows)
-        ? *(const uint4*)(kp + (size_t)ld_r0 * krow + k0 + ld_kg * 8)
-        : make_uint4(0u, 0u, 0u, 0u);
-    const uint4 kv1 = (ld_r1 < rows)
-        ? *(const uint4*)(kp + (size_t)ld_r1 * krow + k0 + ld_kg * 8)
-        : make_uint4(0u, 0u, 0u, 0u);
+  auto stage_k = [&](int buf, const uint4& kv0, const uint4& kv1) {
     const uint32_t kd0[4] = { kv0.x, kv0.y, kv0.z, kv0.w };
     const uint32_t kd1[4] = { kv1.x, kv1.y, kv1.z, kv1.w };
 #pragma unroll
     for (int d = 0; d < 4; ++d) {
-      s.sK[ld_kg * 4 + d][ld_r0 ^ sw_ld] = gdn_bf2_to_f16x2(kd0[d]);
-      s.sK[ld_kg * 4 + d][ld_r1 ^ sw_ld] = gdn_bf2_to_f16x2(kd1[d]);
+      s.sK[buf][ld_kg * 4 + d][ld_r0 ^ sw_ld] = gdn_bf2_to_f16x2(kd0[d]);
+      s.sK[buf][ld_kg * 4 + d][ld_r1 ^ sw_ld] = gdn_bf2_to_f16x2(kd1[d]);
     }
-    lds_barrier();
+  };
+  {
+    const uint4 kv0 = (ld_r0 < rows)
+        ? *(const uint4*)(kp + (size_t)ld_r0 * krow + ld_kg * 8)
+        : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 kv1 = (ld_r1 < rows)
+        ? *(const uint4*)(kp + (size_t)ld_r1 * krow + ld_kg * 8)
+        : make_uint4(0u, 0u, 0u, 0u);
+    stage_k(0, kv0, kv1);
+  }
+  lds_barrier();
+
+  for (int kt = 0; kt < 4; ++kt) {
+    const int cur = kt & 1;
+    uint4 nkv0 = make_uint4(0u, 0u, 0u, 0u), nkv1 = make_uint4(0u, 0u, 0u, 0u);
+    if (kt + 1 < 4) {
+      const int k0 = (kt + 1) * 32;
+      if (ld_r0 < rows) nkv0 = *(const uint4*)(kp + (size_t)ld_r0 * krow + k0 + ld_kg * 8);
+      if (ld_r1 < rows) nkv1 = *(const uint4*)(kp + (size_t)ld_r1 * krow + k0 + ld_kg * 8);
+    }
 
     if (tri_active) {
 #pragma unroll 1
       for (int kg = 0; kg < 4; ++kg) {
         const int sw = kg << 3;
-        const uint32_t* pa  = &s.sK[kg * 4][a_col ^ sw];
-        const uint32_t* pb0 = &s.sK[kg * 4][b_col0 ^ sw];
-        const uint32_t* pb1 = &s.sK[kg * 4][b_col1 ^ sw];
+        const uint32_t* pa  = &s.sK[cur][kg * 4][a_col ^ sw];
+        const uint32_t* pb0 = &s.sK[cur][kg * 4][b_col0 ^ sw];
+        const uint32_t* pb1 = &s.sK[cur][kg * 4][b_col1 ^ sw];
 #pragma unroll 1
         for (int d = 0; d < 4; ++d) {
           const uint4 av  = *(const uint4*)(pa + d * 64);
@@ -180,6 +192,7 @@ void r2d_gdn_kkt_solve_kernel(const unsigned short* __restrict__ k,
         }
       }
     }
+    if (kt + 1 < 4) stage_k(cur ^ 1, nkv0, nkv1);
     lds_barrier();
   }
 
@@ -249,7 +262,7 @@ void r2d_gdn_kkt_solve_kernel(const unsigned short* __restrict__ k,
     if (rows > 16) {
       if (r0_32 + 16 < rows) {
         float x[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-#pragma unroll 1
+#pragma unroll 8
         for (int kk = 0; kk < 16; ++kk) {
           const float a = kkt_bf2f_u16(s.A[r0_32 + 16 + i_loc][r0_32 + kk]);
           const uint2 d0 = *(const uint2*)&s.A[r0_32 + kk][r0_32 + j_base];
@@ -264,7 +277,7 @@ void r2d_gdn_kkt_solve_kernel(const unsigned short* __restrict__ k,
 
       if (r0_32 + 16 < rows) {
         float y[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-#pragma unroll 1
+#pragma unroll 8
         for (int kk = 0; kk < 16; ++kk) {
           const float d1 = kkt_bf2f_u16(s.A[r0_32 + 16 + i_loc][r0_32 + 16 + kk]);
           const float4 xv = *(const float4*)&s.TMP[blk * 16 + kk][j_base];
@@ -284,7 +297,7 @@ void r2d_gdn_kkt_solve_kernel(const unsigned short* __restrict__ k,
       {
         float y0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         float y1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-#pragma unroll 1
+#pragma unroll 8
         for (int kk = wn * 16; kk < 32; ++kk) {
           const float a0 = kkt_bf2f_u16(s.A[32 + r_a0][kk]);
           const float a1 = kkt_bf2f_u16(s.A[32 + r_a1][kk]);
@@ -304,7 +317,7 @@ void r2d_gdn_kkt_solve_kernel(const unsigned short* __restrict__ k,
       {
         float z0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         float z1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-#pragma unroll 1
+#pragma unroll 8
         for (int kk = 0; kk < (wm + 1) * 16; ++kk) {
           const float q0 = kkt_bf2f_u16(s.A[32 + r_a0][32 + kk]);
           const float q1 = kkt_bf2f_u16(s.A[32 + r_a1][32 + kk]);
