@@ -112,11 +112,17 @@ jobs:
               exit 1
               ;;
           esac
+          cache_key="$image_tag"
+          if (( ${#cache_key} > 64 )); then
+            cache_key="${cache_key:0:48}-$(printf '%s' "$image_tag" | sha256sum | cut -c1-12)"
+          fi
+          cache_tag="buildcache-rocm${ROCM_VERSION}-${cache_key}"
           {
             printf 'commit=%s\n' "$commit"
             printf 'short_commit=%s\n' "$short_commit"
             printf 'version=%s\n' "$version"
             printf 'image_tag=%s\n' "$image_tag"
+            printf 'cache_tag=%s\n' "$cache_tag"
             printf 'nightly_tag=%s\n' "$nightly_tag"
             printf 'tags<<EOF\n%s\nEOF\n' "$tags"
           } >> "$GITHUB_OUTPUT"
@@ -152,13 +158,14 @@ jobs:
           build-args: |
             GPU_TARGETS=${{ vars.RADIANCE_GPU_TARGETS || 'gfx1030' }}
             JOBS=${{ vars.RADIANCE_MAX_JOBS || vars.VLLM_RDNA_MAX_JOBS || '4' }}
+            TEST_JOBS=${{ vars.RADIANCE_TEST_JOBS || '6' }}
             TEST_CPU_BUDGET_SCALE=${{ vars.RADIANCE_TEST_CPU_BUDGET_SCALE || '5' }}
             TEST_EXCLUDE=${{ vars.RADIANCE_TEST_EXCLUDE || '' }}
             VERSION=${{ steps.metadata.outputs.version }}
             REVISION=${{ steps.metadata.outputs.short_commit }}
             IMAGE_TAG=${{ steps.metadata.outputs.image_tag }}
-          cache-from: type=gha,scope=radiance-rocm10.2.0
-          cache-to: type=gha,mode=max,scope=radiance-rocm10.2.0,ignore-error=true
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:${{ steps.metadata.outputs.cache_tag }}
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:${{ steps.metadata.outputs.cache_tag }},mode=max,image-manipulation=true,ignore-error=true
 
       - name: Build and push nightly image by digest
         id: build-nightly
@@ -176,13 +183,14 @@ jobs:
           build-args: |
             GPU_TARGETS=${{ vars.RADIANCE_GPU_TARGETS || 'gfx1030' }}
             JOBS=${{ vars.RADIANCE_MAX_JOBS || vars.VLLM_RDNA_MAX_JOBS || '4' }}
+            TEST_JOBS=${{ vars.RADIANCE_TEST_JOBS || '6' }}
             TEST_CPU_BUDGET_SCALE=${{ vars.RADIANCE_TEST_CPU_BUDGET_SCALE || '5' }}
             TEST_EXCLUDE=${{ vars.RADIANCE_TEST_EXCLUDE || '' }}
             VERSION=${{ steps.metadata.outputs.version }}
             REVISION=${{ steps.metadata.outputs.short_commit }}
             IMAGE_TAG=${{ steps.metadata.outputs.image_tag }}
-          cache-from: type=gha,scope=radiance-rocm10.2.0
-          cache-to: type=gha,mode=max,scope=radiance-rocm10.2.0,ignore-error=true
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:${{ steps.metadata.outputs.cache_tag }}
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:${{ steps.metadata.outputs.cache_tag }},mode=max,image-manipulation=true,ignore-error=true
 
   promote-nightly:
     needs: build
