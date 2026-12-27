@@ -23,19 +23,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  choose-runner:
-    name: Select Runner
-    if: github.repository == 'opengfx1030/radiance'
-    uses: ./.github/workflows/select-runner.yml
-    with:
-      preferred-runner: ${{ vars.RADIANCE_RUNNER }}
-    secrets:
-      RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
-
   prune:
     if: github.repository == 'opengfx1030/radiance'
-    needs: choose-runner
-    runs-on: ${{ needs.choose-runner.outputs.runner || 'ubuntu-latest' }}
+    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
       packages: write

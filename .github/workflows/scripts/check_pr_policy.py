@@ -28,10 +28,8 @@ RUNS_ON_LINE_RE = re.compile(r"^(\s*)runs-on\s*:\s*(.*)$")
 BLOCK_SCALAR_HEADER_RE = re.compile(r"^[|>][+-]?\d*$")
 BLOCK_SCALAR_START_RE = re.compile(r"^(\s*)(?:-\s+)?[^#\n]+:\s*[|>][+-]?\d*\s*(?:#.*)?$")
 ALLOWED_RUNS_ON_RE = re.compile(
-    r"^\$\{\{\s*(?:vars\.(?:RADIANCE_RUNNER|RADIANCE_IMAGE_RUNNER)"
-    r"|needs\.[A-Za-z_][A-Za-z0-9_-]*\.outputs\.runner)\b[^}]*\}\}$"
+    r"^\$\{\{\s*vars\.(?:RADIANCE_RUNNER|RADIANCE_IMAGE_RUNNER)\b[^}]*\}\}$"
 )
-RUNNER_SELECTOR_WORKFLOW = ".github/workflows/select-runner.yml"
 
 ALLOWED_WITHOUT_DIFF_NOTE = ("libgfx1030/", "docs/", ".github/")
 ALLOWED_EXACT_WITHOUT_DIFF_NOTE = {"CONTRIBUTING.md", "README.md"}
@@ -116,11 +114,7 @@ def _unquote_yaml_scalar(value: str) -> str:
     return s
 
 
-def find_disallowed_runs_on(
-    workflow_text: str,
-    *,
-    allow_ubuntu_latest: bool = False,
-) -> list[tuple[int, str]]:
+def find_disallowed_runs_on(workflow_text: str) -> list[tuple[int, str]]:
     """Return (1-based line_no, effective_value) for non-compliant runs-on entries."""
     lines = workflow_text.splitlines()
     violations: list[tuple[int, str]] = []
@@ -172,9 +166,7 @@ def find_disallowed_runs_on(
                 i += 1
 
             normalized = _unquote_yaml_scalar(effective)
-            if not ALLOWED_RUNS_ON_RE.match(normalized) and not (
-                allow_ubuntu_latest and normalized == "ubuntu-latest"
-            ):
+            if not ALLOWED_RUNS_ON_RE.match(normalized):
                 violations.append((line_no, effective or "<empty>"))
             continue
 
@@ -339,17 +331,14 @@ def evaluate_pr(
                     continue
                 content = wf_path.read_text(encoding="utf-8")
             checked += 1
-            for line_no, val in find_disallowed_runs_on(
-                content,
-                allow_ubuntu_latest=(wf == RUNNER_SELECTOR_WORKFLOW),
-            ):
+            for line_no, val in find_disallowed_runs_on(content):
                 violations.append(f"{wf}:{line_no} ({val})")
         if violations:
             results.append(
                 CheckResult(
                     "workflow_runners",
                     False,
-                    "Workflow runs-on must use needs.<job>.outputs.runner (via select-runner.yml) or vars.RADIANCE_RUNNER / vars.RADIANCE_IMAGE_RUNNER; disallowed: "
+                    "Workflow runs-on must use vars.RADIANCE_RUNNER or vars.RADIANCE_IMAGE_RUNNER; disallowed: "
                     + "; ".join(violations),
                 )
             )
@@ -360,7 +349,7 @@ def evaluate_pr(
                 CheckResult(
                     "workflow_runners",
                     True,
-                    f"All runs-on entries in {checked} workflow file(s) comply with runner policy",
+                    f"All runs-on entries in {checked} workflow file(s) use allowed runner vars",
                 )
             )
 

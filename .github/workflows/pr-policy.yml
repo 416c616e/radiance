@@ -12,18 +12,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  choose-runner:
-    name: Select Runner
-    uses: ./.github/workflows/select-runner.yml
-    with:
-      preferred-runner: ${{ vars.RADIANCE_RUNNER }}
-    secrets:
-      RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
-
   pr-policy:
     name: PR Policy
-    needs: choose-runner
-    runs-on: ${{ needs.choose-runner.outputs.runner || 'ubuntu-latest' }}
+    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Check out PR source
@@ -48,8 +39,7 @@ jobs:
 
   ai-template-audit:
     name: AI Template Audit (Advisory)
-    needs: choose-runner
-    runs-on: ${{ needs.choose-runner.outputs.runner || 'ubuntu-latest' }}
+    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     continue-on-error: true
     permissions:
