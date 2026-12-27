@@ -1,0 +1,65 @@
+name: PR Review (OpenCodeReview)
+
+# Advisory AI code review of same-repository PRs via OpenCodeReview (OCR)
+# using an OpenCode Go service account (short-lived OIDC token exchange,
+# no long-lived API key stored in repository secrets).
+#
+# Fork PRs are intentionally skipped: repository variables/secrets are not
+# available to them, and this keeps the OIDC token exchange off untrusted PRs.
+# Findings are posted as PR review comments; they do not approve or block a PR.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - gfx1030
+      - 'feat/**'
+
+concurrency:
+  group: ocr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  opencode-review:
+    name: OpenCodeReview (Advisory)
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Sign in to OpenCode
+        id: signin
+        env:
+          AUDIENCE: https://opencode.ai/console
+        run: |
+          set -euo pipefail
+          oidc=$(curl -sSf --oauth2-bearer "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -r .value)
+          token=$(curl -sSf https://opencode.ai/console/auth/oauth/token \
+            -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+            -d subject_token_type=urn:ietf:params:oauth:token-type:jwt \
+            -d client_id=sk_61a865b7-10f8-4e9e-bcdb-56f0b2ebfa47 \
+            -d subject_token="$oidc" | jq -r .access_token)
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+
+      - name: OpenCodeReview
+        uses: alibaba/open-code-review@6678704e617c22fdfd339dddf45b8a8d2fe8e99e # v1.15.3
+        with:
+          llm_url: https://opencode.ai/inference/go/openai/v1
+          llm_auth_token: ${{ steps.signin.outputs.token }}
+          llm_model: ${{ vars.OCR_LLM_MODEL || 'deepseek-v4.1-flash' }}
+          llm_protocol: openai
+          llm_use_anthropic: 'false'
+          llm_extra_headers: x-opencode-session=ocr-pr-${{ github.event.pull_request.number }}
+          llm_extra_body: '{}'
+          llm_reasoning_effort: low
+          sticky_summary: 'true'
+          checkpoint_range: 'true'
+          incremental: 'true'
+          effort: medium
