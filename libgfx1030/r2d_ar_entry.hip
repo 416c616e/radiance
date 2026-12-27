@@ -2928,8 +2928,9 @@ extern "C" int r2d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream
     if (nb < 1) nb = 1;
     const int chain = r2d_geti_or(a, "chain", 0) != 0 && j.M <= 64 ? 1 : 0;
     const long gate = link_gate(a), early = in->host ? 0L : gate;
-    const bool use_host_mb = in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
                              j.M * (long long)j.r.n * 2 <= in->host_slot_bytes;
+    const long early_x = use_host_mb ? 0L : early;
     const int e = r2d_ar_ihc_junction_4rank(
         use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
         use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
@@ -2942,7 +2943,7 @@ extern "C" int r2d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream
         use_host_mb ? in->my_seq_host          : in->my_seq,
         use_host_mb ? in->host_slot16          : in->slot16,
         &j, (int)in->rank, (long)(uintptr_t)s, nb, cfgv.drain, cfgv.acq,
-        cfgv.pub, chain, early, early ? in->gate_ctr : 0L);
+        cfgv.pub, chain, early_x, early_x ? in->gate_ctr : 0L);
     if (e != 0) return RAD_E_SHAPE;
-    return early ? RAD_LINK_ENDED : RAD_OK;
+    return early_x ? RAD_LINK_ENDED : RAD_OK;
 }

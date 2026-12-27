@@ -38539,6 +38539,168 @@ static int st_kernel_chain(const Plugin& pl, const char* name) {
     return -1;
 }
 
+static void test_ar_rmsnorm_ihc_junction_4rank(const Plugin& pl, const std::vector<int>& devs,
+                                               const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    const RadKernelInfo* ref_j = find(pl, "rmsnorm_ihc_junction_bf16");
+    if (!row || !ref_j) { ok(name, false, "row absent"); return; }
+    ok(fmt("%s: rad_kernel_collective() == 2", name).c_str(),
+       st_kernel_collective(pl, name) == 2,
+       "got " + std::to_string(st_kernel_collective(pl, name)));
+    if ((int)devs.size() < 4) { skip(name, "needs 4 gfx103x cards"); return; }
+    const bool is_host = std::strstr(name, "_host") != nullptr;
+    constexpr int W = 4;
+    const int64_t N = 3072, HC = 4, ROWS = 8;
+    auto run_case = [&](int64_t M, bool expect_early) {
+        StBarrier bar(W);
+        std::atomic<int> init_err{0};
+        std::vector<int> rcs(W, 0);
+        std::vector<long long> gates(W, -1);
+        std::vector<std::vector<uint16_t>> out_a(W), out_h(W), out_xn(W);
+        std::vector<std::vector<float>> out_post(W);
+        std::vector<uint16_t> h_h(M * HC * N), h_b(M * N);
+        std::vector<float> h_wp(N), h_wn(N), h_fn(ROWS * HC * N), h_sc(2), h_bs(ROWS), h_post(M * HC);
+        for (size_t i = 0; i < h_h.size(); ++i) h_h[i] = h_to_bf16((float)((int)(i % 31) - 15) * 0.03f);
+        for (size_t i = 0; i < h_b.size(); ++i) h_b[i] = h_to_bf16((float)((int)(i % 19) - 9) * 0.02f);
+        for (int64_t i = 0; i < N; ++i) { h_wp[i] = 0.8f + 0.0001f * i; h_wn[i] = 1.1f - 0.0001f * i; }
+        for (size_t i = 0; i < h_fn.size(); ++i) h_fn[i] = (float)((int)(i % 23) - 11) * 0.005f;
+        h_sc[0] = 0.5f; h_sc[1] = 0.4f;
+        for (int64_t i = 0; i < ROWS; ++i) h_bs[i] = -0.1f + 0.05f * i;
+        for (size_t i = 0; i < h_post.size(); ++i) h_post[i] = 0.25f + 0.05f * (i % HC);
+        std::vector<std::vector<uint16_t>> h_a(W, std::vector<uint16_t>(M * N));
+        for (int r = 0; r < W; ++r)
+            for (int64_t i = 0; i < M * N; ++i)
+                h_a[r][i] = h_to_bf16((float)(((int)(i + 7 * r) % 29) - 14) * 0.04f);
+
+        std::vector<std::thread> th;
+        for (int r = 0; r < W; ++r) {
+            th.emplace_back([&, r]() {
+                (void)hipSetDevice(devs[r]);
+                hipStream_t st = nullptr;
+                (void)hipStreamCreateWithFlags(&st, hipStreamNonBlocking);
+                RadParam ip[] = { PI("world_size", W), PI("M", M), PI("n", N), PI("hc", HC),
+                                  PI("rows", ROWS), PS("dtype", "bf16"), PI("tail", 1) };
+                void* inst = nullptr;
+                int rc = row->init(ip, (int)(sizeof(ip) / sizeof(ip[0])), r, W, &inst);
+                if (rc != RAD_OK) { init_err.fetch_add(1); bar.wait(); return; }
+                void *da=0,*db=0,*dwp=0,*dpost=0,*dh=0,*dfn=0,*dsc=0,*dbs=0,*dwn=0,*dxn=0,*dgw=0;
+                (void)hipMalloc(&da, M*N*2); (void)hipMalloc(&db, M*N*2); (void)hipMalloc(&dwp, N*4);
+                (void)hipMalloc(&dpost, M*HC*4); (void)hipMalloc(&dh, M*HC*N*2);
+                (void)hipMalloc(&dfn, ROWS*HC*N*4); (void)hipMalloc(&dsc, 8); (void)hipMalloc(&dbs, ROWS*4);
+                (void)hipMalloc(&dwn, N*4); (void)hipMalloc(&dxn, M*N*2); (void)hipMalloc(&dgw, 8);
+                (void)hipMemcpy(da, h_a[r].data(), M*N*2, hipMemcpyHostToDevice);
+                (void)hipMemcpy(db, h_b.data(), M*N*2, hipMemcpyHostToDevice);
+                (void)hipMemcpy(dwp, h_wp.data(), N*4, hipMemcpyHostToDevice);
+                (void)hipMemcpy(dpost, h_post.data(), M*HC*4, hipMemcpyHostToDevice);
+                (void)hipMemcpy(dh, h_h.data(), M*HC*N*2, hipMemcpyHostToDevice);
+                (void)hipMemcpy(dfn, h_fn.data(), ROWS*HC*N*4, hipMemcpyHostToDevice);
+                (void)hipMemcpy(dsc, h_sc.data(), 8, hipMemcpyHostToDevice);
+                (void)hipMemcpy(dbs, h_bs.data(), ROWS*4, hipMemcpyHostToDevice);
+                (void)hipMemcpy(dwn, h_wn.data(), N*4, hipMemcpyHostToDevice);
+                long long ginit = 1;
+                (void)hipMemcpy(dgw, &ginit, 8, hipMemcpyHostToDevice);
+                bar.wait();
+                RadTensor ts[14] = {};
+                ts[0] = T(da, RAD_BF16, { M, N });
+                ts[1] = T(db, RAD_BF16, { M, N });
+                ts[2] = T(dwp, RAD_F32, { N });
+                ts[3] = T(dpost, RAD_F32, { M, HC });
+                ts[4] = T(dh, RAD_BF16, { M, HC * N });
+                ts[5] = T(dfn, RAD_F32, { ROWS, HC * N });
+                ts[6] = T(dsc, RAD_F32, { 2 });
+                ts[7] = T(dbs, RAD_F32, { ROWS });
+                ts[8] = T(dwn, RAD_F32, { N });
+                ts[9] = T(dxn, RAD_BF16, { M, N });
+                RadParam lp[] = { PI("world_size", W), PI("M", M), PI("n", N), PI("hc", HC),
+                                  PI("rows", ROWS), PF("eps", 1e-5), PF("ihc_eps", 1e-5),
+                                  PF("hc_eps", 1e-6), PF("post_mag", 2.0), PI("tail", 1),
+                                  PS("dtype", "bf16"), PI("link_gate", (int64_t)(uintptr_t)dgw) };
+                RadArgs a = {};
+                a.t = ts; a.n_t = 10; a.p = lp; a.n_p = (int)(sizeof(lp) / sizeof(lp[0]));
+                a.rank = r; a.world_size = W; a.instance = inst;
+                rcs[r] = row->launch(&a, (RadStream)st);
+                (void)hipStreamSynchronize(st);
+                (void)hipMemcpy(&gates[r], dgw, 8, hipMemcpyDeviceToHost);
+                out_a[r].resize(M * N); out_h[r].resize(M * HC * N);
+                out_xn[r].resize(M * N); out_post[r].resize(M * HC);
+                (void)hipMemcpy(out_a[r].data(), da, M*N*2, hipMemcpyDeviceToHost);
+                (void)hipMemcpy(out_h[r].data(), dh, M*HC*N*2, hipMemcpyDeviceToHost);
+                (void)hipMemcpy(out_xn[r].data(), dxn, M*N*2, hipMemcpyDeviceToHost);
+                (void)hipMemcpy(out_post[r].data(), dpost, M*HC*4, hipMemcpyDeviceToHost);
+                bar.wait();
+                row->fini(inst);
+                (void)hipFree(da); (void)hipFree(db); (void)hipFree(dwp); (void)hipFree(dpost);
+                (void)hipFree(dh); (void)hipFree(dfn); (void)hipFree(dsc); (void)hipFree(dbs);
+                (void)hipFree(dwn); (void)hipFree(dxn); (void)hipFree(dgw);
+                (void)hipStreamDestroy(st);
+            });
+        }
+        for (auto& t : th) t.join();
+        if (init_err.load()) { ok(fmt("%s M=%lld init", name, (long long)M).c_str(), false, "init failed"); return; }
+        /* Oracle on device 0: exact sum of (a[r]+b) then rmsnorm_ihc_junction_bf16 */
+        (void)hipSetDevice(devs[0]);
+        std::vector<uint16_t> sum_a(M * N);
+        for (int64_t i = 0; i < M * N; ++i) {
+            float acc = 0.0f;
+            for (int r = 0; r < W; ++r) {
+                const uint16_t ab = h_to_bf16(h_bf16(h_a[r][i]) + h_bf16(h_b[i]));
+                acc += h_bf16(ab);
+            }
+            sum_a[i] = h_to_bf16(acc);
+        }
+        void *da=0,*dwp=0,*dpost=0,*dh=0,*dfn=0,*dsc=0,*dbs=0,*dwn=0,*dxn=0;
+        (void)hipMalloc(&da, M*N*2); (void)hipMalloc(&dwp, N*4); (void)hipMalloc(&dpost, M*HC*4);
+        (void)hipMalloc(&dh, M*HC*N*2); (void)hipMalloc(&dfn, ROWS*HC*N*4); (void)hipMalloc(&dsc, 8);
+        (void)hipMalloc(&dbs, ROWS*4); (void)hipMalloc(&dwn, N*4); (void)hipMalloc(&dxn, M*N*2);
+        (void)hipMemcpy(da, sum_a.data(), M*N*2, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dwp, h_wp.data(), N*4, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dpost, h_post.data(), M*HC*4, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dh, h_h.data(), M*HC*N*2, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dfn, h_fn.data(), ROWS*HC*N*4, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dsc, h_sc.data(), 8, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dbs, h_bs.data(), ROWS*4, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dwn, h_wn.data(), N*4, hipMemcpyHostToDevice);
+        RadTensor ts[10] = {};
+        ts[0] = T(da, RAD_BF16, { M, N });
+        ts[2] = T(dwp, RAD_F32, { N });
+        ts[3] = T(dpost, RAD_F32, { M, HC });
+        ts[4] = T(dh, RAD_BF16, { M, HC * N });
+        ts[5] = T(dfn, RAD_F32, { ROWS, HC * N });
+        ts[6] = T(dsc, RAD_F32, { 2 });
+        ts[7] = T(dbs, RAD_F32, { ROWS });
+        ts[8] = T(dwn, RAD_F32, { N });
+        ts[9] = T(dxn, RAD_BF16, { M, N });
+        RadParam lp[] = { PI("M", M), PI("n", N), PI("hc", HC), PI("rows", ROWS),
+                          PF("eps", 1e-5), PF("ihc_eps", 1e-5), PF("hc_eps", 1e-6),
+                          PF("post_mag", 2.0), PI("tail", 1), PS("dtype", "bf16") };
+        RadArgs a = {}; a.t = ts; a.n_t = 10; a.p = lp; a.n_p = (int)(sizeof(lp) / sizeof(lp[0]));
+        (void)ref_j->launch(&a, nullptr);
+        (void)hipDeviceSynchronize();
+        std::vector<uint16_t> ref_h(M * HC * N), ref_xn(M * N);
+        std::vector<float> ref_post(M * HC);
+        (void)hipMemcpy(ref_h.data(), dh, M*HC*N*2, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(ref_xn.data(), dxn, M*N*2, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(ref_post.data(), dpost, M*HC*4, hipMemcpyDeviceToHost);
+        (void)hipFree(da); (void)hipFree(dwp); (void)hipFree(dpost); (void)hipFree(dh);
+        (void)hipFree(dfn); (void)hipFree(dsc); (void)hipFree(dbs); (void)hipFree(dwn); (void)hipFree(dxn);
+
+        bool exact = true, gate_ok = true;
+        const int want_rc = expect_early ? RAD_LINK_ENDED : RAD_OK;
+        const long long want_gate = expect_early ? 0 : 1;
+        for (int r = 0; r < W; ++r) {
+            if (rcs[r] != want_rc || gates[r] != want_gate) gate_ok = false;
+            if (out_a[r] != sum_a || out_h[r] != ref_h || out_xn[r] != ref_xn || out_post[r] != ref_post)
+                exact = false;
+        }
+        ok(fmt("%s M=%lld: bit-exact a/h/post/xn across 4 ranks", name, (long long)M).c_str(), exact);
+        ok(fmt("%s M=%lld: link_gate (%s)", name, (long long)M, expect_early ? "RAD_LINK_ENDED" : "RAD_OK").c_str(),
+           gate_ok);
+    };
+    /* M=4 (24 KiB <= 512 KiB) exercises shared_host_mb; M=96 (576 KiB > 512 KiB) exercises P2P on non-host. */
+    run_case(4, false);
+    run_case(96, !is_host);
+}
+
 static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& devs, const char* name) {
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
@@ -46650,6 +46812,11 @@ static void device_phase(const Plugin& pl) {
             ar_hc_write_case(pl, devs, n.c_str(), world,
                              std::strstr(base, "gather") != nullptr);
         }
+    }
+    for (const char* n : { "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_ihc_junction_4rank_host" }) {
+        if (!sel(n)) continue;
+        std::printf("  %s\n", n);
+        test_ar_rmsnorm_ihc_junction_4rank(pl, devs, n);
     }
     for (const char* n : { "hc_write_read_ar_e4m3", "hc_gather_write_read_ar_e4m3" }) {
         if (!sel(n)) continue;
