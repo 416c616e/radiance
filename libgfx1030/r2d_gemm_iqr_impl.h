@@ -370,6 +370,14 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
         __syncthreads();
     }
     const uint32_t wrt = rt + (c.w_row >> 4);
+    float rs_pre[MT];
+    uint32_t q_pre = 0u;
+    if constexpr (MT == 1 && ROWF) {
+        if (tid < 16u) {
+            q_pre = red16_row(tid);
+            rs_pre[0] = row_scale<F>(c, rt * 16u + q_pre);
+        }
+    }
 
     float acc[16][MT];
 #pragma unroll
@@ -524,17 +532,18 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
     }
     __syncthreads();
     if (tid < 16u * MT) {
-        const uint32_t q = red16_row(tid / MT), m = tid % MT;
+        const uint32_t q = (MT == 1 && ROWF) ? q_pre : red16_row(tid / MT), m = tid % MT;
         float v = 0.0f;
 #pragma unroll
         for (uint32_t w = 0; w < KW; ++w) v += s_red[w][tid];
-        v *= row_scale<F>(c, rt * 16u + q);
+        v *= (MT == 1 && ROWF) ? rs_pre[0] : row_scale<F>(c, rt * 16u + q);
         Y[(size_t)m * N + rt * 16u + q] = f32_to_bf16(v);
     }
 }
 
 template <class F, uint32_t MT, uint32_t KW, class CH>
 __global__ __launch_bounds__(KW * kWave)
+__attribute__((amdgpu_waves_per_eu(1, (MT == 1 && F::B == 5) ? 4 : 16)))
 void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
                      uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld) {
     if (CH::on) r2d_chain_wait();

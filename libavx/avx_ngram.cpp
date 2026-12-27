@@ -283,6 +283,12 @@ struct RowCache {
     }
 
     void wait_published(uint32_t e) {
+        for (int i = 0; i < 4096; ++i) {
+            if (published.load(std::memory_order_acquire) != e) return;
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#endif
+        }
         waiters.fetch_add(1, std::memory_order_seq_cst);
         if (published.load(std::memory_order_seq_cst) == e)
             published.wait(e, std::memory_order_acquire);
@@ -303,7 +309,7 @@ struct RowCache {
 
     /* The slot holding `key`: READY (HIT), loading by this thread (MINE) or another (THEIRS); or a
      * slot claimed for it now (CLAIMED); or NONE when every slot of the set is loading. */
-    Found find_or_claim(uint64_t key, uint64_t me, int64_t* slot) {
+    Found find_or_claim(uint64_t key, uint64_t me, int64_t* slot, uint64_t* hit_word = nullptr) {
         const uint64_t set = mix(key) & set_mask;
         const uint64_t s0  = set * kWays;
         for (;;) {
@@ -314,6 +320,7 @@ struct RowCache {
                 if (x != EMPTY && (x >> 10) == key) {
                     *slot = (int64_t)(s0 + w);
                     if ((x & 3) == READY) {
+                        if (hit_word) *hit_word = x;
                         if (!ref[s0 + w].load(std::memory_order_relaxed))
                             ref[s0 + w].store(1, std::memory_order_relaxed);
                         return HIT;
@@ -1016,14 +1023,11 @@ inline PrefillIoPool& prefill_io_pool() {
     return *p;
 }
 
-/* Non-blocking 4-worker helper pool for parallelising large RowDecode batches (1 helper per rank
- * alongside the 4 rank threads = 8 decode threads on 12C/24T). */
+/* Persistent worker pool for parallelising large prefill row decodes across all idle host
+ * hardware threads alongside the 4 rank threads (capped at 20 workers on 24T). */
 struct DecodePool {
-    static constexpr int kWorkers = 4;
     struct Completion {
-        std::mutex              mu;
-        std::condition_variable cv;
-        bool                    done = false;
+        std::atomic<int>        remaining{0};
     };
     struct Work {
         avx::RowDecode         decode = nullptr;
@@ -1039,17 +1043,59 @@ struct DecodePool {
     std::condition_variable cv;
     std::deque<Work>        q;
     int                     idle = 0;
+    int                     workers = 4;
 
     DecodePool() {
-        for (int t = 0; t < kWorkers; ++t) std::thread([this] { run(); }).detach();
+        const unsigned hw = std::thread::hardware_concurrency();
+        workers = hw > 8 ? std::min(20, (int)hw - 4) : 4;
+        for (int t = 0; t < workers; ++t) std::thread([this] { run(); }).detach();
     }
-    bool try_submit(const Work& w) {
-        std::lock_guard<std::mutex> lk(mu);
-        if (idle <= 0) return false;
-        --idle;
-        q.push_back(w);
-        cv.notify_one();
-        return true;
+    void run_parallel(avx::RowDecode decode, const uint8_t* const* src, uint16_t* const* dst,
+                      const int64_t* dm, int64_t cnt, int64_t ne, const avx::DecodeTab* lut) {
+        if (cnt < 8192) {
+            decode(src, dst, dm, cnt, ne, lut);
+            return;
+        }
+        const int max_extra = std::min(5, (int)(cnt / 6144));
+        if (max_extra <= 0) {
+            decode(src, dst, dm, cnt, ne, lut);
+            return;
+        }
+        Completion comp;
+        int extra = 0;
+        int64_t my_len = cnt;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            extra = std::min(max_extra, idle);
+            if (extra > 0) {
+                idle -= extra;
+                const int slices = extra + 1;
+                const int64_t base = cnt / slices;
+                const int64_t rem  = cnt % slices;
+                my_len = base + (rem > 0 ? 1 : 0);
+                int64_t off = my_len;
+                comp.remaining.store(extra, std::memory_order_relaxed);
+                for (int s = 1; s < slices; ++s) {
+                    const int64_t len = base + (s < rem ? 1 : 0);
+                    q.push_back({decode, src + off, dst + off, dm + off, len, ne, lut, &comp});
+                    off += len;
+                }
+            }
+        }
+        if (extra > 0) {
+            if (extra == 1) cv.notify_one();
+            else            cv.notify_all();
+        }
+        decode(src, dst, dm, my_len, ne, lut);
+        if (extra > 0) {
+            while (comp.remaining.load(std::memory_order_acquire) > 0) {
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#else
+                std::this_thread::yield();
+#endif
+            }
+        }
     }
     void run() {
         {
@@ -1065,11 +1111,7 @@ struct DecodePool {
                 q.pop_front();
             }
             w.decode(w.src, w.dst, w.dm, w.count, w.ne, w.lut);
-            {
-                std::lock_guard<std::mutex> clk(w.comp->mu);
-                w.comp->done = true;
-                w.comp->cv.notify_one();
-            }
+            w.comp->remaining.fetch_sub(1, std::memory_order_release);
             std::lock_guard<std::mutex> lk(mu);
             ++idle;
         }
@@ -1339,27 +1381,51 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
     g.reads.clear();
     g.waits.clear();
     g.again.clear();
+    g.src.clear();
+    g.dst.clear();
+    g.dm.clear();
+    g.dw.clear();
+    g.src.reserve((size_t)M);
+    g.dst.reserve((size_t)M);
+    g.dm.reserve((size_t)M);
+    g.dw.reserve((size_t)M);
 
     const long long ws   = q.world_size > 1 ? q.world_size : 1;
     const long long rank = (q.rank >= 0 && q.rank < ws) ? q.rank : 0;
     const long long my_lo = ws > 1 ? (M * rank / ws) : 0;
     const long long my_hi = ws > 1 ? (M * (rank + 1) / ws) : M;
 
+    bool all_hit = true;
     auto claim_range = [&](long long lo, long long hi) {
         for (long long m = lo; m < hi; ++m) {
             if (m + kPrefetchRows < hi) {
                 if (!pad(row_of(m + kPrefetchRows)))
                     __builtin_prefetch(rc.set_line(key_of(m + kPrefetchRows)));
             }
-            if (pad(row_of(m))) { g.kind[m] = Gather::PAD; continue; }
+            if (pad(row_of(m))) {
+                g.kind[m] = Gather::PAD;
+                std::memset(q.out + m * x_ld, 0, (size_t)ne * sizeof(uint16_t));
+                continue;
+            }
             const uint64_t key = key_of(m);
             int64_t s = -1;
-            const RowCache::Found f = rc.find_or_claim(key, me, &s);
+            uint64_t hw = 0;
+            const RowCache::Found f = rc.find_or_claim(key, me, &s, &hw);
             g.slot[m] = s;
             g.kind[m] = (uint8_t)f;
-            if (f == RowCache::CLAIMED)     g.reads.push_back({m, key, s});
-            else if (f == RowCache::NONE) { g.reads.push_back({m, key, -1}); g.kind[m] = Gather::DONE; }
-            else if (f == RowCache::THEIRS) g.waits.push_back(m);
+            if (f == RowCache::HIT) {
+                if (all_hit) {
+                    g.src.push_back(rc.data + (size_t)s * (size_t)n);
+                    g.dst.push_back(q.out + m * x_ld);
+                    g.dm.push_back(m);
+                    g.dw.push_back(hw);
+                }
+            } else {
+                all_hit = false;
+                if (f == RowCache::CLAIMED)     g.reads.push_back({m, key, s});
+                else if (f == RowCache::NONE) { g.reads.push_back({m, key, -1}); g.kind[m] = Gather::DONE; }
+                else if (f == RowCache::THEIRS) g.waits.push_back(m);
+            }
         }
     };
 
@@ -1399,37 +1465,28 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
     }
 
     /* Decode all READY rows in one batch: each word is read before the bytes and again after the
-     * batch (the seqlock), and rows whose word changed are read again. */
-    g.src.clear();
-    g.dst.clear();
-    g.dm.clear();
-    g.dw.clear();
-    for (long long m = 0; m < M; ++m) {
-        uint16_t* dst = q.out + m * x_ld;
-        const uint8_t k = g.kind[m];
-        if (k == Gather::PAD)  { std::memset(dst, 0, (size_t)ne * sizeof(uint16_t)); continue; }
-        if (k == Gather::DONE) continue;
-        const int64_t  s  = g.slot[m];
-        const uint64_t w1 = rc.word[s].load(std::memory_order_acquire);
-        if (w1 != RowCache::ready(key_of(m))) { g.again.push_back(m); continue; }
-        g.src.push_back(rc.data + (size_t)s * (size_t)n);
-        g.dst.push_back(dst);
-        g.dm.push_back(m);
-        g.dw.push_back(w1);
+     * batch (the seqlock), and rows whose word changed are read again. On the 100%-HIT path
+     * claim_range already populated src/dst/dm/dw with acquire-ordered words. */
+    if (!all_hit) {
+        g.src.clear();
+        g.dst.clear();
+        g.dm.clear();
+        g.dw.clear();
+        for (long long m = 0; m < M; ++m) {
+            const uint8_t k = g.kind[m];
+            if (k == Gather::PAD || k == Gather::DONE) continue;
+            const int64_t  s  = g.slot[m];
+            const uint64_t w1 = rc.word[s].load(std::memory_order_acquire);
+            if (w1 != RowCache::ready(key_of(m))) { g.again.push_back(m); continue; }
+            g.src.push_back(rc.data + (size_t)s * (size_t)n);
+            g.dst.push_back(q.out + m * x_ld);
+            g.dm.push_back(m);
+            g.dw.push_back(w1);
+        }
     }
     if (!g.src.empty()) {
-        const int64_t cnt = (int64_t)g.src.size();
-        const int64_t half = cnt / 2;
-        DecodePool::Completion comp;
-        if (cnt >= 16384 &&
-            decode_pool().try_submit({decode, g.src.data() + half, g.dst.data() + half,
-                                      g.dm.data() + half, cnt - half, ne, lut, &comp})) {
-            decode(g.src.data(), g.dst.data(), g.dm.data(), half, ne, lut);
-            std::unique_lock<std::mutex> clk(comp.mu);
-            comp.cv.wait(clk, [&] { return comp.done; });
-        } else {
-            decode(g.src.data(), g.dst.data(), g.dm.data(), cnt, ne, lut);
-        }
+        decode_pool().run_parallel(decode, g.src.data(), g.dst.data(), g.dm.data(),
+                                   (int64_t)g.src.size(), ne, lut);
     }
     std::atomic_thread_fence(std::memory_order_acquire);
     for (size_t i = 0; i < g.dm.size(); ++i)

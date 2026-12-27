@@ -279,6 +279,45 @@ __global__ __launch_bounds__(THR) void r2d_r4dchain_rmsnorm(R2D_RN_PARAMS) {
 }
 #undef R2D_RN_PARAMS
 
+// Bit-exact wave-per-row RMSNorm for n in {128, 256} (matching rmsnorm_body<WF32, 256>'s
+// block_sum<8> ascending wave-order reduction tree with zero LDS and zero barriers).
+template <bool WF32, uint32_t N_FIXED, uint32_t RPW>
+__global__ __launch_bounds__(256) void rmsnorm_wave_small_kernel(
+    const uint16_t* __restrict__ x, const void* __restrict__ w, uint16_t* __restrict__ y,
+    float eps, float wadd, float mult, uint32_t x_ld, uint32_t y_ld, uint32_t M) {
+    constexpr uint32_t W = N_FIXED / 32u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t m0 = (blockIdx.x * 8u + wave) * RPW;
+    if (m0 >= M) return;
+
+    float gw[W];
+#pragma unroll
+    for (uint32_t k = 0; k < W; ++k) {
+        const uint32_t idx = k * 32u + lane;
+        const float g = !w ? 1.0f : (WF32 ? ((const float*)w)[idx]
+                                          : bf16_to_f32(((const uint16_t*)w)[idx]));
+        gw[k] = g + wadd;
+    }
+
+#pragma unroll
+    for (uint32_t r = 0; r < RPW; ++r) {
+        const uint32_t m = m0 + r;
+        if (m >= M) break;
+        const uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
+        float v[W];
+#pragma unroll
+        for (uint32_t k = 0; k < W; ++k) v[k] = bf16_to_f32(xr[k * 32u + lane]);
+        float ss = 0.0f;
+#pragma unroll
+        for (uint32_t k = 0; k < W; ++k) ss += r2d_wave_sum(v[k] * v[k]);
+        const float s = rsqrtf(ss / (float)N_FIXED + eps);
+        uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
+#pragma unroll
+        for (uint32_t k = 0; k < W; ++k) yr[k * 32u + lane] = f32_to_bf16(v[k] * s * gw[k] * mult);
+    }
+}
+
 // ---------------------------------------------------------------------------- add_rmsnorm
 // x = x + a, rounded as `add` rounds it, then y = rmsnorm(x) over the x just written, computed as
 // rmsnorm_kernel computes it: the same width (r2d_act_threads), the same columns a thread, the same
@@ -559,6 +598,61 @@ __global__ __launch_bounds__(kThreads) void silu_mul_kernel(
     if (CH::on) r2d_chain_done();
 }
 
+// Vectorized 8-bf16-per-thread silu_mul for narrow rows (bit-identical to silu_mul_kernel).
+__global__ __launch_bounds__(256) void silu_mul_vec8_kernel(
+    const uint16_t* __restrict__ gu, uint16_t* __restrict__ y,
+    uint32_t M, uint32_t n8, uint32_t gu_ld8, uint32_t y_ld8) {
+    const size_t idx = (size_t)blockIdx.x * 256u + threadIdx.x;
+    const size_t total = (size_t)M * n8;
+    if (idx >= total) return;
+    const size_t m = idx / n8;
+    const uint32_t c8 = (uint32_t)(idx - m * n8);
+    const uint4* __restrict__ gr = (const uint4*)gu + m * gu_ld8;
+    const uint4 gv = gr[c8];
+    const uint4 uv = gr[n8 + c8];
+    const uint32_t gw[4] = { gv.x, gv.y, gv.z, gv.w };
+    const uint32_t uw[4] = { uv.x, uv.y, uv.z, uv.w };
+    uint32_t ow[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const float g0 = bf16_to_f32((uint16_t)gw[e]);
+        const float u0 = bf16_to_f32((uint16_t)uw[e]);
+        const float g1 = bf16_to_f32((uint16_t)(gw[e] >> 16));
+        const float u1 = bf16_to_f32((uint16_t)(uw[e] >> 16));
+        const uint16_t r0 = f32_to_bf16((g0 / (1.0f + expf(-g0))) * u0);
+        const uint16_t r1 = f32_to_bf16((g1 / (1.0f + expf(-g1))) * u1);
+        ow[e] = (uint32_t)r0 | ((uint32_t)r1 << 16);
+    }
+    ((uint4*)y + m * y_ld8)[c8] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+}
+
+__global__ __launch_bounds__(256) void silu_mul_vec8_pow2_kernel(
+    const uint16_t* __restrict__ gu, uint16_t* __restrict__ y,
+    uint32_t M, uint32_t n8_shift, uint32_t n8_mask, uint32_t gu_ld8, uint32_t y_ld8) {
+    const size_t idx = (size_t)blockIdx.x * 256u + threadIdx.x;
+    const uint32_t n8 = n8_mask + 1u;
+    const size_t m = idx >> n8_shift;
+    if (m >= M) return;
+    const uint32_t c8 = (uint32_t)(idx & n8_mask);
+    const uint4* __restrict__ gr = (const uint4*)gu + m * gu_ld8;
+    const uint4 gv = gr[c8];
+    const uint4 uv = gr[n8 + c8];
+    const uint32_t gw[4] = { gv.x, gv.y, gv.z, gv.w };
+    const uint32_t uw[4] = { uv.x, uv.y, uv.z, uv.w };
+    uint32_t ow[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const float g0 = bf16_to_f32((uint16_t)gw[e]);
+        const float u0 = bf16_to_f32((uint16_t)uw[e]);
+        const float g1 = bf16_to_f32((uint16_t)(gw[e] >> 16));
+        const float u1 = bf16_to_f32((uint16_t)(uw[e] >> 16));
+        const uint16_t r0 = f32_to_bf16((g0 / (1.0f + expf(-g0))) * u0);
+        const uint16_t r1 = f32_to_bf16((g1 / (1.0f + expf(-g1))) * u1);
+        ow[e] = (uint32_t)r0 | ((uint32_t)r1 << 16);
+    }
+    ((uint4*)y + m * y_ld8)[c8] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+}
+
 // ---------------------------------------------------------------------------- gelu_mul
 // ref_gelu_mul: y[.., i] = gelu_tanh(gu[.., i]) * gu[.., n + i], gate first as in silu_mul. The tanh
 // GELU (gemma's gelu_pytorch_tanh), not erf, with the same constants as the gemm_nt_bias
@@ -647,6 +741,56 @@ __global__ __launch_bounds__(kThreads) void rope_kernel(
         const float x0 = bf16_to_f32(hd[i0]), x1 = bf16_to_f32(hd[i1]);
         hd[i0] = f32_to_bf16(x0 * c - x1 * s);
         hd[i1] = f32_to_bf16(x0 * s + x1 * c);
+    }
+}
+
+// Wave32-per-token (RPW tokens/wave) rope for rot <= 64, n_rope_heads <= 32, M >= 64.
+// Computes inv once per wave and sincosf once per token, reusing across heads (bit-identical).
+template <uint32_t RPW>
+__global__ __launch_bounds__(256) void rope_wave32_kernel(
+    uint16_t* __restrict__ qkv, const int32_t* __restrict__ pos,
+    uint32_t M, uint32_t head_dim, uint32_t n_rope_heads, uint32_t rot, uint32_t nfreq, int den,
+    int gptj, float theta, float rscale, uint32_t row_pitch,
+    int mode, int s0, int s1, int s2, int n_sec, uint32_t plane, RadYarn yarn, RadLlama3 l3) {
+    const uint32_t i = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t half = rot >> 1;
+    if (i >= half) return;
+    const uint32_t m0 = (blockIdx.x * 8u + wave) * RPW;
+    if (m0 >= M) return;
+
+    const float div = rscale != 0.0f ? rscale : 1.0f;
+    const int sec[3] = { s0, s1, s2 };
+    float inv = 1.0f / powf(theta, (float)(2 * i) / (float)den);
+    int comp = 0;
+    if (plane) {
+        uint32_t j = i;
+        comp = rope_comp(mode, i, sec, n_sec, &j);
+        if (mode == 4) inv = 1.0f / powf(theta, (float)(2 * j) / (float)(2 * sec[comp]));
+    }
+    inv = yarn.frequency(inv, (int)i);
+    inv = l3.frequency(inv);
+    if (i >= nfreq) inv = 0.0f;
+
+    const uint32_t i0 = gptj ? (2u * i) : i;
+    const uint32_t i1 = gptj ? (2u * i + 1u) : (i + half);
+
+#pragma unroll
+    for (uint32_t r = 0; r < RPW; ++r) {
+        const uint32_t m = m0 + r;
+        if (m >= M) break;
+        const float p = plane ? ((float)pos[(size_t)comp * plane + m] / div)
+                              : ((float)pos[m] / div);
+        float c, s;
+        sincosf(p * inv, &s, &c);
+        if (yarn.factor != 0.0f) { c *= yarn.magnitude; s *= yarn.magnitude; }
+        uint16_t* __restrict__ row = qkv + (size_t)m * row_pitch;
+        for (uint32_t h = 0; h < n_rope_heads; ++h) {
+            uint16_t* __restrict__ hd = row + (size_t)h * head_dim;
+            const float x0 = bf16_to_f32(hd[i0]), x1 = bf16_to_f32(hd[i1]);
+            hd[i0] = f32_to_bf16(x0 * c - x1 * s);
+            hd[i1] = f32_to_bf16(x0 * s + x1 * c);
+        }
     }
 }
 
@@ -1272,9 +1416,24 @@ static int rmsnorm_mult_launch(long x, long w, long y, int M, int n, float eps, 
     // width table; r2d_rmsnorm_quant_fp8 must use the same one, because the width decides which
     // columns a thread folds into the sum of squares and the fused kernel must be byte-identical
     // to this one followed by the quantiser.
-    const int thr = r2d_act_threads(M, n);
+    const uint32_t thr = r2d_act_threads(M, n);
     // A drafter's 256-row head norm at 256 threads is exactly a full card; step past the cliff.
     const bool ch = chain && M <= 64;
+    if (!ch && M > 72 && (n == 128 || n == 256)) {
+        const uint32_t g = ((uint32_t)M + 7u) / 8u;
+#define R2D_RN_WAVE(wf, NF)                                                                     \
+        hipLaunchKernelGGL((rmsnorm_wave_small_kernel<wf, NF, 1>), dim3(g), dim3(256), 0,       \
+                           (hipStream_t)stream, (const uint16_t*)x, (const void*)w,             \
+                           (uint16_t*)y, eps, wadd, mult, (uint32_t)x_ld, (uint32_t)y_ld,       \
+                           (uint32_t)M)
+        if (n == 256) {
+            if (w_f32) R2D_RN_WAVE(true, 256); else R2D_RN_WAVE(false, 256);
+        } else {
+            if (w_f32) R2D_RN_WAVE(true, 128); else R2D_RN_WAVE(false, 128);
+        }
+#undef R2D_RN_WAVE
+        return hipGetLastError() == hipSuccess ? 0 : -4;
+    }
 #define R2D_RN_T(wf, T)                                                                         \
     hipLaunchKernelGGL((ch ? r2d_r4dchain_rmsnorm<wf, T> : rmsnorm_kernel<wf, T>),                  \
                        dim3(r2d_cliff_rows((uint32_t)M, 1, T / kWave)),                         \
@@ -1444,6 +1603,24 @@ static int silu_mul_bf16_impl(long gu, long y, int M, int n, int gu_ld, int y_ld
     if (!gu_ld) gu_ld = 2 * n;
     if (!y_ld) y_ld = n;
     const uint32_t chunks = ((uint32_t)n + kSiluPer * kThreads - 1u) / (kSiluPer * kThreads);
+    if (!chain && n <= 512 && (n & 7) == 0 && (gu_ld & 7) == 0 && (y_ld & 7) == 0 &&
+        ((((uintptr_t)gu | (uintptr_t)y) & 15u) == 0u)) {
+        const uint32_t n8 = (uint32_t)(n >> 3);
+        const uint64_t total = (uint64_t)M * (uint64_t)n8;
+        const uint32_t blocks = (uint32_t)((total + 255u) / 256u);
+        if ((n8 & (n8 - 1u)) == 0u) {
+            const uint32_t n8_shift = (uint32_t)__builtin_ctz(n8);
+            hipLaunchKernelGGL(silu_mul_vec8_pow2_kernel, dim3(blocks), dim3(256), 0,
+                               (hipStream_t)stream, (const uint16_t*)gu, (uint16_t*)y,
+                               (uint32_t)M, n8_shift, n8 - 1u,
+                               (uint32_t)(gu_ld >> 3), (uint32_t)(y_ld >> 3));
+        } else {
+            hipLaunchKernelGGL(silu_mul_vec8_kernel, dim3(blocks), dim3(256), 0,
+                               (hipStream_t)stream, (const uint16_t*)gu, (uint16_t*)y,
+                               (uint32_t)M, n8, (uint32_t)(gu_ld >> 3), (uint32_t)(y_ld >> 3));
+        }
+        return hipGetLastError() == hipSuccess ? 0 : -4;
+    }
     if (chain)
         hipLaunchKernelGGL((silu_mul_kernel<r4dchain>), dim3((uint32_t)M, chunks), dim3(kThreads), 0,
                            (hipStream_t)stream, (const uint16_t*)gu, (uint16_t*)y, (uint32_t)n,
@@ -1498,6 +1675,16 @@ static int rope_launch(long qkv, long pos, int M, int head_dim, int n_rope_heads
     const uint32_t gy = (pairs + kThreads - 1) / kThreads;
     const int s0 = n_sec > 0 ? sec[0] : 0, s1 = n_sec > 1 ? sec[1] : 0, s2 = n_sec > 2 ? sec[2] : 0;
     if (nfreq < 0) nfreq = rot / 2;
+    if (rot <= 64 && n_rope_heads <= 32 && M >= 64) {
+        constexpr uint32_t RPW = 2u;
+        const uint32_t grid = ((uint32_t)M + 8u * RPW - 1u) / (8u * RPW);
+        hipLaunchKernelGGL((rope_wave32_kernel<RPW>), dim3(grid), dim3(256), 0, (hipStream_t)stream,
+                           (uint16_t*)qkv, (const int32_t*)pos, (uint32_t)M, (uint32_t)head_dim,
+                           (uint32_t)n_rope_heads, (uint32_t)rot, (uint32_t)nfreq, (int)den, gptj,
+                           theta, rscale, (uint32_t)row_pitch, mode, s0, s1, s2, n_sec,
+                           (uint32_t)plane, yarn, l3);
+        return hipGetLastError() == hipSuccess ? 0 : -4;
+    }
     hipLaunchKernelGGL(rope_kernel, dim3((uint32_t)M, gy), dim3(kThreads), 0, (hipStream_t)stream,
                        (uint16_t*)qkv, (const int32_t*)pos, (uint32_t)head_dim,
                        (uint32_t)n_rope_heads, (uint32_t)rot, (uint32_t)nfreq, (int)den, gptj, theta,
