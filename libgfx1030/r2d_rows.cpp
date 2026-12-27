@@ -7365,7 +7365,7 @@ static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libgfx1030",
     "0.1.0",
-    "the RDNA2 (gfx103x) kernel library, validated on Radeon Pro V620 (gfx1030): DPP16 16x16x16 "
+    "the RDNA2 (gfx103x) kernel library, validated on Radeon Pro V620 (gfx1030): DPP 16x16x16 "
     "matrix emulation, paged and dense attention, gated delta net, all-reduce over P2P uncached "
     "VRAM or a host-memory mailbox, skinny and tiled quantised/IQR-V4 GEMMs, and rotate-and-"
     "quantise fusions; op schemas, row names and stored weight layouts shared with libr4d",
@@ -7663,8 +7663,8 @@ extern "C" int rad_kernel_chain(int i) {
         "hc_enter_bf16", "rope_table_f32", "ngram_ids_i32", "logits_gemm_i8",
         "add_bf16", "mul_bf16",
         /* Gemma 3's decode layer: the GELU product, the bf16 cache's store, and its decode
-         * attention and merge at two query heads a KV head */
-        "gelu_mul_bf16", "kv_store_bf16", "attn_decode_h128_gqa2_bf16kv",
+         * attention and merge at two query heads a KV head; Gemma 4's drafter's layer scalar */
+        "gelu_mul_bf16", "scale_bf16", "kv_store_bf16", "attn_decode_h128_gqa2_bf16kv",
         "attn_decode_h128_gqa2_i8",
         /* the draft head's pass: its entry, the two-bit vocabulary GEMM (the quantiser with the
          * group sums it reads is quant_act_i8's other form) and the candidates' rescoring */
