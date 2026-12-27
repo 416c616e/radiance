@@ -28688,9 +28688,9 @@ static void bf16_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int ite
  * r2d_gemm_w2a8_gemv_kernel; M 16 takes the tiled WMMA form): 2-bit codes with an f16 scale and a
  * u8 zero per 128 of K (asym_planes), placed by the row's own w2a8 hooks, and int8 activations
  * with a per-row scale and per-group sums, in quant_act_i8's step order. The GEMV loads K in
- * batches of 8 groups (M 1-2), 4 (M 3-4) or 2 (M 5-8): K 128 (one group), 640 (5 groups) and
- * 2816 (22 groups, Gemma 4's draft head) end on a part-filled batch at M 1-4, 128 and 640 also at M 5-8,
- * and 2048 (16 groups) is whole batches at every M; N 400
+ * batches of 8 groups (M 1-4) or 2 (M 5-8): K 128 (one group), 640 (5 groups) and 2816 (22 groups,
+ * Gemma 4's draft head) end on a part-filled batch at M 1-4, 128 and 640 also at M 5-8, and 2048
+ * (16 groups) is whole batches at every M; N 400
  * leaves idle threads in the GEMV's last workgroup; M 5 and 8 (the MT 8 form) stage the
  * activations in LDS. Checked as a whole (rel_l2) and per output. */
 static void w2a8_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K) {
