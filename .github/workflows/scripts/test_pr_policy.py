@@ -213,6 +213,115 @@ class CheckPrPolicyTests(unittest.TestCase):
         )
         self.assertTrue(res_core_pass["upstream_diff_impact"].passed)
 
+    def test_workflow_runners_allows_expected_expressions(self) -> None:
+        wf = """\
+jobs:
+  a:
+    runs-on: ${{ vars.RADIANCE_RUNNER }}
+  b:
+    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
+  c:
+    runs-on: ${{ vars.RADIANCE_IMAGE_RUNNER || vars.VLLM_RDNA_RUNNER || 'rdna-image-builder-vm' }}
+  d:
+    runs-on: "${{ vars.RADIANCE_RUNNER }}"
+  e:
+    runs-on: >-
+      ${{ vars.RADIANCE_RUNNER }}
+"""
+        res = results_map(
+            check_pr_policy.evaluate_pr(
+                base="gfx1030",
+                title="ci: allow runner vars",
+                body=VALID_CI_BODY,
+                labels=set(),
+                changed_files=[".github/workflows/example.yml"],
+                workflow_contents={".github/workflows/example.yml": wf},
+            )
+        )
+        self.assertTrue(res["workflow_runners"].passed, res["workflow_runners"].details)
+
+    def test_workflow_runners_rejects_disallowed_forms(self) -> None:
+        wf = """\
+jobs:
+  hardcoded:
+    runs-on: ubuntu-latest
+  label_linux:
+    runs-on: Linux
+  list_literal:
+    runs-on: [self-hosted, Linux]
+  list_with_var:
+    runs-on: [ubuntu-latest, ${{ vars.RADIANCE_RUNNER }}]
+  tricky_or:
+    runs-on: ${{ 'ubuntu-latest' || vars.RADIANCE_RUNNER }}
+  multiline_seq:
+    runs-on:
+      - ubuntu-latest
+  matrix_expr:
+    runs-on: ${{ matrix.os }}
+"""
+        violations = check_pr_policy.find_disallowed_runs_on(wf)
+        self.assertEqual(len(violations), 7, violations)
+
+        res = results_map(
+            check_pr_policy.evaluate_pr(
+                base="gfx1030",
+                title="ci: bad runners",
+                body=VALID_CI_BODY,
+                labels=set(),
+                changed_files=[".github/workflows/bad.yml"],
+                workflow_contents={".github/workflows/bad.yml": wf},
+            )
+        )
+        self.assertFalse(res["workflow_runners"].passed)
+        self.assertIn("ubuntu-latest", res["workflow_runners"].details)
+        self.assertIn("matrix.os", res["workflow_runners"].details)
+
+    def test_workflow_runners_ignores_comments_and_run_blocks_but_checks_after_if_block(self) -> None:
+        wf = """\
+jobs:
+  safe:
+    # runs-on: ubuntu-latest
+    runs-on: ${{ vars.RADIANCE_RUNNER }} # comment with ubuntu-latest
+    steps:
+      - name: Print example
+        run: |
+          echo "runs-on: ubuntu-latest"
+          runs-on: ubuntu-latest
+  sneaky:
+    if: >-
+      github.event_name == 'push'
+    runs-on: ubuntu-latest
+"""
+        violations = check_pr_policy.find_disallowed_runs_on(wf)
+        self.assertEqual(len(violations), 1, violations)
+        self.assertEqual(violations[0][0], 13)
+        self.assertEqual(violations[0][1], "ubuntu-latest")
+
+    def test_workflow_runners_skips_deleted_workflow_file(self) -> None:
+        res = results_map(
+            check_pr_policy.evaluate_pr(
+                base="gfx1030",
+                title="ci: delete old workflow",
+                body=VALID_CI_BODY,
+                labels=set(),
+                changed_files=[".github/workflows/deleted.yml"],
+                workflow_contents={},
+            )
+        )
+        self.assertTrue(res["workflow_runners"].passed, res["workflow_runners"].details)
+
+    def test_all_repo_workflows_use_allowed_runner_vars(self) -> None:
+        workflows_dir = SCRIPTS_DIR.parents[2] / ".github" / "workflows"
+        wf_files = sorted(
+            list(workflows_dir.glob("*.yml")) + list(workflows_dir.glob("*.yaml"))
+        )
+        self.assertTrue(wf_files, f"No workflow files found in {workflows_dir}")
+        for wf_path in wf_files:
+            violations = check_pr_policy.find_disallowed_runs_on(
+                wf_path.read_text(encoding="utf-8")
+            )
+            self.assertEqual(violations, [], f"{wf_path}: {violations}")
+
 
 class AiPrAuditTests(unittest.TestCase):
     def test_parse_audit_json_variants(self) -> None:

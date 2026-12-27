@@ -1023,6 +1023,9 @@ int     dev_code_runs(size_t from, size_t to, int device, std::string* why) {
     if (why) *why = buf;
     return r;
 }
+int     dev_code_preload(const int* cards, int n) {
+    return dev()->code_preload ? dev()->code_preload(cards, n) : RAD_OK;
+}
 
 }  /* namespace rad */
 

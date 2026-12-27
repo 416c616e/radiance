@@ -510,10 +510,17 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
 
 // ---- Split-kernel 5-stage coarse coded_u4 (GL2 write-combining + 12.125 b/elem) ----
 
+__device__ __forceinline__ int fast_div_u32(int g, unsigned mul, unsigned sh) {
+  return mul ? (int)(__umulhi((unsigned)g, mul) >> sh)
+             : (int)((unsigned)g >> sh);
+}
+
 __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
     const int4* __restrict__ in4, R2dArWidePeers<char, 3> peers,
     const unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
-    long base_off_bytes, long shad_off_bytes, int rank) {
+    long base_off_bytes, long shad_off_bytes, int rank,
+    int row_g = 0, int pitch_g = 0, int off_g = 0,
+    unsigned int row_mul = 0u, unsigned int row_sh = 0u) {
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
   const int parity = (int)((__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
@@ -530,15 +537,19 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
   const int cA = b * cpb;
   const int cB = (cA + cpb < sc_max) ? (cA + cpb) : sc_max;
 
+  const int kOff[NPEERS] = {1, 3, 2};
   for (int i = 0; i < NPEERS; ++i) {
-    const int p = (i + rank) % NPEERS;
+    const int dst_rank = (rank + kOff[i]) & 3;
+    const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
     const int owner = peers.rank[p];
     const int g_len = sh.off[owner + 1] - sh.off[owner];
     const int c_len = (g_len + kCg - 1) / kCg;
     const int cE = cB < c_len ? cB : c_len;
     if (cA >= cE) continue;
     char* pslot = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes;
-    const int4* src = in4 + (size_t)sh.off[owner] * kLpg;
+    const int4* src = (row_g > 0)
+        ? (in4 + (size_t)fast_div_u32(sh.off[owner], row_mul, row_sh) * (size_t)pitch_g * kLpg)
+        : (in4 + (size_t)sh.off[owner] * kLpg);
     uint4* dst_pay = (uint4*)pslot;
     uint4* dst_base = (uint4*)(pslot + base_off_bytes);
     unsigned int* dst_spill = (unsigned int*)(pslot + shad_off_bytes);
@@ -547,7 +558,13 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
       auto enc_t = [&](int t, unsigned& b32) -> Coded4Enc {
         const int g = c * kCg + t * kGpw + gw;
         const bool live = (g < g_len);
-        const int4 v = live ? r2d_ar_load_nt_i4(&src[(size_t)g * kLpg + lig]) : make_int4(0, 0, 0, 0);
+        size_t sidx = (size_t)g * kLpg + lig;
+        if (row_g > 0 && live) {
+          const int r_loc = fast_div_u32(g, row_mul, row_sh);
+          const int c_loc = g - r_loc * row_g;
+          sidx = ((size_t)r_loc * (size_t)pitch_g + (size_t)(off_g + c_loc)) * kLpg + lig;
+        }
+        const int4 v = live ? r2d_ar_load_nt_i4(&src[sidx]) : make_int4(0, 0, 0, 0);
         Coded4Enc e = coded4_enc_dpp(v, live);
         b32 = pack_wave_bases(e.base);
         if (live && e.base == 0xFFu) {
@@ -621,9 +638,11 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
     for (int p = 0; p < NPEERS; ++p) pbase[p] = r2d_ar_load_nt_u4(&peer_base[peers.rank[p]][c]);
 
     auto push_u4 = [&](int u, uint4 q) {
+      const int kOff[NPEERS] = {1, 3, 2};
 #pragma unroll
       for (int i = 0; i < NPEERS; ++i) {
-        const int p = (i + rank) % NPEERS;
+        const int dst_rank = (rank + kOff[i]) & 3;
+        const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
         r2d_ar_store_nt_u4(&((uint4*)pslot[p])[cbase + u * kWave], q);
       }
     };
@@ -664,9 +683,11 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
       if (live && e.base == 0xFFu) {
         e.w[0] = (unsigned)o.x; e.w[1] = (unsigned)o.y; e.w[2] = (unsigned)o.z;
         const size_t sh_idx = ((size_t)c * 4 + t) * kWave + lane;
+        const int kOff[NPEERS] = {1, 3, 2};
 #pragma unroll
         for (int i = 0; i < NPEERS; ++i) {
-          const int p = (i + rank) % NPEERS;
+          const int dst_rank = (rank + kOff[i]) & 3;
+          const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
           r2d_ar_store_nt_u1(&((unsigned int*)(pslot[p] + shad_off_bytes))[sh_idx], (unsigned)o.w);
         }
       }
@@ -696,9 +717,11 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
     push_u4(2, make_uint4(e2.w[2], e3.w[0], e3.w[1], e3.w[2]));
     if (lane == 0) {
       const uint4 bu = make_uint4(b0, b1, b2, b3);
+      const int kOff[NPEERS] = {1, 3, 2};
 #pragma unroll
       for (int i = 0; i < NPEERS; ++i) {
-        const int p = (i + rank) % NPEERS;
+        const int dst_rank = (rank + kOff[i]) & 3;
+        const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
         r2d_ar_store_nt_u4(&((uint4*)(pslot[p] + base_off_bytes))[c], bu);
       }
     }
@@ -767,7 +790,9 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
 __global__ __launch_bounds__(512) void coded4_coarse_reduce_local_kernel(
     const int4* __restrict__ in4, const char* __restrict__ my_base, int4* __restrict__ out4,
     const unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
-    long base_off_bytes, long shad_off_bytes, int rank) {
+    long base_off_bytes, long shad_off_bytes, int rank,
+    int row_g = 0, int pitch_g = 0, int off_g = 0,
+    unsigned int row_mul = 0u, unsigned int row_sh = 0u) {
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
   const int parity = (int)(__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
@@ -789,7 +814,9 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce_local_kernel(
   const int cE = cB < my_c_len ? cB : my_c_len;
   if (cA >= cE) return;
 
-  const int4* my_in = in4 + (size_t)sh.off[rank] * kLpg;
+  const int4* my_in = (row_g > 0)
+      ? (in4 + (size_t)fast_div_u32(sh.off[rank], row_mul, row_sh) * (size_t)pitch_g * kLpg)
+      : (in4 + (size_t)sh.off[rank] * kLpg);
 
   const uint4*        peer_pay[WS];
   const uint4*        peer_base[WS];
@@ -815,6 +842,12 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce_local_kernel(
                     const unsigned int w2[NPEERS]) {
       const int g = c * kCg + t * kGpw + gw;
       if (g >= my_g_len) return;
+      size_t gidx = (size_t)g * kLpg + lig;
+      if (row_g > 0) {
+        const int r_loc = fast_div_u32(g, row_mul, row_sh);
+        const int c_loc = g - r_loc * row_g;
+        gidx = ((size_t)r_loc * (size_t)pitch_g + (size_t)(off_g + c_loc)) * kLpg + lig;
+      }
       float acc[kEpl];
 #pragma unroll
       for (int e = 0; e < kEpl; ++e) acc[e] = 0.f;
@@ -823,7 +856,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce_local_kernel(
       for (int r = 0; r < WS; ++r) {
         int4 v;
         if (r == rank) {
-          v = my_in[(size_t)g * kLpg + lig];
+          v = my_in[gidx];
         } else {
           const int pi = (r < rank) ? r : (r - 1);
           const unsigned bw = (t == 0) ? pbase[pi].x :
@@ -838,7 +871,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce_local_kernel(
         }
         unpack_bf16_add(v, acc);
       }
-      out4[(size_t)g * kLpg + lig] = pack_bf16_f32(acc);
+      out4[gidx] = pack_bf16_f32(acc);
     };
 
     uint4 qA[NPEERS], qB[NPEERS];
