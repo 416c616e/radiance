@@ -1,0 +1,31 @@
+name: tmp-claims2
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  claims:
+    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - name: Probe OIDC claims and exchanges
+        shell: bash
+        env:
+          AUDIENCE: https://opencode.ai/console
+        run: |
+          set -euo pipefail
+          curl -sS --max-time 30 --oauth2-bearer "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" -o /tmp/tok.json
+          oidc=$(jq -r .value /tmp/tok.json)
+          payload=$(printf '%s' "$oidc" | cut -d. -f2 | tr '_-' '/+')
+          while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="${payload}="; done
+          claims=$(printf '%s' "$payload" | base64 -d)
+          echo "claims=$(printf '%s' "$claims" | jq -c '{iss,aud,sub,repository,ref,event_name,base_ref,head_ref,workflow,environment}')"
+          for cid in sk_61a865b7-10f8-4e9e-bcdb-56f0b2ebfa47 sk_e30f8e25-ee95-455a-90bb-766bdfb8a89e; do
+            code=$(curl -sS --max-time 30 -o /tmp/ex.json -w '%{http_code}' https://opencode.ai/console/auth/oauth/token \
+              -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+              -d subject_token_type=urn:ietf:params:oauth:token-type:jwt \
+              -d client_id="$cid" \
+              -d subject_token="$oidc" || true)
+            echo "client=$cid http=$code body=$(jq -c 'if .access_token then {ok:true} else . end' /tmp/ex.json 2>/dev/null || cat /tmp/ex.json)"
+          done
