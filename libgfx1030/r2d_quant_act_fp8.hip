@@ -74,10 +74,18 @@ __device__ __forceinline__ void quant_act_fp8_body(
 #pragma unroll
         for (uint32_t h = 0; h < SUB; ++h) {
             const uint32_t c0 = (kb * SUB + h) * kGroup + lane * 4u;
+            if (c0 + 4u <= K && (((uintptr_t)(x + xrow + c0)) & 7u) == 0u) {
+                const uint2 xv = *(const uint2*)(x + xrow + c0);
+                v[h][0] = __uint_as_float(xv.x << 16);
+                v[h][1] = __uint_as_float(xv.x & 0xFFFF0000u);
+                v[h][2] = __uint_as_float(xv.y << 16);
+                v[h][3] = __uint_as_float(xv.y & 0xFFFF0000u);
+            } else {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t c = c0 + (uint32_t)j;
-                v[h][j] = c < K ? __uint_as_float((uint32_t)x[xrow + c] << 16) : 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t c = c0 + (uint32_t)j;
+                    v[h][j] = c < K ? __uint_as_float((uint32_t)x[xrow + c] << 16) : 0.0f;
+                }
             }
             // The rotated launcher requires K % 128 == 0: a partial block would rotate real values
             // with padding zeros, and the weight has no matching block.

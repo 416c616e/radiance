@@ -10,8 +10,8 @@
 // handshake traps. Sends (ws-1)*N bytes per rank, so it serves small, latency-bound messages; the
 // two-shot covers larger sizes.
 //
-// Also r2d_ar_hc_write_4rank (the same one-shot with hc_write as epilogue) and
-// r2d_ar_gather_hc_write_4rank (that plus moe_gather as prologue), exact wire only.
+// Also r2d_ar_hc_write_3rank / _4rank (the same one-shot with hc_write as epilogue) and
+// r2d_ar_gather_hc_write_3rank / _4rank (that plus moe_gather as prologue), exact wire only.
 //
 // The IPC helpers live in r2d_ar_oneshot_2rank_exact.hip; this unit links beside it.
 #include "r2d.h"
@@ -618,6 +618,20 @@ static void ar_hc_write_wide_launch(const long* peer_scratch, const long* peer_f
   }
 }
 
+void r2d_ar_hc_write_3rank(long peer_scratch0, long peer_scratch1,
+                           long peer_flags0, long peer_flags1,
+                           long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+                           long y, long inj, long h, long M, long n, long hc, long irow,
+                           long hrow, long rank, long stream, long nblocks, long nthreads,
+                           long drain, long acq, long pub) {
+  const long ps[2] = {peer_scratch0, peer_scratch1};
+  const long pf[2] = {peer_flags0, peer_flags1};
+  /* No link gate at three ranks: the row answers 1, the engine releases by barrier. */
+  ar_hc_write_wide_launch<3>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, y, inj, h,
+                             M, n, hc, irow, hrow, rank, stream, nblocks, nthreads, drain, acq,
+                             pub, 0L, 0L);
+}
+
 void r2d_ar_hc_write_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                            long peer_flags0, long peer_flags1, long peer_flags2,
                            long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
@@ -743,6 +757,24 @@ static void ar_gather_hc_write_wide_launch(
         (int)hc, irow, hrow, (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub, G,
         nullptr, (long long*)gate, (unsigned int*)gate_ctr);
   }
+}
+
+void r2d_ar_gather_hc_write_3rank(long peer_scratch0, long peer_scratch1,
+                                  long peer_flags0, long peer_flags1,
+                                  long my_scratch, long my_flags, long seq_ctrs,
+                                  long slot_stride16, long y, long inj, long h, long M, long n,
+                                  long hc, long irow, long hrow, long ye, long ew, long sorted,
+                                  long sh, long sg, long ye_ld, long ew_ld, long sh_ld,
+                                  long sg_ld, long top_k, long sig, long rank, long stream,
+                                  long nblocks, long nthreads, long drain, long acq, long pub,
+                                  long inv) {
+  const long ps[2] = {peer_scratch0, peer_scratch1};
+  const long pf[2] = {peer_flags0, peer_flags1};
+  /* No link gate at three ranks: the row answers 1, the engine releases by barrier. */
+  ar_gather_hc_write_wide_launch<3>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, y,
+                                    inj, h, M, n, hc, irow, hrow, ye, ew, sorted, sh, sg, ye_ld,
+                                    ew_ld, sh_ld, sg_ld, top_k, sig, rank, stream, nblocks,
+                                    nthreads, drain, acq, pub, inv, 0L, 0L);
 }
 
 void r2d_ar_gather_hc_write_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,

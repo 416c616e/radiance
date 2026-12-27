@@ -171,6 +171,10 @@ fold in fp32 in ascending rank order, so the switch between them changes no bits
 at three ranks is the tiered-int8 wire over the same uneven two-shot for messages from
 `tp-wire-min-kb` up, and the exact one-shot below.
 
+Decode and verify steps at three ranks fold the block's all-reduce into the following gated
+residual's write (`ar_hc_write_3rank`, or `ar_gather_hc_write_3rank` with the MoE gather in front),
+as four ranks do; larger steps and the lossy wire above its floor keep the standalone all-reduce.
+
 Startup logs the geometry:
 
 ```

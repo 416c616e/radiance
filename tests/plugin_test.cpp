@@ -1712,6 +1712,37 @@ TEST(registry_share_preserves_multi_device_code_filter) {
     CHECK(base.plugin_runs_on_device(0));
 }
 
+/* Gemma 4's decode layer on gfx1030 takes its sandwich joins, expert_scale and the q/k norm from
+ * libgeneric, and the drafter's `scale` from libgfx1030. A row missing from its library's
+ * rad_kernel_chain runs behind the packet processor's barrier in a chained step, a launch gap a
+ * layer each (4-9 us on a V620). Each answers 2: the chained forms wait in gen_chain_wait /
+ * r2d_chain_wait, which empty the scalar data cache behind the fence. */
+TEST(gemma4s_decode_rows_chain_on_gfx1030) {
+    const std::string gen = home() + "/kernels/libgeneric.so";
+    if (access(gen.c_str(), R_OK) != 0) SKIP("no libgeneric at %s", gen.c_str());
+    auto chains = [](const Registry& r, const char* plugin, const char* name) {
+        for (const KernelRow& k : r.rows())
+            if (k.plugin == plugin && k.info->name && std::string(k.info->name) == name) {
+                if (!k.chain || !k.chain_fenced)
+                    fprintf(stderr, "    %s %s: chain %d fenced %d\n", plugin, name, k.chain, k.chain_fenced);
+                return k.chain && k.chain_fenced;
+            }
+        fprintf(stderr, "    %s has no row %s\n", plugin, name);
+        return false;
+    };
+    Registry g;
+    REQUIRE_EQ(g.load_plugin(gen, 0), RAD_OK);
+    for (const char* name : { "norm_add_norm_bf16", "norm_add_norm_route_bf16", "norm_add_norm_route_i8g_bf16",
+                              "join_add_scale_bf16", "expert_scale_bf16", "qk_norm_rope_bf16" })
+        CHECK(chains(g, "libgeneric", name));
+
+    const std::string so = libgfx1030();
+    if (so.empty()) return;
+    Registry r;
+    if (r.load_plugin(so, 0) != RAD_OK) return;   /* declines on a host with no RDNA2 node */
+    for (const char* name : { "gelu_mul_bf16", "scale_bf16" }) CHECK(chains(r, "libgfx1030", name));
+}
+
 TEST(libgfx1030_resolves_tp8_all_reduce_gather_and_gqa3_bs4) {
     const std::string so = libgfx1030();
     if (so.empty()) return;
@@ -1798,6 +1829,33 @@ TEST(libgfx1030_resolves_tp8_all_reduce_gather_and_gqa3_bs4) {
                      " 524288:ar_twoshot_8rank_ti8" + suf +
                      " 5242880:ar_twoshot_8rank_ti8" + suf + " ");
             for (const Band& band : b) CHECK_EQ(band.dom[RAD_DOMAIN_DEVICE].ranged_div, 0ll);
+        }
+        /* The three-rank fused writes resolve on the exact wire only; the lossy wire keeps its
+         * unfused pair, and each row has its host twin when peer access is off. */
+        auto hc_bands = [&](const std::string& op, int wire) {
+            Geometry g;
+            g.set_i("n", 2560);
+            g.set_i("hc", 4);
+            g.set_i("world_size", 3);
+            g.set_s("dtype", "bf16");
+            g.set_i("wire", wire);
+            if (op == "ar_gather_hc_write") {
+                g.set_i("top_k", 10);
+                g.set_s("act", "sigmoid");
+            }
+            return r.build_bands(op, "M", 1, 32, g);
+        };
+        CHECK_EQ(band_names(hc_bands("ar_hc_write", 0)),
+                 "32:ar_hc_write_3rank" + suf + " ");
+        CHECK_EQ(band_names(hc_bands("ar_gather_hc_write", 0)),
+                 "32:ar_gather_hc_write_3rank" + suf + " ");
+        for (const char* op : { "ar_hc_write", "ar_gather_hc_write" }) {
+            const std::vector<Band> none = hc_bands(op, 6);
+            CHECK(!none.empty());
+            for (const Band& b : none) {
+                CHECK(!b.dom[RAD_DOMAIN_DEVICE]);
+                CHECK(has(b.miss[RAD_DOMAIN_DEVICE], "wire"));
+            }
         }
         for (int64_t numel : { 65504ll, 65536ll, 65544ll }) {
             Geometry g;

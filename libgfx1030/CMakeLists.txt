@@ -1,8 +1,9 @@
 # libgfx1030 serves the gfx103x family (RDNA2: Navi 21/22/23/24, Radeon Pro V620 / RX 6000),
 # declared here and nowhere else. Its kernels rely on wave32, replicated-half 16x16x16 matrix
-# fragments emulated via DPP16 (`v_dot4c_i32_i8_dpp`, `v_dot2c_f32_f16_dpp`, `v_fmac_f32_dpp`),
-# software E4M3 conversions, `s_waitcnt_vscnt` store waits, and `hipDeviceMallocUncached` P2P
-# scratch/flags. RAD_GPU_TARGETS must name a gfx103x part (or gfx10-3-generic).
+# fragments emulated with DPP lane reads (`v_dot4c_i32_i8_dpp`, `v_dot2c_f32_f16_dpp`,
+# `v_fmac_f32_dpp`), software E4M3 conversions, `s_waitcnt_vscnt` store waits, and
+# `hipDeviceMallocUncached` P2P scratch/flags. RAD_GPU_TARGETS must name a gfx103x part (or
+# gfx10-3-generic).
 #
 # Built in radiance's tree, or standalone against an installed radiance
 # (`cmake -S libgfx1030 -B build -DCMAKE_PREFIX_PATH=<radiance prefix>`, naming the HIP compiler as for
@@ -41,14 +42,14 @@ set(R2D_UNITS
   "r2d_ds41_ggml_iq2_xxs|"
   "r2d_gemm_iqr_rowf32_b23|"
   "r2d_ds41_sparse|"
-  "r2d_gemm_w4a8_nt_m64_asym|"
+  "r2d_gemm_w4a8_nt_m64_asym|-Wno-pass-failed"
   "r2d_gemm_fp8a8|"
   "r2d_ds41_ggml_iq1_s|"
   "r2d_ds41_elem|"
   "r2d_attn_paged_h256_gqa6_bs4|"
   "r2d_ds41_ggml_mr_q5_k|"
   "r2d_gdn_recurrent_update_k128_v128_bf16_fp32state|"
-  "r2d_gemm_w4a8_nt_m64|"
+  "r2d_gemm_w4a8_nt_m64|-Wno-pass-failed"
   "r2d_ds41_ggml_mr_q6_k_bf16|"
   "r2d_mla|"
   "r2d_ds41_ggml_mr_q6_k_f32|"
@@ -133,16 +134,16 @@ set(R2D_UNITS
   "r2d_gemm_mxfp4a8_decode|"
   "r2d_gemm_mxfp4a8_gated|"
   "r2d_gemm_mxfp4a8_gemv|"
-  "r2d_gemm_mxfp4a8_nt_m64|"
+  "r2d_gemm_mxfp4a8_nt_m64|-Wno-pass-failed"
   "r2d_gemm_mxfp4a8_tiled2_big|"
   "r2d_gemm_mxfp4a8_tiled2_small|"
   "r2d_gemm_nt_bias|"
   "r2d_gemm_nt_f32|"
   "r2d_gemm_w2a8_nt|"
-  "r2d_gemm_w4a16_nt_m64|"
+  "r2d_gemm_w4a16_nt_m64|-Wno-pass-failed"
   "r2d_gemm_w4a8_tiled|"
-  "r2d_gemm_w5a16_nt_m64|"
-  "r2d_gemm_w8a16_nt_m64|"
+  "r2d_gemm_w5a16_nt_m64|-Wno-pass-failed"
+  "r2d_gemm_w8a16_nt_m64|-Wno-pass-failed"
   "r2d_gemm_w8a8_nt_m64|"
   "r2d_gemm_w8a8_tiled|"
   "r2d_gemm_wpa8i8_tiled|"
@@ -153,7 +154,8 @@ set(R2D_UNITS
   "r2d_idx_pool_gated_f32|"
   "r2d_idx_score_bf16|"
   "r2d_ihc_bf16|"
-  "r2d_logits_gemm|"
+  "r2d_ar_ihc_junction|"
+  "r2d_logits_gemm|-Wno-pass-failed"
   "r2d_logits_vocab|"
   "r2d_lora_bf16|"
   "r2d_mla_kv_bf16|"
@@ -175,6 +177,8 @@ set(R2D_UNITS
   "r2d_qsa_score_bf16|"
   "r2d_qsa_select_bf16|"
   "r2d_qsa_work_bkey_tail_bf16|"
+  "r2d_keyed|"
+  "r2d_qsa_work_pool_tail_bf16|"
   "r2d_quant_act_fp8|"
   "r2d_router_gemm_scatter|"
   "r2d_router_scatter|"
@@ -186,6 +190,9 @@ set(R2D_UNITS
   "r2d_upscaler|"
   "r2d_vsa|"
 )
+# The 7 GEMM/logits units above carry -Wno-pass-failed to silence LLVM's
+# -Wpass-failed=transform-warning on their largest software-WMMA (MT, NPW) / MT template
+# instantiations while preserving #pragma unroll on all smaller decode/verify instantiations.
 
 set(R2D_SRC "")
 foreach(u ${R2D_UNITS})

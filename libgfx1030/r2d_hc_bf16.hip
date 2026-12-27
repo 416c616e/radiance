@@ -250,9 +250,8 @@ void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__
     for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
 }
 
-/* hc_read and its scratch sizing live in r2d_hc_read.hip; mtp_enter lives in
- * r2d_mtp_enter.hip. This unit carries hc_enter/hc_write/hc_project and the CAST/token-gate
- * operations below. */
+/* hc_read and mtp_enter live in r2d_hc_read.hip and r2d_mtp_enter.hip. This unit carries
+ * hc_enter/hc_write/hc_project and the CAST/token-gate operations below. */
 
 /* CAST routing and per-token gate steering, ported from libr4d's r4d_hc_bf16.hip.
  * These ops are scalar bf16/f32 elementwise reductions and scans; unlike the read trunk they

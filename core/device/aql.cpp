@@ -212,6 +212,7 @@ struct Module {
     hsa_executable_t exec[kMaxDevices] = {};              /* guarded by dev_mu[ord] */
     hsa_code_object_reader_t reader[kMaxDevices] = {};    /* must outlive its executable */
     bool        loaded[kMaxDevices] = {};
+    bool        mapped = true;                            /* guarded by reg().mu */
     std::string load_err[kMaxDevices];
 };
 
@@ -560,6 +561,17 @@ bool module_meta(Module* m, const std::vector<std::string>& isas, const void** c
     return true;
 }
 
+/* Every rank's thread resolves and loads a module's code object when a kernel first launches.
+ * Concurrent HSA loads of the same code object across agents have been seen to fail on one agent
+ * ("the code object did not load on gfx1030") while the others succeeded; serialize the HSA
+ * load/freeze across devices and retry once with a fresh reader and executable. */
+std::mutex g_hsa_load_mu;
+
+static std::string hsa_load_status(hsa_status_t st) {
+    const char* m = nullptr;
+    return hsa_status_string(st, &m) == HSA_STATUS_SUCCESS && m ? m : "unknown HSA status";
+}
+
 bool module_load(Module* m, int ord, const void* co, size_t size, std::string* why) {
     if (m->loaded[ord]) {
         if (!m->load_err[ord].empty()) { *why = m->load_err[ord]; return false; }
@@ -567,23 +579,37 @@ bool module_load(Module* m, int ord, const void* co, size_t size, std::string* w
     }
     m->loaded[ord] = true;
     const Dev& d = G().dev[(size_t)ord];
-    auto& rd = m->reader[ord];
-    auto& ex = m->exec[ord];
-    if (hsa_code_object_reader_create_from_memory(co, size, &rd) != HSA_STATUS_SUCCESS) {
-        m->load_err[ord] = "could not create a code object reader";
-    } else if (hsa_executable_create_alt(HSA_PROFILE_FULL, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT,
-                                         nullptr, &ex) != HSA_STATUS_SUCCESS) {
-        hsa_code_object_reader_destroy(rd);
-        m->load_err[ord] = "could not create an executable for the code object";
-    } else if (hsa_executable_load_agent_code_object(ex, d.agent, rd, nullptr, nullptr) !=
-                   HSA_STATUS_SUCCESS ||
-               hsa_executable_freeze(ex, nullptr) != HSA_STATUS_SUCCESS) {
-        hsa_executable_destroy(ex);
-        hsa_code_object_reader_destroy(rd);
-        m->load_err[ord] = "the code object did not load on " + d.isa;
+    std::lock_guard<std::mutex> lk(g_hsa_load_mu);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        hsa_code_object_reader_t rd{};
+        hsa_executable_t ex{};
+        hsa_status_t st = hsa_code_object_reader_create_from_memory(co, size, &rd);
+        if (st != HSA_STATUS_SUCCESS) {
+            m->load_err[ord] = "could not create a code object reader: " + hsa_load_status(st);
+            continue;
+        }
+        st = hsa_executable_create_alt(HSA_PROFILE_FULL, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT,
+                                       nullptr, &ex);
+        if (st != HSA_STATUS_SUCCESS) {
+            m->load_err[ord] = "could not create an executable for the code object: " +
+                               hsa_load_status(st);
+            (void)hsa_code_object_reader_destroy(rd);
+            continue;
+        }
+        st = hsa_executable_load_agent_code_object(ex, d.agent, rd, nullptr, nullptr);
+        if (st == HSA_STATUS_SUCCESS) st = hsa_executable_freeze(ex, nullptr);
+        if (st == HSA_STATUS_SUCCESS) {
+            m->reader[ord] = rd;
+            m->exec[ord] = ex;
+            m->load_err[ord].clear();
+            return true;
+        }
+        m->load_err[ord] = "the code object did not load on " + d.isa + ": " + hsa_load_status(st);
+        (void)hsa_executable_destroy(ex);
+        (void)hsa_code_object_reader_destroy(rd);
     }
-    if (!m->load_err[ord].empty()) { *why = m->load_err[ord]; return false; }
-    return true;
+    *why = m->load_err[ord];
+    return false;
 }
 
 /* Kernel objects by name, for the queue dump: a stalled queue is read by what it is stuck on. */
@@ -5871,17 +5897,65 @@ void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards) {
 /* Locks [p, p + len) in pieces of at most kPinPiece for every card, each mapped on the cards at
  * its host address. On failure sets the device error for `who` (asked for `bytes`), unlocks what
  * was locked and returns false; the mapping stays the caller's to unmap. */
+/* The CPU agent's coarse-grained global pool, for hsa_amd_memory_lock_to_pool (what HIP's
+ * hipExtHostRegisterCoarseGrained locks to); null where the runtime lists none. */
+hsa_amd_memory_pool_t* host_coarse_lock_pool() {
+    static hsa_amd_memory_pool_t pool{};
+    static bool have = false;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        auto cb = [](hsa_amd_memory_pool_t p, void* data) -> hsa_status_t {
+            auto* out = static_cast<std::pair<hsa_amd_memory_pool_t*, bool*>*>(data);
+            if (!*out->second &&
+                allocatable_global_pool(p, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED)) {
+                *out->first = p;
+                *out->second = true;
+            }
+            return HSA_STATUS_SUCCESS;
+        };
+        std::pair<hsa_amd_memory_pool_t*, bool*> out{ &pool, &have };
+        hsa_amd_agent_iterate_memory_pools(G().cpu, cb, &out);
+    });
+    return have ? &pool : nullptr;
+}
+
 bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& cards,
                  const char* who) {
     const int pieces = (int)((len + kPinPiece - 1) / kPinPiece);
     int done = 0;
+    hsa_amd_memory_pool_t* coarse = rad_dev_pin_coarse_on() ? host_coarse_lock_pool() : nullptr;
+    if (rad_dev_pin_coarse_on() && !coarse) {
+        static std::once_flag warned;
+        std::call_once(warned, [] {
+            RAD_WARN("RADIANCE_HOST_POOL_COARSE: the runtime lists no coarse-grained host pool; "
+                     "the host pool stays fine-grained");
+        });
+    }
+    int coarse_pieces = 0;
     for (; done < pieces; ++done) {
         const int64_t off = (int64_t)done * kPinPiece;
         const int64_t n = std::min(kPinPiece, len - off);
         void* on_card = nullptr;
-        const hsa_status_t st = hsa_amd_memory_lock_to_pool(p + off, (size_t)n, cards.data(),
-                                                            (int)cards.size(), G().host_fine, 0,
-                                                            &on_card);
+        hsa_status_t st = HSA_STATUS_ERROR;
+        if (coarse) {
+            st = hsa_amd_memory_lock_to_pool(p + off, (size_t)n, cards.data(), (int)cards.size(),
+                                             *coarse, 0, &on_card);
+            if (st == HSA_STATUS_SUCCESS) {
+                ++coarse_pieces;
+            } else {
+                static std::once_flag warned;
+                const hsa_status_t why = st;
+                std::call_once(warned, [why] {
+                    RAD_WARN("RADIANCE_HOST_POOL_COARSE: the coarse-grained lock was refused (%s); "
+                             "the rest of the host pool stays fine-grained", hsa_why(why));
+                });
+                coarse = nullptr;
+                on_card = nullptr;
+            }
+        }
+        if (st != HSA_STATUS_SUCCESS)
+            st = hsa_amd_memory_lock_to_pool(p + off, (size_t)n, cards.data(), (int)cards.size(),
+                                             G().host_fine, 0, &on_card);
         if (st != HSA_STATUS_SUCCESS) {
             device_set_error("%s(%s): locking piece %d of %d (%s at +%s): %s", who,
                              humanb(bytes).c_str(), done + 1, pieces, humanb(n).c_str(),
@@ -5902,6 +5976,9 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
         for (int i = 0; i < done; ++i) (void)hsa_amd_memory_unlock(p + (int64_t)i * kPinPiece);
         return false;
     }
+    if (coarse_pieces > 0)
+        RAD_INFO("host pool: %d of %d pinned piece(s) (%s) locked coarse-grained "
+                 "(RADIANCE_HOST_POOL_COARSE)", coarse_pieces, pieces, humanb(len).c_str());
     return true;
 }
 
@@ -6111,6 +6188,46 @@ int a_code_runs(size_t from, size_t to, int device, char* why, int cap) {
         }
     }
     return 1;
+}
+
+/* Eagerly load and freeze every registered code module onto `cards[0..n)` while idle so a live
+ * multi-GPU collective never stalls waiting for another rank's lazy hsa_executable_freeze(). */
+int a_code_preload(const int* cards, int n) {
+    if (!cards || n <= 0) return RAD_OK;
+    std::vector<Module*> mods;
+    {
+        Registry& r = reg();
+        std::lock_guard<std::mutex> lk(r.mu);
+        for (Module* m : r.order)
+            if (m && m->mapped) mods.push_back(m);
+    }
+    const uint64_t t0 = rad_mono_ns();
+    int loaded = 0;
+    for (int i = 0; i < n; ++i) {
+        const int ord = cards[i];
+        if (ord < 0 || (size_t)ord >= G().dev.size()) continue;
+        const Dev& d = G().dev[(size_t)ord];
+        for (Module* m : mods) {
+            std::lock_guard<std::mutex> lk(m->dev_mu[ord]);
+            if (m->loaded[ord]) continue;
+            const void* co = nullptr;
+            size_t size = 0;
+            std::string err;
+            if (!bundle_code_object(m->bundle, d.isas, &co, &size, &err)) continue;
+            if (!module_load(m, ord, co, size, &err)) {
+                RAD_WARN("device %d: eager code preload stopped (%zu B): %s", ord, size,
+                         err.c_str());
+                m->loaded[ord] = false;
+                m->load_err[ord].clear();
+                break;
+            }
+            ++loaded;
+        }
+    }
+    if (loaded > 0)
+        RAD_INFO("device: preloaded %d code module(s) across %d card(s) in %.1f ms", loaded, n,
+                 (double)(rad_mono_ns() - t0) / 1e6);
+    return RAD_OK;
 }
 
 DeviceBackend g_aql;
@@ -6381,6 +6498,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.tape_record = a_tape_record;
         g_aql.code_mark = a_code_mark;
         g_aql.code_runs = a_code_runs;
+        g_aql.code_preload = a_code_preload;
         g_aql.tape_set_overlap = a_tape_set_overlap;
         g_aql.tape_destroy = a_tape_destroy;
         g_aql.stream_gate = a_stream_gate;
@@ -6446,7 +6564,10 @@ void** __hipRegisterFatBinary(const void* data) {
          * then names a new fat binary, and the old record's code object points into an unmapped
          * image. Records are never freed (see __hipUnregisterFatBinary), so the old one is
          * abandoned. */
-        if (!m || m->bundle != w->binary) m = new Module();
+        if (!m || m->bundle != w->binary) {
+            if (m) m->mapped = false;
+            m = new Module();
+        }
         m->bundle = w->binary;
         r.order.push_back(m);
     }
@@ -6520,7 +6641,17 @@ void __hipRegisterTexture(void** modules, void* var, char* host_var, char* devic
 void __hipUnregisterFatBinary(void** modules) {
     /* Unregistration cannot prove that launches have drained. Only idle-card cleanup can
      * release executables and kernel records. Never forward a synthetic handle to HIP. */
-    if (!is_synthetic_handle(modules) && real().unreg_fat) real().unreg_fat(modules);
+    bool synthetic = false;
+    {
+        Registry& r = reg();
+        std::lock_guard<std::mutex> lk(r.mu);
+        auto it = r.by_handle.find(modules);
+        if (it != r.by_handle.end()) {
+            it->second->mapped = false;
+            synthetic = it->second->synthetic;
+        }
+    }
+    if (!synthetic && real().unreg_fat) real().unreg_fat(modules);
 }
 
 hipError_t hipLaunchKernel(const void* f, dim3 g, dim3 b, void** args, size_t shm, hipStream_t st) {
