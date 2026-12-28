@@ -1603,7 +1603,7 @@ TEST(mistrallarge5_per_layer_pruned_expert_widths) {
             ctx.max_spec = 0;
             REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
             const auto& m = *mistrallarge5::models[rank];
-            CHECK_EQ((int)m.moe_exp_wires.size(), tc.expect_wires);
+            CHECK_EQ((int)m.uniq_eff_w_count, tc.expect_wires);
 
             /* Verify every MoE layer uses the exact egu buffer matching its local expert width
              * and keeps shared_ff at 7168. */

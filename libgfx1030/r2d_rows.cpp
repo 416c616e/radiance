@@ -1780,6 +1780,11 @@ static const RadConstraint cArHcWrite3[] = {
  * four-rank lossy wire is the ti8 two-shot, which has no fused form, so `wire` 6 misses selection
  * and the caller keeps the unfused pair. Callers must state `wire` 0, since a constraint on an
  * absent key does not hold; init and the entry refuse other wires. */
+static const RadConstraint cArWresWrite4[] = {
+    C_GE("M", 1), C_DIV("n", 64), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 4),
+    C_P2P,
+};
 static const RadConstraint cArHcWrite4[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
     C_EQ("world_size", 4), C_EQ("wire", 0),
@@ -6965,6 +6970,18 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cArHcWrite3), ROW(tAr), nullptr,
   r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_hc_write_3rank, nullptr, nullptr, nullptr,
   r2d_shape_ar_hc_write },
+
+{ "ar_wres_write_4rank", "ar_wres_write", "norm",
+  "four-rank exact coded two-shot all-reduce of u (after optional local bf16 add u2) fused with "
+  "NemoChonk's wide-residual write port in one kernel",
+  "exactly 4 ranks, all peer-accessible; exact wire only; n a multiple of 64 and u/u2 unpitched, "
+  "stream pitch a multiple of 8; streams 1..8; coded two-shot; cudagraph-safe",
+  "bf16 streams and branch inputs, f32 or bf16 logits; byte-identical to [add(u, u2),] exact "
+  "all_reduce and wres_write",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArWresWrite4), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_wres_write_4rank, nullptr, nullptr, nullptr,
+  r2d_shape_wres_write },
 
 { "ar_hc_write_4rank", "ar_hc_write", "norm",
   "the four-rank exact all-reduce and the gated residual's write that follows it, in one kernel: "
