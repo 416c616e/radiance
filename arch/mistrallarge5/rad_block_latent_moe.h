@@ -89,6 +89,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace rad {
 namespace arch {
@@ -243,24 +244,17 @@ struct NemoChonkDense {
 
     bool needs_reduce() const { return sharded && !op_ar; }
 
-    /* The scratch, once for every dense layer; `in` and `out` are the caller's.
-     * When `need_ff_x` is false and the fused int8 relu2_clamped_had_quant_i8g path runs, omit
-     * the unused bf16 `ff.x` plane so rad_builder does not pin it across [0, last_op]. */
+    /* The scratch, once for every dense layer; `in` and `out` are the caller's. */
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, const NemoChonkFfnShape& s,
-                            Wire* w, bool need_ff_x = true) {
+                            Wire* w) {
         if (!b || !w) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
         const int64_t F = mistrallarge5_shard_mlp(g, s.dense_ff) ? s.dense_ff / g.world : s.dense_ff;
         w->up = decl_b(b, nm.f("mistrallarge5_dense.up"), RAD_BF16, { g.max_tok, F });
-        if (!w->up) return RAD_E_INVAL;
+        w->ff.x = decl_b(b, nm.f("mistrallarge5_dense.ff"), RAD_BF16, { g.max_tok, F });
+        if (!w->up || !w->ff.x) return RAD_E_INVAL;
         const bool i8 = g.i8_group != 0;
         const int64_t g8 = i8 ? g.i8_group : (int64_t)RAD_SCALE_GROUP;
-        const bool skip_ff_x = !need_ff_x && i8 && (F % g8 == 0) && s.clamp > 0.0 &&
-                               rad_op_declared(b, "relu2_clamped_had_quant_i8g");
-        if (!skip_ff_x) {
-            w->ff.x = decl_b(b, nm.f("mistrallarge5_dense.ff"), RAD_BF16, { g.max_tok, F });
-            if (!w->ff.x) return RAD_E_INVAL;
-        }
         return w->ff.declare_pair(b, nm, g, "mistrallarge5_dense.ff", F, 0, i8, g8,
                                   "relu2_clamped_had_quant_i8g");
     }

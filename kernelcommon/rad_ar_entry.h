@@ -711,7 +711,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
                  ((host ? 0L : (long)nslots * in->slot_bytes + (flag_words + 2L * maxb) * 4L +
                                     kWakeBytes) +
                   kSeqWords(maxb) * 4L +
-                  (in->dtype != 2 ? in->slot_bytes / 2 + in->slot_bytes / 16 + 4096 : 0L) +
+                  (in->dtype != 2 && world == 2 ? in->slot_bytes / 2 + in->slot_bytes / 16 + 4096 : 0L) +
                   (stg ? (long)nslots * in->slot_bytes : 0L)) /
                      1048576.0, whole, row_window, model_window);
     in->gate_ctr   = sq + 2L * maxb * 4;   /* the word after the sequence counters (r4d_ar_seq.h) */

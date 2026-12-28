@@ -499,8 +499,8 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
     constexpr int kNW = kThreads / 32;
-    const long r = (long)blockIdx.x;
-    if (r < rows) {
+    for (long r = (long)blockIdx.x; r < rows; r += (long)gridDim.x) {
+    if (r != (long)blockIdx.x) lds_barrier();
     float f[kMaxStreams];
 #pragma unroll
     for (int k = 0; k < kMaxStreams; ++k) f[k] = k < ns ? rnd(sigm(coef(logit, lbf16, lst, k))) : 0.0f;
@@ -735,8 +735,8 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_dual_kernel(
     __shared__ float lds[2][kNW];
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
-    const long r = (long)blockIdx.x;
-    if (r < rows) {
+    for (long r = (long)blockIdx.x; r < rows; r += (long)gridDim.x) {
+    if (r != (long)blockIdx.x) lds_barrier();
     float f0[kMaxStreams], f1[kMaxStreams];
 #pragma unroll
     for (int k = 0; k < kMaxStreams; ++k) {

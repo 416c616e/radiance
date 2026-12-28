@@ -495,7 +495,7 @@ __device__ __forceinline__ Q6Enc q6_enc_dpp(int4 v, bool valid) {
   amax = fmaxf(amax, __uint_as_float(r2d_xor_lane_u32<1>(__float_as_uint(amax))));
   amax = fmaxf(amax, __uint_as_float(r2d_xor_lane_u32<2>(__float_as_uint(amax))));
   amax = fmaxf(amax, __uint_as_float(r2d_xor_lane_u32<4>(__float_as_uint(amax))));
-  const __half sh = __float2half(amax * (1.0f / 31.0f));
+  const __half sh = __float2half(fminf(amax * (1.0f / 31.0f), 65504.0f));
   const float sf = __half2float(sh);
   const float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
   unsigned q[8];
@@ -829,7 +829,7 @@ __device__ __forceinline__ Q4Enc q4_enc_dpp(int4 v, bool valid) {
   amax = fmaxf(amax, __uint_as_float(r2d_xor_lane_u32<1>(__float_as_uint(amax))));
   amax = fmaxf(amax, __uint_as_float(r2d_xor_lane_u32<2>(__float_as_uint(amax))));
   amax = fmaxf(amax, __uint_as_float(r2d_xor_lane_u32<4>(__float_as_uint(amax))));
-  const __half sh = __float2half(amax * (1.0f / 7.0f));
+  const __half sh = __float2half(fminf(amax * (1.0f / 7.0f), 65504.0f));
   const float sf = __half2float(sh);
   const float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
   unsigned w = 0u;

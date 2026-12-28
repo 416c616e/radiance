@@ -1997,12 +1997,13 @@ extern "C" int r2d_rad_quant_fp8_pow2(const RadArgs* a, RadStream stream) {
 
 /* Fused LayerNorm + pow2-E4M3 quant + paged index cache store (ported from libr4d/r4d_ernie_dsa.hip) */
 __device__ __forceinline__ float dsa_isf_ceil_pow2(float x) {
-    if (x <= 0.0f) return 1.0f;
+    if (x <= 0.0f) return 0.0f;
     uint32_t u = __float_as_uint(x);
     if ((u & 0x007fffffu) != 0u) u = (u & 0xff800000u) + 0x00800000u;
     return __uint_as_float(u);
 }
 __device__ __forceinline__ float dsa_isf_pow2_rcp(float sc) {
+    if (sc <= 0.0f) return 0.0f;
     uint32_t u = __float_as_uint(sc);
     return __uint_as_float((254u << 23) - (u & 0x7f800000u));
 }
@@ -2103,9 +2104,31 @@ extern "C" int r2d_rad_dsa_index_store(const RadArgs* a, RadStream stream) {
         const long n   = (long)r2d_geti_or(a, "n", 0);
         const long bs  = (long)r2d_geti_or(a, "block_size", 0);
         const float eps = (float)r2d_getf(a, "eps", 1e-6);
-        if (M_t < 1 || M_b < 1 || M < 1 || n != 128 || bs < 1) return R2D_NO(RAD_E_SHAPE);
+        if (M_t < 1 || M_b < 1 || M < 1 || M > (long)INT_MAX - 3 || n != 128 || bs < 1 ||
+            !k_t->data || !sm_t->data || !ca_t->data || !nw_t->data ||
+            (nb_t && !nb_t->data) || (gi_t && (!gi_t->data || !go_t->data)) ||
+            k_t->rank != 2 || k_t->shape[0] < M || k_t->shape[1] < 128 ||
+            k_t->stride[1] != 1 || k_t->stride[0] < 128 ||
+            sm_t->rank != 1 || sm_t->shape[0] < M || sm_t->stride[0] < 1 ||
+            r2d_numel(nw_t) < 128 || (nb_t && r2d_numel(nb_t) < 128) ||
+            ca_t->rank != 4 || ca_t->shape[0] < 1 || ca_t->shape[1] != 1 ||
+            ca_t->shape[2] != bs || ca_t->shape[3] < 132 || (ca_t->shape[3] % 4) != 0 ||
+            ca_t->stride[3] != 1 || ca_t->stride[2] < 132 || (ca_t->stride[2] % 4) != 0 ||
+            ca_t->stride[0] < bs * ca_t->stride[2] || (ca_t->stride[0] % 4) != 0 ||
+            ((uintptr_t)ca_t->data & 3u) != 0)
+            return R2D_NO(RAD_E_SHAPE);
         int gate_cols = 0; long gip = 0, gop = 0;
-        if (gi_t) { gate_cols = (int)gi_t->shape[1]; gip = (long)gi_t->stride[0]; gop = (long)go_t->stride[0]; }
+        if (gi_t) {
+            if (gi_t->rank != 2 || go_t->rank != 2 ||
+                gi_t->shape[0] < M || go_t->shape[0] < M ||
+                gi_t->shape[1] < 1 || gi_t->shape[1] != go_t->shape[1] ||
+                gi_t->stride[1] != 1 || go_t->stride[1] != 1 ||
+                gi_t->stride[0] < gi_t->shape[1] || go_t->stride[0] < go_t->shape[1])
+                return R2D_NO(RAD_E_SHAPE);
+            gate_cols = (int)gi_t->shape[1];
+            gip = (long)gi_t->stride[0];
+            gop = (long)go_t->stride[0];
+        }
         const dim3 grid((unsigned)((M + 3) / 4));
         const unsigned blk_thr = (M <= 4) ? (unsigned)(M * 32) : 128u;
         return R2D_EMIT(stream, dsa_index_store_fused_kernel, grid, dim3(blk_thr), 0,

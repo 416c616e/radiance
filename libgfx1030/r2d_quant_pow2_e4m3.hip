@@ -345,23 +345,34 @@ namespace {
  * slot. Quantization happens once, so both rows are byte-identical to kv_store_fp8ds. */
 template <bool AL>
 __device__ __forceinline__ void kv_store_fp8ds_put(uint8_t* __restrict__ cp,
-                                                   uint8_t* __restrict__ sp, uint32_t w, float sc) {
+                                                   uint8_t* __restrict__ sp, uint32_t w, float sc,
+                                                   bool write_sc) {
     if constexpr (AL) {
         *(uint32_t*)cp = w;
-        if (((uintptr_t)sp & 3u) == 0u) {
-            *(float*)sp = sc;
-            return;
+        if (write_sc) {
+            if (((uintptr_t)sp & 3u) == 0u) {
+                *(float*)sp = sc;
+            } else {
+                const uint32_t sb = __float_as_uint(sc);
+                sp[0] = (uint8_t)sb;
+                sp[1] = (uint8_t)(sb >> 8);
+                sp[2] = (uint8_t)(sb >> 16);
+                sp[3] = (uint8_t)(sb >> 24);
+            }
         }
+        return;
     }
     cp[0] = (uint8_t)w;
     cp[1] = (uint8_t)(w >> 8);
     cp[2] = (uint8_t)(w >> 16);
     cp[3] = (uint8_t)(w >> 24);
-    const uint32_t sb = __float_as_uint(sc);
-    sp[0] = (uint8_t)sb;
-    sp[1] = (uint8_t)(sb >> 8);
-    sp[2] = (uint8_t)(sb >> 16);
-    sp[3] = (uint8_t)(sb >> 24);
+    if (write_sc) {
+        const uint32_t sb = __float_as_uint(sc);
+        sp[0] = (uint8_t)sb;
+        sp[1] = (uint8_t)(sb >> 8);
+        sp[2] = (uint8_t)(sb >> 16);
+        sp[3] = (uint8_t)(sb >> 24);
+    }
 }
 
 template <class T, bool AL>
@@ -416,9 +427,9 @@ __device__ __forceinline__ void kv_store_streamed_fp8ds_body(
         const uint32_t w = code4(a, b, cval, d, inv);
         uint8_t* const mcp = m + g * kGroup + lane * 4;
         uint8_t* const msp = m + 2 * D + 4 * g;
-        kv_store_fp8ds_put<AL>(mcp, msp, w, sc);
+        kv_store_fp8ds_put<AL>(mcp, msp, w, sc, lane == 0);
         if (c)
-            kv_store_fp8ds_put<AL>(c + g * kGroup + lane * 4, c + 2 * D + 4 * g, w, sc);
+            kv_store_fp8ds_put<AL>(c + g * kGroup + lane * 4, c + 2 * D + 4 * g, w, sc, lane == 0);
     }
 }
 

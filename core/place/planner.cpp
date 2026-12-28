@@ -1422,18 +1422,16 @@ int Planner::plan(Plan* out) {
     /* After the strategy: it has put the hot set in VRAM, and pinning marks those resident. */
     pin_hot(cfg, out);
     if (prog.drafter.kind != RAD_DRAFT_NONE && prog.meta.n_layers > 0 && cfg.draft_expert_placement != "host") {
-        const int32_t trunk = (int32_t)prog.meta.n_layers;
         int64_t dp = 0;
         for (MoveUnit& mu : out->units) {
-            if (mu.expert >= 0 && mu.layer >= trunk && mu.tier == Tier::VRAM && !mu.host_forced && !mu.pinned) {
+            if (mu.draft_head && mu.expert >= 0 && mu.tier == Tier::VRAM && !mu.host_forced && !mu.pinned) {
                 mu.pinned = true;
                 mu.movable = false;
                 ++dp;
             }
         }
         if (dp > 0) {
-            out->pinned_units += dp;
-            RAD_INFO("placement: pinned %lld VRAM-resident drafter experts (layer >= %d)", (long long)dp, (int)trunk);
+            RAD_INFO("placement: pinned %lld VRAM-resident drafter experts", (long long)dp);
         }
     }
     finish(prog, out);

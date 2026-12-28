@@ -81,8 +81,8 @@
 namespace rad {
 namespace arch {
 
-/* Records a GDP anchor head holds (abi/rad_gdp_anchor.h): 4 counts past, then records each of
- * `groups` * (8 + householder*head_k) + householder*head_v f32 elements, at most 16. */
+/* Records a GDP anchor head holds (matching libref rec_len / rec_tmax): each record takes
+ * `1 + householder * (head_k + head_v + 1)` f32 elements inside a `head_v * head_k` plane. */
 inline int64_t rad_gdp_anchor_tmax(int64_t head_k, int64_t head_v, int64_t householder) {
     if (head_k <= 0 || head_v <= 0 || householder <= 0) return 0;
     const int64_t r = 1 + householder * (head_k + head_v + 1);

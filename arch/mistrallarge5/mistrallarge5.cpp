@@ -1267,12 +1267,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         bool ffn_reduce = false;
         if (bl.ffn == '-') {
             lay.dense.own_reduce = !fuse_ar_wres;
-            const bool need_ff_x = true;
             Names lnm(nm.f("blk.%d", j));
             NemoChonkDense::Wire dw{};
             dw.in = m.act;
             dw.out = m.y;
-            RAD_ARCH_TRY(NemoChonkDense::declare_wire(b, lnm, g, m.moe_shape, &dw, need_ff_x));
+            RAD_ARCH_TRY(NemoChonkDense::declare_wire(b, lnm, g, m.moe_shape, &dw));
             RAD_ARCH_TRY(lay.dense.declare(b, nm, g, j, m.moe_shape, dw,
                                            nm.ckpt("layers.%d", j)));
             ffn_reduce = lay.dense.needs_reduce();
