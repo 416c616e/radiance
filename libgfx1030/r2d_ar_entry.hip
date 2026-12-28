@@ -2019,6 +2019,94 @@ extern "C" int r2d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
     return rad_ar_rmsnorm_quant(a, s, true);
 }
 
+extern "C" int r2d_ar_rmsnorm_had_quant_i8g_4rank(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long x, long res, long w, long y, long q, long s,
+    int M, int n, float eps, float wadd, int w_f32,
+    int r_ld, int y_ld, int q_ld, int s_ld,
+    int rank, long stream, int nblocks, int drain, int acq, int pub,
+    int group, int chain, long gate, long gate_ctr);
+
+extern "C" int r2d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+
+    const RadTensor* x  = r2d_opt(a, AL_X);
+    const RadTensor* rs = r2d_opt(a, AL_RESID);
+    const RadTensor* w  = r2d_opt(a, AL_W);
+    const RadTensor* q  = r2d_opt(a, AL_Q);
+    const RadTensor* sc = r2d_opt(a, AL_SCALE);
+    const RadTensor* ob = r2d_opt(a, AL_OUTBF16);
+    const RadTensor* wpo = r2d_opt(a, AL_WPOST);
+    if (!x || !w || !q || !sc) return RAD_E_INVAL;
+    if (q->dtype != RAD_I8) return RAD_E_DTYPE;
+    if (wpo) return RAD_E_UNSUPPORTED;
+    if (!r2d_contig(w)) return RAD_E_STRIDE;
+    if (x->rank != 2 || q->rank != 2 || sc->rank != 2) return RAD_E_SHAPE;
+    if (ob && ob->rank != 2) return RAD_E_SHAPE;
+    const long long M = x->shape[0], K = x->shape[1];
+    if (M < 1 || K < 1) return RAD_E_SHAPE;
+    if (M * K > in->max_numel) return RAD_E_SHAPE;
+    if (K % 8) return RAD_E_SHAPE;
+
+    const long long g0 = r2d_quant_act_fp8_group();
+    const long long grp = r2d_geti_or(a, "group", g0);
+    if (grp != g0 && grp != R2D_I8_GROUP_WIDE) return RAD_E_SHAPE;
+    if (K % grp) return RAD_E_SHAPE;
+    const long long nkb = K / grp;
+    if (r2d_numel(w) != K) return RAD_E_SHAPE;
+    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (q->shape[0] != M || q->shape[1] != K) return RAD_E_SHAPE;
+    if (sc->shape[0] != M || sc->shape[1] != nkb) return RAD_E_SHAPE;
+    if (ob && (ob->shape[0] != M || ob->shape[1] != K)) return RAD_E_SHAPE;
+    if (rs && (rs->rank != 2 || rs->shape[0] != M || rs->shape[1] != K)) return RAD_E_SHAPE;
+
+    const long long xp = r2d_row_pitch(x), qp = r2d_row_pitch(q), sp = r2d_row_pitch(sc);
+    const long long yp = ob ? r2d_row_pitch(ob) : 0, rp = rs ? r2d_row_pitch(rs) : 0;
+    if (xp < 0 || qp < 0 || sp < 0 || yp < 0 || rp < 0) return RAD_E_STRIDE;
+    if (xp != K) return RAD_E_STRIDE;
+
+    const int wire = (int)r2d_geti_or(a, "wire", 0);
+    if (wire != 0) return RAD_E_UNSUPPORTED;
+
+    R2dArCfg cfgv;
+    r2d_cfg_ar(a, &cfgv);
+    int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
+    if (nb > (int)M) nb = (int)M;
+    if (nb > 64) nb = 64;
+    if (nb > in->max_blocks) nb = in->max_blocks;
+    if (nb < 1) nb = 1;
+
+    const int chain = r2d_geti_or(a, "chain", 0) != 0 && M <= 64 ? 1 : 0;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
+                             M * K * 2 <= in->host_slot_bytes;
+    const long early_x = use_host_mb ? 0L : early;
+
+    const int e = r2d_ar_rmsnorm_had_quant_i8g_4rank(
+        use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
+        use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
+        use_host_mb ? in->peer_scratch_host[2] : in->peer_scratch[2],
+        use_host_mb ? in->peer_flags_host[0]   : in->peer_flags[0],
+        use_host_mb ? in->peer_flags_host[1]   : in->peer_flags[1],
+        use_host_mb ? in->peer_flags_host[2]   : in->peer_flags[2],
+        use_host_mb ? in->my_scratch_host      : in->my_scratch,
+        use_host_mb ? in->my_flags_host        : in->my_flags,
+        use_host_mb ? in->my_seq_host          : in->my_seq,
+        use_host_mb ? in->host_slot16          : in->slot16,
+        r2d_addr(x), r2d_addr(rs), r2d_addr(w), r2d_addr(ob), r2d_addr(q), r2d_addr(sc),
+        (int)M, (int)K, (float)r2d_getf(a, "eps", 1e-6), (float)r2d_getf(a, "wadd", 0.0),
+        w->dtype == RAD_F32, (int)rp, (int)yp, (int)qp, (int)sp,
+        (int)in->rank, (long)(uintptr_t)s, nb, cfgv.drain, cfgv.acq, cfgv.pub,
+        (int)grp, chain, early_x, early_x ? in->gate_ctr : 0L);
+    if (e != 0) return RAD_E_SHAPE;
+    return early_x ? RAD_LINK_ENDED : RAD_OK;
+}
+
 /* The all-reduce and the sandwich-norm junction after it, int8 out: exact `all_reduce` of `x`, then
  * `rmsnorm_quant_i8` (post-norm of the reduced x, residual add, scalar, norm and the per-row int8
  * quantiser the w4a8 skinny GEMM reads). Operands are rmsnorm_quant_i8's with `x` inout, since the

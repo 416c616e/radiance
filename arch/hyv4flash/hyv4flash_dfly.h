@@ -953,7 +953,7 @@ struct Dfly {
                 d.p_gu.lin.g8 == RAD_SCALE_GROUP && E % d.p_gu.lin.g8 == 0)
                 d.op_ffn_norm_q = decl_norm_codes(b, Md, E, s.eps, d.ffn_norm, x, xn,
                                                   d.p_gu.lin.q8, d.p_gu.lin.s8, d.p_gu.lin.g8);
-            if (!d.post && s.world == 2 && !taps_on() && calib_dir() == nullptr &&
+            if (!d.post && (s.world == 2 || s.world == 4) && !taps_on() && calib_dir() == nullptr &&
                 d.op_ffn_norm_q && rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
                 d.op_ar_ffn_norm_q = mk_opt(b, "ar_rmsnorm_had_quant_i8g",
                                             { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
@@ -1032,7 +1032,7 @@ struct Dfly {
         HY4_NEED(op_final || op_final_add, "rmsnorm");
         RAD_ARCH_TRY(t_final.declare(b, nm, Md, "dfly.final", -1, RAD_BF16, E, z));
 
-        if (s.world == 2 && !taps_on() && calib_dir() == nullptr &&
+        if ((s.world == 2 || s.world == 4) && !taps_on() && calib_dir() == nullptr &&
             rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
             for (int64_t i = 0; i + 1 < layers; ++i) {
                 Layer& d = lay[(size_t)i];

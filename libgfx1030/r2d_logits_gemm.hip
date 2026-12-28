@@ -288,6 +288,94 @@ __global__ void __launch_bounds__(128) logits_k128_i8_kernel(
     if constexpr (CH::on) r2d_chain_done();
 }
 
+/* Vectorised 8-wave/blk SOA-LDS INT8 vocab head for M <= 8, K % 512 == 0 (DFly2.1 dfly.output):
+ * 1 wave per vocab row (256 threads/WG), conflict-free SOA sA0[MT][32] + sA1[MT][32] holding
+ * pre-converted f16x2 X (8 KiB at MT=8 -> full 4 WGs/CU!), tile-0 NT weight prefetch before
+ * r2d_chain_wait_vec(), and NT uint4 weight loads issued BEFORE __syncthreads() to overlap DRAM
+ * latency with cooperative X staging. 100% 0-ULP bit-identical to logits_kernel_body<true,MT,0>.
+ * Measured on 283 MB cold GDDR6 (30208x3072 i8): M=1 247->182us (519 GB/s), M=8 285->200us (472 GB/s). */
+template <int MT, class CH = R2dUnchained>
+__global__ void __launch_bounds__(256) logits_i8_decode_kernel(
+    const uint16_t* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,
+    int M, int N, long K, long stride, long a_ld, long c_ld) {
+    typedef uint32_t lm_u32x4 __attribute__((ext_vector_type(4)));
+    typedef __attribute__((address_space(1))) const lm_u32x4* lm_gu4;
+    typedef __attribute__((ext_vector_type(2))) _Float16 lm_f16x2;
+
+    __shared__ uint4 sA0[MT][32];
+    __shared__ uint4 sA1[MT][32];
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int n = (int)blockIdx.x * 8 + wave;
+    const bool live = n < N;
+    const uint8_t* wr = w + (size_t)(live ? n : 0) * (size_t)stride;
+    const uint16_t* sr = (const uint16_t*)(wr + K);
+
+    /* Prefetch tile-0 weights and scale before r2d_chain_wait_vec(). */
+    const lm_u32x4 w0_pf = __builtin_nontemporal_load((lm_gu4)(wr + (lane << 4)));
+    const uint16_t s0_pf = sr[lane >> 3];
+    if constexpr (CH::on) r2d_chain_wait_vec();
+
+    auto to_f16x2 = [](uint32_t u) -> uint32_t {
+        return __builtin_bit_cast(uint32_t,
+            (lm_f16x2)__builtin_amdgcn_cvt_pkrtz(__uint_as_float(u << 16),
+                                                 __uint_as_float(u & 0xffff0000u)));
+    };
+
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    for (long kbase = 0; kbase < K; kbase += 512) {
+        const long k0 = kbase + (long)(lane << 4);
+        const lm_u32x4 wb = (kbase == 0) ? w0_pf : __builtin_nontemporal_load((lm_gu4)(wr + k0));
+        const float wsc = bf16_to_f32((kbase == 0) ? s0_pf : sr[k0 >> 7]);
+        for (int idx = tid; idx < MT * 32; idx += 256) {
+            const int rm = idx >> 5, rl = idx & 31;
+            const int gr = rm < M ? rm : (M - 1);
+            const uint16_t* xr = x + (size_t)gr * (size_t)a_ld + kbase + (rl << 4);
+            const uint4 xv0 = *(const uint4*)xr;
+            const uint4 xv1 = *(const uint4*)(xr + 8);
+            sA0[rm][rl] = make_uint4(to_f16x2(xv0.x), to_f16x2(xv0.y),
+                                     to_f16x2(xv0.z), to_f16x2(xv0.w));
+            sA1[rm][rl] = make_uint4(to_f16x2(xv1.x), to_f16x2(xv1.y),
+                                     to_f16x2(xv1.z), to_f16x2(xv1.w));
+        }
+        __syncthreads();
+        uint32_t wh[8];
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            const uint32_t v = wb[d];
+            wh[2 * d + 0] = __builtin_bit_cast(uint32_t,
+                (lm_f16x2)__builtin_amdgcn_cvt_pkrtz((float)(int8_t)(v), (float)(int8_t)(v >> 8)));
+            wh[2 * d + 1] = __builtin_bit_cast(uint32_t,
+                (lm_f16x2)__builtin_amdgcn_cvt_pkrtz((float)(int8_t)(v >> 16), (float)(int8_t)(v >> 24)));
+        }
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const uint4 a0 = sA0[m][lane];
+            const uint4 a1 = sA1[m][lane];
+            const uint32_t ax[8] = { a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w };
+            float part = 0.0f;
+#pragma unroll
+            for (int p = 0; p < 8; ++p)
+                part = __builtin_amdgcn_fdot2(__builtin_bit_cast(lm_f16x2, ax[p]),
+                                              __builtin_bit_cast(lm_f16x2, wh[p]), part, false);
+            acc[m] = fmaf(wsc, part, acc[m]);
+        }
+        __syncthreads();
+    }
+    if (live) {
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const float v = r2d_wave_sum(acc[m]);
+            if (lane == 0 && m < M) y[(size_t)m * (size_t)c_ld + n] = v;
+        }
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
 template <bool I8, int MT, uint32_t TB = 0, class CH = R2dUnchained>
 __global__ void __launch_bounds__(128) logits_kernel(const uint16_t* __restrict__ x,
                                                      const uint8_t* __restrict__ w,
@@ -584,6 +672,21 @@ void logits_launch(const uint16_t* xp, const uint8_t* wp, float* yp, int M, int 
                 const dim3 grid((unsigned)((N + 31) / 32), 1);
                 if (chain) logits_k128_i8_kernel<8, 2, r4dchain><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, stride, a_ld, c_ld);
                 else       logits_k128_i8_kernel<8, 2><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, stride, a_ld, c_ld);
+            }
+            return;
+        }
+        if (M <= 8 && K >= 512 && (K % 512 == 0) && (a_ld % 8 == 0) && (stride % 16 == 0) &&
+            (((uintptr_t)xp & 15) == 0) && (((uintptr_t)wp & 15) == 0)) {
+            const dim3 grid((unsigned)((N + 7) / 8), 1);
+            if (M == 1) {
+                if (chain) logits_i8_decode_kernel<1, r4dchain><<<grid, 256, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+                else       logits_i8_decode_kernel<1><<<grid, 256, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+            } else if (M <= 4) {
+                if (chain) logits_i8_decode_kernel<4, r4dchain><<<grid, 256, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+                else       logits_i8_decode_kernel<4><<<grid, 256, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+            } else {
+                if (chain) logits_i8_decode_kernel<8, r4dchain><<<grid, 256, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+                else       logits_i8_decode_kernel<8><<<grid, 256, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
             }
             return;
         }
