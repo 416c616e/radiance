@@ -17230,9 +17230,11 @@ TEST(qwen4exp_flashnext_tp8_reserves_wgp_headroom_in_decode_prefetches) {
         return -1;
     };
 
-    RadModelMeta fn = qwen4exp_meta();
     const RadEncoding r8 = fwht_enc(RAD_I8);
-    auto check_world = [&](int world, long long want_triple, long long want_router_v) {
+    auto check_world = [&](int world, int64_t n_embd, long long want_triple,
+                           long long want_router_s, long long want_router_v) {
+        RadModelMeta fn = qwen4exp_meta();
+        fn.n_embd = n_embd;
         RadBuilder graph;
         graph.kv_block = 4;
         graph.encs = {
@@ -17253,20 +17255,25 @@ TEST(qwen4exp_flashnext_tp8_reserves_wgp_headroom_in_decode_prefetches) {
         const auto& l1 = gm.layers[1];
         CHECK_EQ(pf_blocks(graph, l1.op_pf_in), want_triple);
         CHECK_EQ(pf_blocks(graph, l0.op_pf_router), want_triple);
+        CHECK_EQ(pf_blocks(graph, l0.op_pf_router_s), want_router_s);
         CHECK_EQ(pf_blocks(graph, l0.op_pf_router_v), want_router_v);
         CHECK_EQ(pf_blocks(graph, l1.hc_mix.op_pf_down), want_triple);
         CHECK_EQ(pf_blocks(graph, l1.hc_mix.op_pf_up), want_triple);
         CHECK_EQ(pf_blocks(graph, l0.hc_ffn.op_pf_down), want_triple);
         CHECK_EQ(pf_blocks(graph, l0.hc_ffn.op_pf_up), want_triple);
         if (world >= 8) {
-            CHECK(3 * pf_blocks(graph, l0.op_pf_router) <= 32);
+            const long long ar_nb_v = std::min<long long>(
+                16, std::max<long long>(4, (16 * n_embd * 2 / 16) / 1400));
+            CHECK(3 * pf_blocks(graph, l0.op_pf_router) + 4 <= 35);
+            CHECK(2 * pf_blocks(graph, l0.hc_ffn.op_pf_down) + ar_nb_v <= 35);
             CHECK(pf_blocks(graph, l0.hc_ffn.op_pf_down) +
-                  pf_blocks(graph, l0.op_pf_router_v) <= 32);
+                  pf_blocks(graph, l0.op_pf_router_v) + ar_nb_v <= 35);
         }
     };
 
-    check_world(4, 11, 22);
-    check_world(8, 10, 21);
+    check_world(4, 2560, 11, 16, 22);
+    check_world(8, 2560, 10, 16, 21);
+    check_world(8, 5120, 10, 16, 18);
 }
 
 /* Where gated_had_quant_fp8 is not served, a four-bit routed down projection's input is made by

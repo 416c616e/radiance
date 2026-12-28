@@ -83,6 +83,7 @@
  * carries one and the deployment asked for media; rad-convert writes only declared weights.
  */
 #include <atomic>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -136,11 +137,14 @@ constexpr int64_t kPrefetchBlocksVerifyShort = 16;
 constexpr int64_t kPrefetchBlocksVerify = 32;
 /* At T >= kVerifyLongRows Mixer AR runs hc_ffn.op_pf_down (11) beside op_pf_router_v (22) = 33 < 36 WGPs. */
 constexpr int64_t kPrefetchBlocksVerifyRouter = 22;
-/* At world >= 8, ar_oneshot_8rank_exact launches 4 x 1024-thread blocks (= 4 full WGPs on
- * 36-WGP gfx1030); keep concurrent prefetch blocks <= 32 (3 x 10 = 30 at T = 1; 10 + 21 = 31
- * at T >= kVerifyLongRows) so block 3 never starves behind prefetch drain. */
-constexpr int64_t kPrefetchBlocksTriple8 = 10;
-constexpr int64_t kPrefetchBlocksVerifyRouter8 = 21;
+/* On gfx1030 (36 WGPs), 8-rank exact AR uses 1024-thread blocks (1 full WGP each) with
+ * nblocks = clamp(words16 / 1400, 4, 16) where words16 = T * n_embd * esize / 16
+ * (libgfx1030/r2d_ar_entry.hip nb_for under R2D_AR_NB_DESIGN = 16). Reserve ar8_nb(T) WGPs
+ * strictly below 36 so concurrent prefetches never starve an AR block at any residual width. */
+constexpr int64_t kGfx1030WgpBudget = 35;  /* strictly below 36 WGPs */
+constexpr int64_t kAr8WordsPerBlock = 1400;
+constexpr int64_t kAr8MinBlocks     = 4;
+constexpr int64_t kAr8MaxBlocks     = 16;
 constexpr int64_t kVerifyLongRows = 8;
 /* A layer's router likewise, read behind its mixer's out projection, beside the mixer's reduction
  * and the feed-forward's connection read (both latency, with the card's memory mostly idle): the
@@ -1981,8 +1985,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (kGdnOutPrefetchBytes), and the full-attention layers' beside the attention
      * (kAttnOutPrefetchBytes). At more than one rank; --weight-prefetch off declares none. */
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
-        const int64_t pf_triple   = g.world >= 8 ? kPrefetchBlocksTriple8 : kPrefetchBlocksTriple;
-        const int64_t pf_router_v = g.world >= 8 ? kPrefetchBlocksVerifyRouter8 : kPrefetchBlocksVerifyRouter;
+        int64_t pf_triple   = kPrefetchBlocksTriple;
+        int64_t pf_router_s = kPrefetchBlocksVerifyShort;
+        int64_t pf_router_v = kPrefetchBlocksVerifyRouter;
+        if (g.world >= 8) {
+            const int64_t esize = (g.act_dtype == RAD_F32) ? 4 : 2;
+            auto ar8_nb = [&](int64_t rows) -> int64_t {
+                const int64_t words16 = (rows * g.n_embd * esize) / 16;
+                const int64_t nb = words16 / kAr8WordsPerBlock;
+                return nb < kAr8MinBlocks ? kAr8MinBlocks
+                     : (nb > kAr8MaxBlocks ? kAr8MaxBlocks : nb);
+            };
+            const int64_t ar8_nb_1 = ar8_nb(1);
+            const int64_t ar8_nb_s = ar8_nb(kVerifyLongRows - 1);
+            const int64_t ar8_nb_v = ar8_nb(kPrefetchRows);
+            const int64_t cap_t1   = (kGfx1030WgpBudget - ar8_nb_1) / 3;
+            const int64_t cap_ffn  = (kGfx1030WgpBudget - ar8_nb_v) / 2;
+            pf_triple   = std::min({ kPrefetchBlocksTriple, cap_t1, cap_ffn });
+            if (pf_triple < 1) pf_triple = 1;
+            pf_router_s = std::min(kPrefetchBlocksVerifyShort,
+                                   std::max<int64_t>(1, kGfx1030WgpBudget - ar8_nb_s - pf_triple));
+            pf_router_v = std::min(kPrefetchBlocksVerifyRouter,
+                                   std::max<int64_t>(1, kGfx1030WgpBudget - ar8_nb_v - pf_triple));
+        }
         for (size_t li = 0; li < m.layers.size(); ++li) {
             Layer& lay = m.layers[li];
             if (lay.full) {
@@ -2018,12 +2043,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.op_pf_router = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
                                              pf_triple);
             lay.op_pf_router_s = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
-                                               kPrefetchBlocksVerifyShort);
+                                               pf_router_s);
             lay.op_pf_router_v = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
                                                pf_router_v);
         }
         /* Connection matrices read beside the mixer and FFN all-reduces: 3 x 11 = 33 blocks
-         * per AR window at T = 1 (3 x 10 = 30 at world >= 8 to reserve 4 WGPs for 8-rank AR). */
+         * per AR window at T = 1 (capped dynamically at world >= 8 to reserve ar8_nb(T) WGPs). */
         for (size_t li = 1; li < m.layers.size(); ++li)
             m.layers[li].hc_mix.op_pf_down = decl_prefetch(b, m.layers[li].hc_mix.w_down,
                                                            (int64_t)8 << 20,
