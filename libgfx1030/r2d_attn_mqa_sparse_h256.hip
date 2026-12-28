@@ -138,6 +138,18 @@ static_assert(sizeof(KvTileBf16) == 8448, "unexpected bf16 KV LDS union size");
 __device__ __forceinline__ v8f_t wmma_bf16(v8s_t a, v8s_t b, v8f_t c) {
     return r2d_gfx12::wmma_bf16(a, b, c);
 }
+__device__ __forceinline__ v16bf wmma_gather(v8s_t a) {
+    return r2d_gfx12::gather_k16(a);
+}
+__device__ __forceinline__ v8f_t wmma_bf16_raw(v8s_t a, v16bf b16, v8f_t c_r2d) {
+    return r2d_gfx12::wmma_bf16_raw(a, b16, c_r2d);
+}
+__device__ __forceinline__ v8f_t wmma_bf16_raw(v8s_t a, v8s_t b, v8f_t c_r2d) {
+    return r2d_gfx12::wmma_bf16_raw(a, b, c_r2d);
+}
+__device__ __forceinline__ v8f_t wmma_to_gfx12(v8f_t d_r2d) {
+    return r2d_gfx12::r2d_to_gfx12(d_r2d);
+}
 
 /* Eight E4M3 codes (a little-endian dword pair) as eight bf16 in a WMMA fragment. Every finite
  * E4M3 value is exact in bf16, so taking the high half of each f32 via v_perm_b32 is exact.
@@ -629,16 +641,26 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
         const r2d_u32x4 k1_b = *(const r2d_u32x4*)(kp1 + 16 * kD);
         sched_barrier();
 
-        sacc0 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k0_a[0], k0_a[1] }), qf[0], sacc0);
-        sacc1 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k1_a[0], k1_a[1] }), qf[0], sacc1);
-        sacc0 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k0_a[2], k0_a[3] }), qf[1], sacc0);
-        sacc1 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k1_a[2], k1_a[3] }), qf[1], sacc1);
+        {
+            const v16bf q0 = wmma_gather(qf[0]);
+            sacc0 = wmma_bf16_raw(fp8x8_to_v8s((u32x2_t){ k0_a[0], k0_a[1] }), q0, sacc0);
+            sacc1 = wmma_bf16_raw(fp8x8_to_v8s((u32x2_t){ k1_a[0], k1_a[1] }), q0, sacc1);
+            const v16bf q1 = wmma_gather(qf[1]);
+            sacc0 = wmma_bf16_raw(fp8x8_to_v8s((u32x2_t){ k0_a[2], k0_a[3] }), q1, sacc0);
+            sacc1 = wmma_bf16_raw(fp8x8_to_v8s((u32x2_t){ k1_a[2], k1_a[3] }), q1, sacc1);
+        }
 
         if constexpr (H8) {
-            sacc0 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k0_b[0], k0_b[1] }), qf[2], sacc0);
-            sacc1 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k1_b[0], k1_b[1] }), qf[2], sacc1);
-            sacc0 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k0_b[2], k0_b[3] }), qf[3], sacc0);
-            sacc1 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k1_b[2], k1_b[3] }), qf[3], sacc1);
+            {
+                const v16bf q2 = wmma_gather(qf[2]);
+                sacc0 = wmma_bf16_raw(fp8x8_to_v8s((u32x2_t){ k0_b[0], k0_b[1] }), q2, sacc0);
+                sacc1 = wmma_bf16_raw(fp8x8_to_v8s((u32x2_t){ k1_b[0], k1_b[1] }), q2, sacc1);
+                const v16bf q3 = wmma_gather(qf[3]);
+                sacc0 = wmma_bf16_raw(fp8x8_to_v8s((u32x2_t){ k0_b[2], k0_b[3] }), q3, sacc0);
+                sacc1 = wmma_bf16_raw(fp8x8_to_v8s((u32x2_t){ k1_b[2], k1_b[3] }), q3, sacc1);
+            }
+            sacc0 = wmma_to_gfx12(sacc0);
+            sacc1 = wmma_to_gfx12(sacc1);
 
             /* Keep all QK WMMAs convergent under full EXEC=0xffffffff: LLVM does not treat the
              * gfx12 WMMA builtin as convergent and can sink it into `if (n < 8)`, masking out
@@ -660,10 +682,16 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
             const v4f_t sk1b = *(const v4f_t*)(sk_ptr + 20);
             sched_barrier();
 
-            sacc0 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k0_b[0], k0_b[1] }), qf[2], sacc0);
-            sacc1 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k1_b[0], k1_b[1] }), qf[2], sacc1);
-            sacc0 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k0_b[2], k0_b[3] }), qf[3], sacc0);
-            sacc1 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k1_b[2], k1_b[3] }), qf[3], sacc1);
+            {
+                const v16bf q2 = wmma_gather(qf[2]);
+                sacc0 = wmma_bf16_raw(fp8x8_to_v8s((u32x2_t){ k0_b[0], k0_b[1] }), q2, sacc0);
+                sacc1 = wmma_bf16_raw(fp8x8_to_v8s((u32x2_t){ k1_b[0], k1_b[1] }), q2, sacc1);
+                const v16bf q3 = wmma_gather(qf[3]);
+                sacc0 = wmma_bf16_raw(fp8x8_to_v8s((u32x2_t){ k0_b[2], k0_b[3] }), q3, sacc0);
+                sacc1 = wmma_bf16_raw(fp8x8_to_v8s((u32x2_t){ k1_b[2], k1_b[3] }), q3, sacc1);
+            }
+            sacc0 = wmma_to_gfx12(sacc0);
+            sacc1 = wmma_to_gfx12(sacc1);
 
             sacc0[0] *= sk0a[0]; sacc0[1] *= sk0a[1]; sacc0[2] *= sk0a[2]; sacc0[3] *= sk0a[3];
             sacc0[4] *= sk0b[0]; sacc0[5] *= sk0b[1]; sacc0[6] *= sk0b[2]; sacc0[7] *= sk0b[3];
@@ -778,22 +806,22 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
 
             /* For live heads (n < 8, sub_me == 0), pf_me is sub 0 and lane^8's pf_me is sub 1;
              * unused columns n >= 8 hold finite bf16 values and their o[c] is never stored. */
-            const v8s_t pf0 = __builtin_bit_cast(v8s_t, pf_me);
+            const v16bf pf0 = wmma_gather(__builtin_bit_cast(v8s_t, pf_me));
 #pragma unroll
             for (int c = 0; c < kDW / 16; ++c) {
                 const u32x2_t rv0 = (c & 1) ? (u32x2_t){ rv01[c][2], rv01[c][3] }
                                             : (u32x2_t){ rv01[c][0], rv01[c][1] };
-                o[c] = wmma_bf16(fp8x8_to_v8s(rv0), pf0, o[c]);
+                o[c] = wmma_bf16_raw(fp8x8_to_v8s(rv0), pf0, o[c]);
             }
             r2d_u32x4 pf_other;
 #pragma unroll
             for (int i = 0; i < 4; ++i) pf_other[i] = r2d_xor_lane_u32<8>(pf_me[i]);
-            const v8s_t pf1 = __builtin_bit_cast(v8s_t, pf_other);
+            const v16bf pf1 = wmma_gather(__builtin_bit_cast(v8s_t, pf_other));
 #pragma unroll
             for (int c = 0; c < kDW / 16; ++c) {
                 const u32x2_t rv1 = (c & 1) ? (u32x2_t){ rv01[c][0], rv01[c][1] }
                                             : (u32x2_t){ rv01[c][2], rv01[c][3] };
-                o[c] = wmma_bf16(fp8x8_to_v8s(rv1), pf1, o[c]);
+                o[c] = wmma_bf16_raw(fp8x8_to_v8s(rv1), pf1, o[c]);
             }
         } else {
             float tot0[8], tot1[8];
@@ -885,21 +913,27 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
                 for (int c = 0; c < kDW / 16; ++c) o[c] *= corr;
             }
 
+            {
+                const v16bf pf0_16 = wmma_gather(pf0);
 #pragma unroll
-            for (int c = 0; c < kDW / 16; ++c) {
-                const u32x2_t rv0 = (c & 1) ? (u32x2_t){ rv01[c][2], rv01[c][3] }
-                                            : (u32x2_t){ rv01[c][0], rv01[c][1] };
-                o[c] = wmma_bf16(fp8x8_to_v8s(rv0), pf0, o[c]);
-            }
+                for (int c = 0; c < kDW / 16; ++c) {
+                    const u32x2_t rv0 = (c & 1) ? (u32x2_t){ rv01[c][2], rv01[c][3] }
+                                                : (u32x2_t){ rv01[c][0], rv01[c][1] };
+                    o[c] = wmma_bf16_raw(fp8x8_to_v8s(rv0), pf0_16, o[c]);
+                }
+                const v16bf pf1_16 = wmma_gather(pf1);
 #pragma unroll
-            for (int c = 0; c < kDW / 16; ++c) {
-                const u32x2_t rv1 = (c & 1) ? (u32x2_t){ rv01[c][0], rv01[c][1] }
-                                            : (u32x2_t){ rv01[c][2], rv01[c][3] };
-                o[c] = wmma_bf16(fp8x8_to_v8s(rv1), pf1, o[c]);
+                for (int c = 0; c < kDW / 16; ++c) {
+                    const u32x2_t rv1 = (c & 1) ? (u32x2_t){ rv01[c][0], rv01[c][1] }
+                                                : (u32x2_t){ rv01[c][2], rv01[c][3] };
+                    o[c] = wmma_bf16_raw(fp8x8_to_v8s(rv1), pf1_16, o[c]);
+                }
             }
         }
     }
 
+#pragma unroll
+    for (int c = 0; c < kDW / 16; ++c) o[c] = wmma_to_gfx12(o[c]);
     const float lt = l + swap16(l);
     store_output(r, sp, hg, n, head, sl, lane, hh, hv, o, m, lt, (uint16_t*)s_k);
 }
@@ -1078,7 +1112,8 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
         sched_barrier();
 #pragma unroll
         for (int c = 0; c < kDW / 16; ++c)
-            sacc = wmma_bf16(__builtin_bit_cast(v8s_t, rk[c]), qf[c], sacc);
+            sacc = wmma_bf16_raw(__builtin_bit_cast(v8s_t, rk[c]), qf[c], sacc);
+        sacc = wmma_to_gfx12(sacc);
         if constexpr (H8) {
             /* Keep all QK WMMAs convergent under full EXEC=0xffffffff (see fp8_ds H8 comment). */
             asm volatile("" : "+v"(sacc));
@@ -1231,11 +1266,16 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
         for (int c = 0; c < kDW / 16; ++c)
             rv[c] = *(const r2d_u32x4*)(v_base + c * kVtGrpBf16);
         sched_barrier();
+        {
+            const v16bf pf16 = wmma_gather(pf);
 #pragma unroll
-        for (int c = 0; c < kDW / 16; ++c)
-            o[c] = wmma_bf16(__builtin_bit_cast(v8s_t, rv[c]), pf, o[c]);
+            for (int c = 0; c < kDW / 16; ++c)
+                o[c] = wmma_bf16_raw(__builtin_bit_cast(v8s_t, rv[c]), pf16, o[c]);
+        }
     }
 
+#pragma unroll
+    for (int c = 0; c < kDW / 16; ++c) o[c] = wmma_to_gfx12(o[c]);
     const float lt = l + swap16(l);
     store_output(r, sp, hg, n, head, sl, lane, hh, hv, o, m, lt, s_kv.out);
 }

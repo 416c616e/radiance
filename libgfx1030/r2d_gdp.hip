@@ -1788,9 +1788,9 @@ __global__ __launch_bounds__(256) void r2d_gdp_chunk_kernel(GdpArgs g) {
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v8bf a = fragO(sbase, oA + ko);
-        acc = mma(a, fragO(sbase, oBh + ko), acc);
-        acc = mma(a, fragO(sbase, oBl + ko), acc);
+        const v16bf a = gather_k16(fragO(sbase, oA + ko));
+        acc = mma_raw(a, fragO(sbase, oBh + ko), acc);
+        acc = mma_raw(a, fragO(sbase, oBl + ko), acc);
       }
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
@@ -1798,6 +1798,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_chunk_kernel(GdpArgs g) {
         __builtin_amdgcn_sched_group_barrier(0x008, 2, 0);
       }
       sched_barrier();
+      acc = r2d_to_gfx12(acc);
       const int el = nt * 16 + lo;
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
@@ -1819,9 +1820,9 @@ __global__ __launch_bounds__(256) void r2d_gdp_chunk_kernel(GdpArgs g) {
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v8bf a = fragO(sbase, oA + ko);
-        qh = mma(a, fragO(sbase, oBh + ko), qh);
-        qh = mma(a, fragO(sbase, oBl + ko), qh);
+        const v16bf a = gather_k16(fragO(sbase, oA + ko));
+        qh = mma_raw(a, fragO(sbase, oBh + ko), qh);
+        qh = mma_raw(a, fragO(sbase, oBl + ko), qh);
       }
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
@@ -1829,6 +1830,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_chunk_kernel(GdpArgs g) {
         __builtin_amdgcn_sched_group_barrier(0x008, 2, 0);
       }
       sched_barrier();
+      qh = r2d_to_gfx12(qh);
     }
     // The Gram tiles: ten lower tiles of k.k (A), then eight of q.k (the output's weights).
     v8f gt[3];
@@ -1856,7 +1858,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_chunk_kernel(GdpArgs g) {
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        gt[z] = mma(fragO(sbase, oA + ko), fragO(sbase, oB + ko), gt[z]);
+        gt[z] = mma_raw(fragO(sbase, oA + ko), fragO(sbase, oB + ko), gt[z]);
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -1864,6 +1866,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_chunk_kernel(GdpArgs g) {
         __builtin_amdgcn_sched_group_barrier(0x008, 2, 0);
       }
       sched_barrier();
+      gt[z] = r2d_to_gfx12(gt[z]);
     }
     lds_barrier();                                            // H0 and the queries are dead
 
@@ -2012,16 +2015,19 @@ __global__ __launch_bounds__(256) void r2d_gdp_chunk_kernel(GdpArgs g) {
       unsigned oUl1 = lds_row_off(sbase, &sm.x.wt.lo[0][0], GWTP, 16, lane);
       LDSOPAQUE(oKr); LDSOPAQUE(oUh0); LDSOPAQUE(oUl0); LDSOPAQUE(oUh1); LDSOPAQUE(oUl1);
       sched_barrier();
+      v8f dSt0 = {}, dSt1 = {};
 #pragma unroll
       for (int ks = 0; ks < GCL / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v8bf a =
-            fragTO_b32(sbase, oKr + (unsigned)(ks * 16 * GKP * 2), (unsigned)(GKP * 2), odd);
-        St[0] = mma(a, fragO(sbase, oUh0 + ko), St[0]);
-        St[0] = mma(a, fragO(sbase, oUl0 + ko), St[0]);
-        St[1] = mma(a, fragO(sbase, oUh1 + ko), St[1]);
-        St[1] = mma(a, fragO(sbase, oUl1 + ko), St[1]);
+        const v16bf a = gather_k16(
+            fragTO_b32(sbase, oKr + (unsigned)(ks * 16 * GKP * 2), (unsigned)(GKP * 2), odd));
+        dSt0 = mma_raw(a, fragO(sbase, oUh0 + ko), dSt0);
+        dSt0 = mma_raw(a, fragO(sbase, oUl0 + ko), dSt0);
+        dSt1 = mma_raw(a, fragO(sbase, oUh1 + ko), dSt1);
+        dSt1 = mma_raw(a, fragO(sbase, oUl1 + ko), dSt1);
       }
+      St[0] += r2d_to_gfx12(dSt0);
+      St[1] += r2d_to_gfx12(dSt1);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         __builtin_amdgcn_sched_group_barrier(0x100, 8, 0);
@@ -2089,18 +2095,22 @@ __device__ __forceinline__ void gdp_mma_pair_k(
     const char* sbase, unsigned oAh, unsigned oAl, unsigned oBh, unsigned oBl,
     v8f& a0, v8f& a1, v8f& a2) {
   LDSOPAQUE(oAh); LDSOPAQUE(oAl); LDSOPAQUE(oBh); LDSOPAQUE(oBl);
+  v8f d0 = {}, d1 = {}, d2 = {};
   sched_barrier();
 #pragma unroll
   for (int ks = 0; ks < KSTEPS; ++ks) {
     const unsigned ko = (unsigned)(ks * 32);
-    const v8bf ah = fragO(sbase, oAh + ko);
-    const v8bf al = fragO(sbase, oAl + ko);
-    const v8bf bh = fragO(sbase, oBh + ko);
-    const v8bf bl = fragO(sbase, oBl + ko);
-    a0 = mma(ah, bh, a0);
-    a1 = mma(ah, bl, a1);
-    a2 = mma(al, bh, a2);
+    const v16bf ah = gather_k16(fragO(sbase, oAh + ko));
+    const v16bf al = gather_k16(fragO(sbase, oAl + ko));
+    const v16bf bh = gather_k16(fragO(sbase, oBh + ko));
+    const v16bf bl = gather_k16(fragO(sbase, oBl + ko));
+    d0 = mma_raw(ah, bh, d0);
+    d1 = mma_raw(ah, bl, d1);
+    d2 = mma_raw(al, bh, d2);
   }
+  a0 += r2d_to_gfx12(d0);
+  a1 += r2d_to_gfx12(d1);
+  a2 += r2d_to_gfx12(d2);
   if constexpr (KSTEPS == 4) {
     __builtin_amdgcn_sched_group_barrier(0x100, 8, 0);
     __builtin_amdgcn_sched_group_barrier(0x008, 6, 0);
@@ -2518,7 +2528,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
 #pragma unroll
     for (int ks = 0; ks < GKD / 16; ++ks) {
       const unsigned ko = (unsigned)(ks * 32);
-      gt[z] = mma(fragO(sbase, oA + ko), fragO(sbase, oB + ko), gt[z]);
+      gt[z] = mma_raw(fragO(sbase, oA + ko), fragO(sbase, oB + ko), gt[z]);
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -2526,6 +2536,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
       __builtin_amdgcn_sched_group_barrier(0x008, 2, 0);
     }
     sched_barrier();
+    gt[z] = r2d_to_gfx12(gt[z]);
   }
   lds_barrier();                                              // the raw rows are dead
 
@@ -3080,9 +3091,9 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v8bf a = fragO(sbase, oA + ko);
-        acc = mma(a, fragO(sbase, oBh + ko), acc);
-        acl = mma(a, fragO(sbase, oBl + ko), acl);
+        const v16bf a = gather_k16(fragO(sbase, oA + ko));
+        acc = mma_raw(a, fragO(sbase, oBh + ko), acc);
+        acl = mma_raw(a, fragO(sbase, oBl + ko), acl);
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -3090,7 +3101,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
         __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
       }
       sched_barrier();
-      acc += acl;
+      acc = r2d_to_gfx12(acc + acl);
       const int e = nt * 16 + lo, i0 = mt * 16 + 8 * hi;
       v8f xv;
 #pragma unroll
@@ -3112,9 +3123,9 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v8bf b = fragO(sbase, oB + ko);
-        qh  = mma(fragO(sbase, oAh + ko), b, qh);
-        qhl = mma(fragO(sbase, oAl + ko), b, qhl);
+        const v16bf b = gather_k16(fragO(sbase, oB + ko));
+        qh  = mma_raw(fragO(sbase, oAh + ko), b, qh);
+        qhl = mma_raw(fragO(sbase, oAl + ko), b, qhl);
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -3122,7 +3133,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
         __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
       }
       sched_barrier();
-      qh += qhl;
+      qh = r2d_to_gfx12(qh + qhl);
       const float eq = sm.y.p1.egq[mq * 16 + lo];
 #pragma unroll
       for (int r = 0; r < 8; ++r) qh[r] *= eq;
@@ -3235,17 +3246,17 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
       unsigned oUh1 = lds_row_off(sbase, &sm.y.p2.uhi[0][0], GWTP16, 16, lane);
       unsigned oUl1 = lds_row_off(sbase, &sm.y.p2.ulo[0][0], GWTP16, 16, lane);
       LDSOPAQUE(oKr); LDSOPAQUE(oUh0); LDSOPAQUE(oUl0); LDSOPAQUE(oUh1); LDSOPAQUE(oUl1);
-      v8f Sl[2] = { {}, {} };                                 // the lo products, added once
+      v8f dSt[2] = { {}, {} }, Sl[2] = { {}, {} };
       sched_barrier();
 #pragma unroll
       for (int ks = 0; ks < GCL / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v8bf a =
-            fragTO_b32(sbase, oKr + (unsigned)(ks * 16 * GKP16 * 2), (unsigned)(GKP16 * 2), odd);
-        St[0] = mma(a, fragO(sbase, oUh0 + ko), St[0]);
-        Sl[0] = mma(a, fragO(sbase, oUl0 + ko), Sl[0]);
-        St[1] = mma(a, fragO(sbase, oUh1 + ko), St[1]);
-        Sl[1] = mma(a, fragO(sbase, oUl1 + ko), Sl[1]);
+        const v16bf a = gather_k16(
+            fragTO_b32(sbase, oKr + (unsigned)(ks * 16 * GKP16 * 2), (unsigned)(GKP16 * 2), odd));
+        dSt[0] = mma_raw(a, fragO(sbase, oUh0 + ko), dSt[0]);
+        Sl[0]  = mma_raw(a, fragO(sbase, oUl0 + ko), Sl[0]);
+        dSt[1] = mma_raw(a, fragO(sbase, oUh1 + ko), dSt[1]);
+        Sl[1]  = mma_raw(a, fragO(sbase, oUl1 + ko), Sl[1]);
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -3253,8 +3264,8 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
         __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
       }
       sched_barrier();
-      St[0] += Sl[0];
-      St[1] += Sl[1];
+      St[0] += r2d_to_gfx12(dSt[0] + Sl[0]);
+      St[1] += r2d_to_gfx12(dSt[1] + Sl[1]);
     }
     if (c0 + GCL < steps) lds_barrier();                      // (5) kr, p1 restaged next block
   }
@@ -3550,9 +3561,9 @@ __global__ __launch_bounds__(256) R2D_WAVES(HN >= 3 ? 6 : 4) void r2d_gdp_scan_v
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v8bf a = fragO(sbase, oA + ko);
-        acc = mma(a, fragO(sbase, oBh + ko), acc);
-        acl = mma(a, fragO(sbase, oBl + ko), acl);
+        const v16bf a = gather_k16(fragO(sbase, oA + ko));
+        acc = mma_raw(a, fragO(sbase, oBh + ko), acc);
+        acl = mma_raw(a, fragO(sbase, oBl + ko), acl);
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -3560,7 +3571,7 @@ __global__ __launch_bounds__(256) R2D_WAVES(HN >= 3 ? 6 : 4) void r2d_gdp_scan_v
         __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
       }
       sched_barrier();
-      acc += acl;
+      acc = r2d_to_gfx12(acc + acl);
       const int i0 = w * 16 + 8 * hi;
       v8f xv;
 #pragma unroll
@@ -3582,9 +3593,9 @@ __global__ __launch_bounds__(256) R2D_WAVES(HN >= 3 ? 6 : 4) void r2d_gdp_scan_v
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v8bf b = fragO(sbase, oB + ko);
-        acc = mma(fragO(sbase, oAh + ko), b, acc);
-        acl = mma(fragO(sbase, oAl + ko), b, acl);
+        const v16bf b = gather_k16(fragO(sbase, oB + ko));
+        acc = mma_raw(fragO(sbase, oAh + ko), b, acc);
+        acl = mma_raw(fragO(sbase, oAl + ko), b, acl);
       }
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
@@ -3592,7 +3603,7 @@ __global__ __launch_bounds__(256) R2D_WAVES(HN >= 3 ? 6 : 4) void r2d_gdp_scan_v
         __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
       }
       sched_barrier();
-      acc += acl;
+      acc = r2d_to_gfx12(acc + acl);
       const int qi = qt * 16 + lo;
       const float eq = sm.y.p1.egq[qi];
 #pragma unroll
@@ -3705,13 +3716,14 @@ __global__ __launch_bounds__(256) R2D_WAVES(HN >= 3 ? 6 : 4) void r2d_gdp_scan_v
       LDSOPAQUE(oKr); LDSOPAQUE(oUh); LDSOPAQUE(oUl);
       v8f Sl = {};
       sched_barrier();
+      v8f dSt = {};
 #pragma unroll
       for (int ks = 0; ks < GCL / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v8bf a =
-            fragTO_b32(sbase, oKr + (unsigned)(ks * 16 * GKP16 * 2), (unsigned)(GKP16 * 2), odd);
-        St = mma(a, fragO(sbase, oUh + ko), St);
-        Sl = mma(a, fragO(sbase, oUl + ko), Sl);
+        const v16bf a = gather_k16(
+            fragTO_b32(sbase, oKr + (unsigned)(ks * 16 * GKP16 * 2), (unsigned)(GKP16 * 2), odd));
+        dSt = mma_raw(a, fragO(sbase, oUh + ko), dSt);
+        Sl  = mma_raw(a, fragO(sbase, oUl + ko), Sl);
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -3719,7 +3731,7 @@ __global__ __launch_bounds__(256) R2D_WAVES(HN >= 3 ? 6 : 4) void r2d_gdp_scan_v
         __builtin_amdgcn_sched_group_barrier(0x008, 2, 0);
       }
       sched_barrier();
-      St += Sl;
+      St += r2d_to_gfx12(dSt + Sl);
     }
     if (c0 + GCL < steps) lds_barrier();                      // (4 / 5) kr, u dead; next block can stage
   }
@@ -4009,9 +4021,9 @@ __global__ __launch_bounds__(512) R2D_WAVES(4) void r2d_gdp_scan_v32_16w_kernel(
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v8bf a = fragO(sbase, oA + ko);
-        acc = mma(a, fragO(sbase, oBh + ko), acc);
-        acl = mma(a, fragO(sbase, oBl + ko), acl);
+        const v16bf a = gather_k16(fragO(sbase, oA + ko));
+        acc = mma_raw(a, fragO(sbase, oBh + ko), acc);
+        acl = mma_raw(a, fragO(sbase, oBl + ko), acl);
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -4019,7 +4031,7 @@ __global__ __launch_bounds__(512) R2D_WAVES(4) void r2d_gdp_scan_v32_16w_kernel(
         __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
       }
       sched_barrier();
-      acc += acl;
+      acc = r2d_to_gfx12(acc + acl);
       const int e = nt * 16 + lo, i0 = mt * 16 + 8 * hi;
       v8f xv;
 #pragma unroll
@@ -4041,9 +4053,9 @@ __global__ __launch_bounds__(512) R2D_WAVES(4) void r2d_gdp_scan_v32_16w_kernel(
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v8bf b = fragO(sbase, oB + ko);
-        qh  = mma(fragO(sbase, oAh + ko), b, qh);
-        qhl = mma(fragO(sbase, oAl + ko), b, qhl);
+        const v16bf b = gather_k16(fragO(sbase, oB + ko));
+        qh  = mma_raw(fragO(sbase, oAh + ko), b, qh);
+        qhl = mma_raw(fragO(sbase, oAl + ko), b, qhl);
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -4051,7 +4063,7 @@ __global__ __launch_bounds__(512) R2D_WAVES(4) void r2d_gdp_scan_v32_16w_kernel(
         __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
       }
       sched_barrier();
-      qh += qhl;
+      qh = r2d_to_gfx12(qh + qhl);
       const float eq = sm.y.p1.egq[mq * 16 + q_lo];
 #pragma unroll
       for (int r = 0; r < 8; ++r) qh[r] *= eq;
@@ -4135,13 +4147,14 @@ __global__ __launch_bounds__(512) R2D_WAVES(4) void r2d_gdp_scan_v32_16w_kernel(
       LDSOPAQUE(oKr); LDSOPAQUE(oUh); LDSOPAQUE(oUl);
       v8f Sl = {};
       sched_barrier();
+      v8f dSt = {};
 #pragma unroll
       for (int ks = 0; ks < GCL / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v8bf a =
-            fragTO_b32(sbase, oKr + (unsigned)(ks * 16 * GKP16 * 2), (unsigned)(GKP16 * 2), odd);
-        St = mma(a, fragO(sbase, oUh + ko), St);
-        Sl = mma(a, fragO(sbase, oUl + ko), Sl);
+        const v16bf a = gather_k16(
+            fragTO_b32(sbase, oKr + (unsigned)(ks * 16 * GKP16 * 2), (unsigned)(GKP16 * 2), odd));
+        dSt = mma_raw(a, fragO(sbase, oUh + ko), dSt);
+        Sl  = mma_raw(a, fragO(sbase, oUl + ko), Sl);
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -4149,7 +4162,7 @@ __global__ __launch_bounds__(512) R2D_WAVES(4) void r2d_gdp_scan_v32_16w_kernel(
         __builtin_amdgcn_sched_group_barrier(0x008, 2, 0);
       }
       sched_barrier();
-      St += Sl;
+      St += r2d_to_gfx12(dSt + Sl);
     }
     if (c0 + GCL < steps) lds_barrier();                      // (4) kr, u, tw dead; restage next block
     c0_div = next_div;

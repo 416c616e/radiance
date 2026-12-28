@@ -67,3 +67,21 @@ __device__ __forceinline__ v8bf fragT(const unsigned short* src, int pitch,
 __device__ __forceinline__ v8f mma(v8bf a, v8bf b, v8f c) {
     return r2d_gfx12::wmma_bf16(a, b, c);
 }
+__device__ __forceinline__ v16bf gather_k16(v8bf a) {
+    return r2d_gfx12::gather_k16(a);
+}
+__device__ __forceinline__ v8f r2d_to_gfx12(v8f d) {
+    return r2d_gfx12::r2d_to_gfx12(d);
+}
+__device__ __forceinline__ v8f mma_raw(v16bf a, v16bf b, v8f c) {
+    return r2d_gfx12::wmma_bf16_raw(a, b, c);
+}
+__device__ __forceinline__ v8f mma_raw(v16bf a, v8bf b, v8f c) {
+    return r2d_gfx12::wmma_bf16_raw(a, b, c);
+}
+__device__ __forceinline__ v8f mma_raw(v8bf a, v16bf b, v8f c) {
+    return r2d_gfx12::wmma_bf16_raw(a, b, c);
+}
+__device__ __forceinline__ v8f mma_raw(v8bf a, v8bf b, v8f c) {
+    return r2d_gfx12::wmma_bf16_raw(a, b, c);
+}
