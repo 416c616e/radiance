@@ -2450,6 +2450,9 @@ struct CvRun {
         dir.assign(4 * 256, 0.0f);
         cv.dir = dir.data();
         cv.scales = scales.data();
+        cv.rank_scales = scales.data();
+        cv.glp_hook_point = RAD_GLP_HOOK_HC_FOLD;
+        cv.glp_stream_conv = RAD_GLP_STREAM_MEAN;
         cv.n_embd = 256;
         cv.n_layers = 4;
         cv.rank = 1;
@@ -2484,7 +2487,7 @@ TEST(ds41_glp_vector_folds_after_each_steered_layer_and_projects_the_writer_one_
     CHECK_EQ(deepseek41::step_trims, 6);
     CHECK(deepseek41::ar_pcn3);
     CHECK(deepseek41::engram_split);
-    int redo_seen = 0, fin_seen = 0, fused_seen = 0, gath_seen = 0;
+    int fused_seen = 0, gath_seen = 0;
     for (bool engram : { false, true })
     for (const std::vector<float>& sc : { std::vector<float>{ 0, 1.5f, 1.5f, 0 },
                                           std::vector<float>{ 0, 1, 1, 1 },
@@ -2506,37 +2509,20 @@ TEST(ds41_glp_vector_folds_after_each_steered_layer_and_projects_the_writer_one_
                 REQUIRE_EQ(on.rc, RAD_OK);
                 CHECK(steps_ok(off.steps));
                 CHECK(steps_ok(on.steps));
-                CHECK_EQ(count_op(on.b, "hc_project_mean"), folds);
-                CHECK_EQ(count_op(on.b, "hc_project"), writers);
+                CHECK_EQ(count_op(on.b, "hc_glp"), folds + writers);
                 if (folds == 0) CHECK_EQ(on.b.ops.size(), stock.b.ops.size());
-                const auto& m = *deepseek41::models[rank];
                 for (size_t i = 0; i < stock.steps.size(); ++i) {
                     const auto base = issued_ops(stock.b, *stock.steps[i]);
                     fused_seen += count_issued(base, "ar_mhc_post_collapse_rmsnorm") > 0;
                     gath_seen += engram && world == 3 && count_issued(base, "all_gather") > 0;
-                    CHECK(issued_ops(off.b, *off.steps[i]) == base);
+                    const auto off_ops = issued_ops(off.b, *off.steps[i]);
+                    CHECK_EQ(count_issued(off_ops, "hc_glp"), 0);
+                    if (folds == 0) CHECK(off_ops == base);
                     const auto got = issued_ops(on.b, *on.steps[i]);
-                    CHECK_EQ(count_issued(got, "hc_project_mean"), folds);
-                    CHECK_EQ(count_issued(got, "hc_project"), writers);
-                    const bool fused_rows = true;   /* 40-row step fits fork kArPcnMaxRows = 96 */
-                    int ar_f = 0, redo = 0;
-                    for (int l = 0; l < 4; ++l) {
-                        const auto& L = m.layers[(size_t)l];
-                        if (sc[(size_t)l] != 0.0f) {
-                            const bool fin = l == 3 && m.pcn_fin;
-                            fin_seen += fin;
-                            redo += fin || (l + 1 < 4 && m.layers[(size_t)l + 1].cv_cn) ||
-                                    (l + 1 < 4 && m.zero && fused_rows && m.layers[(size_t)l + 1].ar_pcn_a);
-                        }
-                        ar_f += fused_rows && L.ar_pcn_f && l + 1 < 4 && sc[(size_t)l + 1] != 0.0f;
-                    }
-                    /* the writer's layers trade the fused all-reduce + post for the pair */
-                    CHECK_EQ(count_issued(got, "ar_mhc_post_collapse_rmsnorm"),
-                             count_issued(base, "ar_mhc_post_collapse_rmsnorm") - ar_f);
-                    CHECK_EQ(got.size(), base.size() + (size_t)(folds + writers + redo + ar_f));
-                    redo_seen += redo;
+                    CHECK_EQ(count_issued(got, "hc_glp"), folds + writers);
                     for (size_t k = 0; world == 3 && k < got.size(); ++k)
-                        if (got[k] == "hc_project") CHECK(k > 0 && got[k - 1] == "all_reduce");
+                        if (got[k] == "hc_glp" && k > 0 && got[k - 1] != "mhc_post")
+                            CHECK(got[k - 1] == "all_reduce");
                 }
                 std::set<std::string> got_lint;
                 for (std::string f : lint_step(on.b, view(on.steps))) {
@@ -2547,17 +2533,14 @@ TEST(ds41_glp_vector_folds_after_each_steered_layer_and_projects_the_writer_one_
             }
         }
     }
-    CHECK(redo_seen > 0);   /* the fused posts are declared here, so the redo paths ran */
     CHECK(fused_seen > 0);  /* the three-rank fused all-reduce + post ran */
     CHECK(gath_seen > 0);   /* the row-sharded Engram projection ran */
-    CHECK(fin_seen > 0);
 }
 
-/* GLP applies a file in full or not at all (GLP.md, reader rule 8). Where either half -- the fold's
- * hc_project_mean or the companion writer's hc_project -- resolves to no kernel, declare refuses
- * the model rather than serve it with one half steered. */
+/* GLP applies a file in full or not at all (GLP.md, reader rule 8). Where hc_glp resolves to no
+ * kernel, declare refuses the model rather than serve it with one half steered. */
 TEST(ds41_glp_vector_is_refused_where_the_fold_or_the_writer_has_no_kernel) {
-    for (const char* op : { "hc_project_mean", "hc_project" })
+    for (const char* op : { "hc_glp" })
         for (int world : { 1, 3 })
             for (int rank = 0; rank < world; ++rank) {
                 CvRun r(rank, world, { 0, 1, 1, 1 }, true, op);

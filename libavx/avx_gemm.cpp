@@ -1822,7 +1822,7 @@ static bool rows_form(const RadArgs* a, RowGather* g, RowScale* rs) {
     g->n_vocab = n_vocab;
     g->n_embd = n_embd;
     g->voff = p_int(a, "vocab_offset", 0);
-    g->scale = e4m3 ? ldt(sc, 0) : 1.0f;
+    g->scale = (e4m3 && !per_row) ? ldt(sc, 0) : 1.0f;
     g->row_bytes = e4m3 ? n_embd : 2 * n_embd;
     g->out = (uint16_t*)x->data;
     g->x_ld = ld;
