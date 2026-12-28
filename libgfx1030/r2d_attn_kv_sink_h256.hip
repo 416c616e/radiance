@@ -124,6 +124,17 @@ __device__ __forceinline__ void bf16x8_f16(const uint4 w, unsigned (&h)[8]) {
         h[2 * q + 1] = f16_bits(__uint_as_float(in[q] & 0xffff0000u));
     }
 }
+__device__ __forceinline__ unsigned bf16x2_to_f16x2_nan(unsigned w) {
+    float a = __uint_as_float(w << 16);
+    float b = __uint_as_float(w & 0xffff0000u);
+    if (a == a) a = __builtin_fminf(__builtin_fmaxf(a, -65504.0f), 65504.0f);
+    if (b == b) b = __builtin_fminf(__builtin_fmaxf(b, -65504.0f), 65504.0f);
+    return __builtin_bit_cast(unsigned, __builtin_amdgcn_cvt_pkrtz(a, b));
+}
+__device__ __forceinline__ uint4 bf16x8_to_f16x8_nan(const uint4 w) {
+    return make_uint4(bf16x2_to_f16x2_nan(w.x), bf16x2_to_f16x2_nan(w.y),
+                      bf16x2_to_f16x2_nan(w.z), bf16x2_to_f16x2_nan(w.w));
+}
 __device__ __forceinline__ v8f wmma_bf16(v8s a, v8s b, v8f c) {
     return r2d_wmma_bf16_gfx12_emu(a, b, c);
 }
@@ -172,7 +183,7 @@ template <int BQ>
 __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A) {
     constexpr int kThreads = Tile<BQ>::threads, kWaves = Tile<BQ>::waves, KIT = Tile<BQ>::kit;
     /* s_k and s_x have strictly disjoint lifetimes within each K-tile iteration: aliasing them
-     * drops BQ=128 LDS from 37.2 KiB (> 32 KiB cliff) to 28.7 KiB (2 WGs/WGP). */
+     * cuts BQ=128 LDS from 37.2 KiB to 28.7 KiB (and BQ=64 from 29.2 KiB to 20.8 KiB). */
     __shared__ union {
         uint4  s_k[16 * KS / 16];
         float4 s_x[kWaves * 32 * 2];
@@ -219,7 +230,7 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
                              (long long)head * A.q_hs + sl * kDQ + 8 * h;
 #pragma unroll
         for (int kc = 0; kc < kDQ / 16; ++kc) {
-            const uint4 w = rval ? _hy4_bf16x8_to_f16x8(*(const uint4*)(qp + kc * 16))
+            const uint4 w = rval ? bf16x8_to_f16x8_nan(*(const uint4*)(qp + kc * 16))
                                  : make_uint4(0u, 0u, 0u, 0u);
             qf[kc] = __builtin_bit_cast(v8h, w);
         }
@@ -263,7 +274,7 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
         for (int i = 0; i < KIT; ++i) {
             const int it = tid + i * kThreads;
             const int key = it / NCH, ch = it - key * NCH;
-            *(uint4*)(kl + key * KS + ch * 16) = _hy4_bf16x8_to_f16x8(pk[i]);
+            *(uint4*)(kl + key * KS + ch * 16) = bf16x8_to_f16x8_nan(pk[i]);
         }
         /* V: [dim][key] as f16, two keys a dword; the row order rotated by 2 per 8-lane group, so
          * the four groups of a wave write four different rows mod 8 -- 32 banks */

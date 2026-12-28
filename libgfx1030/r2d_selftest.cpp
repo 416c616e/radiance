@@ -44950,6 +44950,11 @@ static void device_phase(const Plugin& pl) {
             iqr_gemm_case(pl, half, 300, 512, 1024, 1024, 512);
             iqr_gemm_case(pl, half, 300, 512, 1024, 1024, 384);
         }
+        bias_gemm_numeric(pl, 1, 3072, 1536, 0, false, true);
+        bias_gemm_numeric(pl, 2, 1001, 136, 1, true, false);
+        bias_gemm_numeric(pl, 4, 513, 264, 2, true, true);
+        bias_gemm_numeric(pl, 8, 1024, 1536, 0, true, false);
+        bias_gemm_numeric(pl, 16, 601, 24, 1, false, true);
         bias_gemm_numeric(pl, 1100, 1001, 200, 1, true, false);
         bias_gemm_numeric(pl, 520, 1040, 1104, 0, true, true);
         bias_gemm_numeric(pl, 2050, 600, 40, 2, false, true);

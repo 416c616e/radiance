@@ -1127,7 +1127,7 @@ __device__ __forceinline__ float4 sink_gload_f4(const void* p) {
  *  - Softmax: 128 threads = 8 heads x 16 tokens -> 1 expf/thread!
  *  - PV: 16 ds_read_b64 + 32 v_perm_b32 + 256 v_dot2_f32_f16 (zero fragT, acc[8][4] in WHT128 order!)
  *  - Total LDS = 31.7 KiB <= 32 KiB (2 WGs/WGP), V <= 112, PRIV = 0, 100% active lanes! */
-template <bool KV8, bool SEL, class CH>
+template <bool KV8, bool SEL, bool FUSED, class CH>
 __global__ __launch_bounds__(128) void mla_sink_fdot2_h8_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ qrot,
     const uint16_t* __restrict__ kv, const int* __restrict__ bt, const int* __restrict__ used,
@@ -1145,6 +1145,7 @@ __global__ __launch_bounds__(128) void mla_sink_fdot2_h8_kernel(
     __shared__ __align__(16) float sS[4][8][16];        /*  2,048 B */
     __shared__ __align__(16) uint32_t sP[8][8];         /*    256 B */
     __shared__ float sMax[8], sDen[8], sAlpha[8];       /*     96 B */
+    __shared__ float sAccM[FUSED ? 8 : 1], sAccD[FUSED ? 8 : 1];
     __shared__ __align__(16) float row_scale[2][KV8 ? 16 : 1][4];
     __shared__ int span_pages[kSpanPages];
     __shared__ int visible[2][16];
@@ -1167,15 +1168,18 @@ __global__ __launch_bounds__(128) void mla_sink_fdot2_h8_kernel(
         __syncthreads();
     }
 
+    const int lo = pro.lo;
     const int begin = pro.begin, end = pro.end;
-    if (m.splits > 1 && begin >= end) {
-        if (tid < 8) {
-            float* dst = scratch + (((long)r * m.heads + (h_base + tid)) * m.splits + split) * PART;
-            dst[D] = -INFINITY;
-            dst[D + 1] = 0.0f;
+    if constexpr (!FUSED) {
+        if (m.splits > 1 && begin >= end) {
+            if (tid < 8) {
+                float* dst = scratch + (((long)r * m.heads + (h_base + tid)) * m.splits + split) * PART;
+                dst[D] = -INFINITY;
+                dst[D + 1] = 0.0f;
+            }
+            if constexpr (CH::on) r2d_chain_done();
+            return;
         }
-        if constexpr (CH::on) r2d_chain_done();
-        return;
     }
 
     /* Stage Q[8][512] + rotated Q_rope[8][64] -> sQ[8][288] as f16x2 (once in prologue). */
@@ -1213,6 +1217,10 @@ __global__ __launch_bounds__(128) void mla_sink_fdot2_h8_kernel(
     if (tid < 8) {
         sMax[tid] = -INFINITY;
         sDen[tid] = 0.0f;
+        if constexpr (FUSED) {
+            sAccM[tid] = -INFINITY;
+            sAccD[tid] = 0.0f;
+        }
     }
 
     const int* const table = pro.table;
@@ -1315,14 +1323,69 @@ __global__ __launch_bounds__(128) void mla_sink_fdot2_h8_kernel(
     }
     __syncthreads();
 
+    auto slot_of = [&](int token) { return min((token - lo) >> m.sc_shift, m.law - 1); };
+    auto fold_fused = [&]() {
+        if constexpr (FUSED) {
+#pragma unroll
+            for (int h = 0; h < 8; ++h) {
+                const float pd = sDen[h];
+                if (pd > 0.0f) {
+                    const float pm = sMax[h];
+                    const float ad = sAccD[h];
+                    float* const dst = scratch + ((long)r * m.heads + (h_base + h)) * PART;
+                    float4* const vp = (float4*)(dst + quarter * 128 + lane * 4);
+                    if (!(ad > 0.0f)) {
+                        *vp = make_float4(acc[h][0], acc[h][1], acc[h][2], acc[h][3]);
+                    } else {
+                        const SinkFold f = sink_fold(sAccM[h], pm);
+                        float4 old = *vp;
+                        old.x = fmaf(acc[h][0], f.b, old.x * f.a);
+                        old.y = fmaf(acc[h][1], f.b, old.y * f.a);
+                        old.z = fmaf(acc[h][2], f.b, old.z * f.a);
+                        old.w = fmaf(acc[h][3], f.b, old.w * f.a);
+                        *vp = old;
+                    }
+                }
+                acc[h][0] = 0.0f; acc[h][1] = 0.0f; acc[h][2] = 0.0f; acc[h][3] = 0.0f;
+            }
+            __syncthreads();
+            if (tid < 8) {
+                const float pd = sDen[tid];
+                if (pd > 0.0f) {
+                    const float pm = sMax[tid];
+                    const float ad = sAccD[tid];
+                    if (!(ad > 0.0f)) {
+                        sAccM[tid] = pm;
+                        sAccD[tid] = pd;
+                    } else {
+                        const SinkFold f = sink_fold(sAccM[tid], pm);
+                        sAccM[tid] = f.m;
+                        sAccD[tid] = fmaf(pd, f.b, ad * f.a);
+                    }
+                }
+                sMax[tid] = -INFINITY;
+                sDen[tid] = 0.0f;
+            }
+            __syncthreads();
+        }
+    };
+
     const int tok_pair = lane & 7;
     const int t0 = tok_pair, t1 = tok_pair + 8;
     const int h0 = ((lane >> 3) & 1) * 4;
     const int k_half = lane >> 4;
     const int sh = tid >> 4, st = tid & 15;
 
+    int cur_slot = FUSED ? slot_of(begin) : 0;
     int buf = 0;
     for (int start = begin; begin < end && start < end; start += 16) {
+        if constexpr (FUSED) {
+            const int ns = slot_of(start);
+            if (ns != cur_slot) {
+                fold_fused();
+                cur_slot = ns;
+            }
+        }
         const bool more = start + 16 < end;
         if (more) fetch(buf ^ 1);
         long ahead = -1;
@@ -1439,24 +1502,46 @@ __global__ __launch_bounds__(128) void mla_sink_fdot2_h8_kernel(
         buf ^= 1;
     }
 
+    if constexpr (FUSED) fold_fused();
+
     /* 4. Epilogue: acc[h][0..3] is ALREADY in r2d_fwht_wave<128> order -> zero LDS, zero barriers! */
+    const bool out_aligned = !((uintptr_t)out & 7u) && !(m.orr & 3L) && !(m.oh & 3L);
 #pragma unroll
     for (int h = 0; h < 8; ++h) {
         const int oh = h_base + h;
-        if (m.splits == 1) {
-            const float inv = sink_inv(sMax[h], sDen[h], sinks[(long)oh * m.ss]);
+        if (FUSED || m.splits == 1) {
+            float fm, fd;
+            float v[4];
+            if constexpr (FUSED) {
+                fm = sAccM[h];
+                fd = sAccD[h];
+                const float* const src = scratch + ((long)r * m.heads + oh) * PART;
+                const float4 fv = fd > 0.0f ? *(const float4*)(src + quarter * 128 + lane * 4)
+                                            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                v[0] = fv.x; v[1] = fv.y; v[2] = fv.z; v[3] = fv.w;
+            } else {
+                fm = sMax[h];
+                fd = sDen[h];
+                v[0] = acc[h][0]; v[1] = acc[h][1]; v[2] = acc[h][2]; v[3] = acc[h][3];
+            }
+            const float inv = sink_inv(fm, fd, sinks[(long)oh * m.ss]);
             float sc = inv;
             if (m.rot) {
-                r2d_fwht_wave<128>(acc[h], lane);
+                r2d_fwht_wave<128>(v, lane);
                 sc *= r2d_row_i8::kRotScale;
             }
-            const bool live = sDen[h] > 0.0f;
-            const uint2 out4 = make_uint2(
-                (uint32_t)f32_to_bf16(live ? acc[h][0] * sc : 0.0f) |
-                    ((uint32_t)f32_to_bf16(live ? acc[h][1] * sc : 0.0f) << 16),
-                (uint32_t)f32_to_bf16(live ? acc[h][2] * sc : 0.0f) |
-                    ((uint32_t)f32_to_bf16(live ? acc[h][3] * sc : 0.0f) << 16));
-            *(uint2*)(out + (long)r * m.orr + (long)oh * m.oh + quarter * 128 + lane * 4) = out4;
+            const bool live = fd > 0.0f;
+            const uint16_t b0 = f32_to_bf16(live ? v[0] * sc : 0.0f);
+            const uint16_t b1 = f32_to_bf16(live ? v[1] * sc : 0.0f);
+            const uint16_t b2 = f32_to_bf16(live ? v[2] * sc : 0.0f);
+            const uint16_t b3 = f32_to_bf16(live ? v[3] * sc : 0.0f);
+            uint16_t* const dst = out + (long)r * m.orr + (long)oh * m.oh + quarter * 128 + lane * 4;
+            if (out_aligned) {
+                *(uint2*)dst = make_uint2((uint32_t)b0 | ((uint32_t)b1 << 16),
+                                          (uint32_t)b2 | ((uint32_t)b3 << 16));
+            } else {
+                dst[0] = b0; dst[1] = b1; dst[2] = b2; dst[3] = b3;
+            }
         } else {
             float* dst = scratch + (((long)r * m.heads + oh) * m.splits + split) * PART;
             *(float4*)(dst + quarter * 128 + lane * 4) =
@@ -1763,16 +1848,19 @@ int sink_body(const RadArgs* a, RadStream stream) {
                             qp, rp, kp, bp, up, cp, sp, op, m);
         }
     }
-    if (form == 0 && wide && !fused && !last_reduce && (heads % 8 == 0) && heads <= 16) {
-#define FDOT2_EMIT(K8)                                                                             \
-    (chain ? R2D_EMIT(stream, (mla_sink_fdot2_h8_kernel<K8, SEL, r4dchain>),                       \
+    const bool hgb_pinned = !form && r2d_geti_or(a, "hg", 0) != 0;
+    if (form == 0 && !hgb_pinned && wide && !last_reduce && (heads % 8 == 0) && heads <= 16) {
+#define FDOT2_EMIT2(K8, FU)                                                                        \
+    (chain ? R2D_EMIT(stream, (mla_sink_fdot2_h8_kernel<K8, SEL, FU, r4dchain>),                   \
                       dim3((unsigned)rows, (unsigned)(heads / 8), (unsigned)splits), dim3(128), 0, \
                       qp, rp, kp, bp, up, cp, lp, sp, op, scr, m)                                  \
-           : R2D_EMIT(stream, (mla_sink_fdot2_h8_kernel<K8, SEL, R2dUnchained>),                   \
+           : R2D_EMIT(stream, (mla_sink_fdot2_h8_kernel<K8, SEL, FU, R2dUnchained>),               \
                       dim3((unsigned)rows, (unsigned)(heads / 8), (unsigned)splits), dim3(128), 0, \
                       qp, rp, kp, bp, up, cp, lp, sp, op, scr, m))
+#define FDOT2_EMIT(K8) (fused ? FDOT2_EMIT2(K8, true) : FDOT2_EMIT2(K8, false))
         rc = kv8 ? FDOT2_EMIT(true) : FDOT2_EMIT(false);
 #undef FDOT2_EMIT
+#undef FDOT2_EMIT2
     } else if (kv8) {
         if (hg == 4) rc = SINK_EMIT(4, true, true);
         else if (hg == 2) rc = SINK_EMIT(2, true, true);

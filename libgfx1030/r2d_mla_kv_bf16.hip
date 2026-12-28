@@ -872,37 +872,43 @@ __global__ __launch_bounds__(256) void kv_expand_gemv_kernel(
     const kv_bf162* const wp1 = (const kv_bf162*)&w1;
     const uint16_t* const xh  = x + (long)head * m.xh;
 
-    float acc[MT];
+    /* Chunk rows in groups of at most 8 so MT=16 stays <= 96 VGPRs (8w/SIMD instead of 153 VGPRs
+     * / 6w/SIMD) while keeping 100% of kv_b (w0, w1) resident in registers across both passes. */
+    constexpr int CHUNK = (MT <= 8) ? MT : 8;
+    constexpr int NPASS = (MT + CHUNK - 1) / CHUNK;
+#pragma unroll 1
+    for (int pass = 0; pass < NPASS; ++pass) {
+        const int rbase = pass * CHUNK;
+        float acc[CHUNK];
 #pragma unroll
-    for (int r = 0; r < MT; ++r) acc[r] = 0.0f;
-
+        for (int i = 0; i < CHUNK; ++i) {
+            const int r = rbase + i;
+            const int tg = r < m.rows ? r : m.rows - 1;
+            const uint16_t* const xr = xh + (long)tg * m.xr;
+            const r2d_u32x4 x0 = *(g_u4)(xr + lane * 8);
+            const r2d_u32x4 x1 = *(g_u4)(xr + 256 + lane * 8);
+            const kv_bf162* const xp0 = (const kv_bf162*)&x0;
+            const kv_bf162* const xp1 = (const kv_bf162*)&x1;
+            float a = 0.0f;
 #pragma unroll
-    for (int r = 0; r < MT; ++r) {
-        const int tg = r < m.rows ? r : m.rows - 1;
-        const uint16_t* const xr = xh + (long)tg * m.xr;
-        const r2d_u32x4 x0 = *(g_u4)(xr + lane * 8);
-        const r2d_u32x4 x1 = *(g_u4)(xr + 256 + lane * 8);
-        const kv_bf162* const xp0 = (const kv_bf162*)&x0;
-        const kv_bf162* const xp1 = (const kv_bf162*)&x1;
-        float a = 0.0f;
+            for (int p = 0; p < 4; ++p) a = r2d_fdot2_f32_bf16(xp0[p], wp0[p], a);
 #pragma unroll
-        for (int p = 0; p < 4; ++p) a = r2d_fdot2_f32_bf16(xp0[p], wp0[p], a);
+            for (int p = 0; p < 4; ++p) a = r2d_fdot2_f32_bf16(xp1[p], wp1[p], a);
+            acc[i] = a;
+        }
 #pragma unroll
-        for (int p = 0; p < 4; ++p) a = r2d_fdot2_f32_bf16(xp1[p], wp1[p], a);
-        acc[r] = a;
-    }
-
-#pragma unroll
-    for (int r = 0; r < MT; ++r) {
-        if (r < m.rows) {
-            const float v = r2d_wave_sum(acc[r]);
-            if (lane == 0) {
-                uint16_t ob = f32_to_bf16(v);
-                if constexpr (GATE) {
-                    const uint16_t gv = g[(long)r * m.gr + (long)head * kVd + o];
-                    ob = f32_to_bf16(bf16_to_f32(ob) * kvp_sigmoid(bf16_to_f32(gv)));
+        for (int i = 0; i < CHUNK; ++i) {
+            const int r = rbase + i;
+            if (r < m.rows) {
+                const float v = r2d_wave_sum(acc[i]);
+                if (lane == 0) {
+                    uint16_t ob = f32_to_bf16(v);
+                    if constexpr (GATE) {
+                        const uint16_t gv = g[(long)r * m.gr + (long)head * kVd + o];
+                        ob = f32_to_bf16(bf16_to_f32(ob) * kvp_sigmoid(bf16_to_f32(gv)));
+                    }
+                    y[(long)r * m.yr + (long)head * m.yh + o] = ob;
                 }
-                y[(long)r * m.yr + (long)head * m.yh + o] = ob;
             }
         }
     }
