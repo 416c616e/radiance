@@ -1392,6 +1392,10 @@ static const RadConstraint cRouterSigmoidScatter[] = { C_GE("M", 1),        C_LE
                                                        C_GE("n_expert", 1), C_LE("n_expert", 512),
                                                        C_GE("top_k", 1),    C_LE("top_k", 32),
                                                        C_IN("dtype", "f32") };
+static const RadConstraint cRouterSigmoidGemmTopkScatter[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
+};
 /* The selection's bounds and the skinny GEMM's decode band: four 16-row tiles. */
 static const RadConstraint cRouterGemmTopk[] = {
     C_GE("M", 1), C_LE("M", 2048), C_DIV("K", 64), C_GE("n_expert", 1), C_LE("n_expert", 512),
@@ -6041,6 +6045,18 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_router_gemm_topk, r2d_rad_router_gemm_topk_scratch, nullptr, nullptr,
   r2d_shape_router_gemm_topk },
 
+{ "router_sigmoid_gemm_topk_scatter_bf16", "router_sigmoid_gemm_topk_scatter", "moe",
+  "bf16 router GEMM (f32 logits), sigmoid correction-bias routing and stable counting sort in "
+  "one launch -- the last workgroup of the GEMM ranks and sorts",
+  "M <= 64 and M*top_k <= 1024; n_expert <= 512, top_k <= min(n_expert, 32); K a multiple of 16",
+  "bf16 activation and router weight, optional f32 bias; f32 logits and weights, i32 ids, "
+  "sorted slots, offsets, counts and optional inverse out",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cRouterSigmoidGemmTopkScatter), NOTUNE,
+  r2d_rad_router_sigmoid_gemm_topk_scatter_init, r2d_rad_router_sigmoid_gemm_topk_scatter_fini,
+  r2d_rad_router_sigmoid_gemm_topk_scatter, nullptr, nullptr, nullptr,
+  r2d_shape_router_sigmoid_gemm_topk_scatter },
+
 { "router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
   "the router GEMM, its top-k and the stable counting sort in one launch -- the last workgroup "
   "of the GEMM ranks -- and optionally the shared expert's one-column gate beside it",
@@ -7748,7 +7764,7 @@ extern "C" int rad_kernel_chain(int i) {
          * routed trellis GEMM at decode heights (their other forms stay plain), the computed
          * trellis's GEMV and 16-token tile, plain and gated, and the 128-group gated and gate
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
-        "hc_read_e4m3", "hc_write_read_e4m3", "hc_write_read_ar_e4m3", "hc_gather_write_read_ar_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4", "moe_gemm_iqr_mod4_gated",
+        "hc_read_e4m3", "hc_write_read_e4m3", "hc_write_read_ar_e4m3", "hc_gather_write_read_ar_e4m3", "router_gemm_topk_scatter_bf16", "router_sigmoid_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4", "moe_gemm_iqr_mod4_gated",
         "gemm_iqr_nt_m64", "gemm_iqr_multi_m4", "gemm_iqr_gated", "gemm_i8a8h_gated_nt_m16", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind

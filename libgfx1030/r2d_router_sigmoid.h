@@ -62,7 +62,8 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
     for (int i = 0; i < OWN; ++i) {
         const int e = lane + 32 * i, s = e < ne ? e : 0;
         const float x = logits[(long)r * lp + s];
-        const float rank = (logit_bias ? x : (1.0f / (1.0f + expf(-x)))) + bias[(long)s * bp];
+        const float b = bias ? bias[(long)s * bp] : 0.0f;
+        const float rank = (logit_bias ? x : (1.0f / (1.0f + expf(-x)))) + b;
         key[i] = e < ne ? router_rank_key(rank, e) : 0ull;
     }
     unsigned long long below = ~0ull, mine = 0;

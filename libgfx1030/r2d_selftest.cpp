@@ -27858,6 +27858,185 @@ static void moefuse_router(const Plugin& pl, int64_t rows, int mode, int iters,
               same);
 }
 
+static void router_sigmoid_gemm_fused_case(const Plugin& pl) {
+    const RadKernelInfo* rg = find(pl, "router_sigmoid_gemm_topk_scatter_bf16");
+    const RadKernelInfo* rf = find(pl, "router_sigmoid_topk_scatter_f32");
+    if (!rg || !rf) { ok("router_sigmoid_gemm_topk_scatter", false, "row absent"); return; }
+
+    struct RsgCase {
+        int64_t ne, K, k, nl, base, norm, lb;
+        double scale;
+        const char* prot;
+        bool has_bias, has_inv;
+        std::vector<int64_t> Ms;
+    };
+    const std::vector<RsgCase> cfgs = {
+        { 512, 3072, 16, 128,   0, 1, 0, 2.50, nullptr, true,  true,  { 1, 2, 4, 8, 9, 16, 33, 64 } },
+        { 512, 3072, 16, 128, 128, 1, 1, 2.50, "0,17,101,127", true, false, { 1, 4, 8, 17, 45 } },
+        { 512,  256, 10, 512,   0, 1, 0, 2.50, nullptr, false, true,  { 1, 4, 8 } },
+        { 288,  304,  8, 288,   0, 1, 0, 2.50, nullptr, true,  true,  { 1, 4, 8, 33 } },
+        { 257,  256, 10, 257,   0, 1, 0, 3.16, nullptr, true,  true,  { 1, 4, 8, 17 } },
+    };
+    const int64_t maxM = 64, maxNe = 512, maxK = 3072, maxNS = 64 * 16;
+
+    void* d_a  = dalloc((size_t)maxM * maxK * 2);
+    void* d_w  = dalloc((size_t)maxNe * maxK * 2);
+    void* d_b  = dalloc((size_t)maxNe * 4);
+    void* d_bz = dalloc((size_t)maxNe * 4);
+    void* d_lg = dalloc((size_t)maxM * maxNe * 4);
+    void* d_id[2] = { dalloc((size_t)maxNS * 4), dalloc((size_t)maxNS * 4) };
+    void* d_ew[2] = { dalloc((size_t)maxNS * 4), dalloc((size_t)maxNS * 4) };
+    void* d_so[2] = { dalloc((size_t)maxNS * 4), dalloc((size_t)maxNS * 4) };
+    void* d_of[2] = { dalloc((size_t)(maxNe + 1) * 4), dalloc((size_t)(maxNe + 1) * 4) };
+    void* d_cn[2] = { dalloc((size_t)maxNe * 4), dalloc((size_t)maxNe * 4) };
+    void* d_iv[2] = { dalloc((size_t)maxNS * 4), dalloc((size_t)maxNS * 4) };
+    if (!d_a || !d_w || !d_b || !d_bz || !d_lg || !d_id[0] || !d_id[1] || !d_ew[0] || !d_ew[1] ||
+        !d_so[0] || !d_so[1] || !d_of[0] || !d_of[1] || !d_cn[0] || !d_cn[1] || !d_iv[0] ||
+        !d_iv[1]) {
+        ok("router_sigmoid_gemm_topk_scatter", false, "hipMalloc failed");
+        return;
+    }
+    st_memset(d_bz, 0, (size_t)maxNe * 4);
+
+    void* inst = nullptr;
+    {
+        std::vector<RadParam> ip = { PI("M", maxM), PI("K", maxK), PI("n_expert", maxNe),
+                                     PI("top_k", 16), PI("norm", 1), PF("route_scale", 2.5),
+                                     PS("dtype", "bf16") };
+        const int irc = rg->init && rg->fini
+                            ? rg->init(ip.data(), (int)ip.size(), 0, 1, &inst) : RAD_E_INVAL;
+        ok("router_sigmoid_gemm_topk_scatter init takes an instance",
+           irc == RAD_OK && inst != nullptr, "rc=" + std::to_string(irc));
+        if (irc != RAD_OK || !inst) return;
+        int churn_rc = RAD_OK;
+        for (int i = 0; i < 4500 && churn_rc == RAD_OK; ++i) {
+            void* tmp = nullptr;
+            churn_rc = rg->init(ip.data(), (int)ip.size(), 0, 1, &tmp);
+            if (churn_rc == RAD_OK && tmp) rg->fini(tmp);
+        }
+        ok("router_sigmoid_gemm_topk_scatter survives >4096 init/fini churn with a live holder",
+           churn_rc == RAD_OK, "rc=" + std::to_string(churn_rc));
+    }
+
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    auto uni = [&](float lo, float hi) {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        const uint64_t r = rng * 0x2545F4914F6CDD1Dull;
+        return lo + (hi - lo) * (float)((r >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+    };
+
+    for (const RsgCase& c : cfgs) {
+        std::vector<uint16_t> hw((size_t)c.ne * c.K);
+        std::vector<float> hb((size_t)c.ne);
+        for (auto& v : hw) v = h_to_bf16(uni(-0.05f, 0.05f));
+        for (auto& v : hb) v = uni(-0.25f, 0.25f);
+        for (int64_t kk = 0; kk < c.K; ++kk) hw[(size_t)(7 * c.K + kk)] = hw[(size_t)(3 * c.K + kk)];
+        hb[7] = hb[3];
+        dput_into(d_w, hw);
+        dput_into(d_b, hb);
+
+        for (const int64_t M : c.Ms) {
+            const int64_t NS = M * c.k;
+            const std::string at = fmt(" (ne=%lld K=%lld nl=%lld base=%lld M=%lld%s%s%s)",
+                                       (long long)c.ne, (long long)c.K, (long long)c.nl,
+                                       (long long)c.base, (long long)M,
+                                       c.has_bias ? "" : ", nobias",
+                                       c.has_inv ? ", inv" : "", c.prot ? ", protect" : "");
+            std::vector<uint16_t> ha((size_t)M * c.K);
+            for (auto& v : ha) v = h_to_bf16(uni(-1.5f, 1.5f));
+            dput_into(d_a, ha);
+
+            for (int rep = 0; rep < 2; ++rep) {
+                st_memset(d_lg, 0xFF, (size_t)maxM * maxNe * 4);
+                for (int i = 0; i < 2; ++i) {
+                    st_memset(d_id[i], 0xFF, (size_t)maxNS * 4);
+                    st_memset(d_ew[i], 0, (size_t)maxNS * 4);
+                    st_memset(d_so[i], 0xFF, (size_t)maxNS * 4);
+                    st_memset(d_of[i], 0xFF, (size_t)(maxNe + 1) * 4);
+                    st_memset(d_cn[i], 0xFF, (size_t)maxNe * 4);
+                    st_memset(d_iv[i], 0xFF, (size_t)maxNS * 4);
+                }
+
+                std::vector<RadTensor> ts = {
+                    T(d_a, RAD_BF16, { M, c.K }), T(d_w, RAD_BF16, { c.ne, c.K }),
+                    T(d_b, RAD_F32, { c.ne }), T(d_lg, RAD_F32, { M, c.ne }),
+                    T(d_id[1], RAD_I32, { M, c.k }), T(d_ew[1], RAD_F32, { M, c.k }),
+                    T(d_so[1], RAD_I32, { NS }), T(d_of[1], RAD_I32, { c.nl + 1 }),
+                    T(d_cn[1], RAD_I32, { c.nl }), T(d_iv[1], RAD_I32, { NS }) };
+                if (!c.has_bias) absent(ts[2]);
+                if (!c.has_inv) absent(ts[9]);
+                std::vector<RadParam> ps = {
+                    PI("M", M), PI("K", c.K), PI("n_expert", c.ne), PI("n_local", c.nl),
+                    PI("top_k", c.k), PI("norm", c.norm), PF("route_scale", c.scale),
+                    PS("dtype", "bf16"), PI("expert_base", c.base), PI("logit_bias", c.lb) };
+                if (c.prot) ps.push_back(PS("protect", c.prot));
+                RadArgs ga{}; ga.t = ts.data(); ga.n_t = (int)ts.size();
+                ga.p = ps.data(); ga.n_p = (int)ps.size(); ga.instance = inst;
+                const int rc = rg->launch(&ga, nullptr);
+                sync();
+                ok((std::string("router_sigmoid_gemm_topk_scatter launch") + at).c_str(),
+                   rc == RAD_OK, "rc=" + std::to_string(rc));
+                if (rc != RAD_OK) continue;
+
+                if (rep == 0) {
+                    std::vector<float> got_lg((size_t)M * c.ne);
+                    st_memcpy(got_lg.data(), d_lg, got_lg.size() * sizeof(float),
+                              hipMemcpyDeviceToHost);
+                    double max_err = 0.0;
+                    for (int64_t m = 0; m < M; ++m) {
+                        for (int64_t n = 0; n < c.ne; ++n) {
+                            double acc = 0.0;
+                            for (int64_t kk = 0; kk < c.K; ++kk)
+                                acc += (double)h_bf16(ha[(size_t)(m * c.K + kk)]) *
+                                       (double)h_bf16(hw[(size_t)(n * c.K + kk)]);
+                            const double e = std::fabs((double)got_lg[(size_t)(m * c.ne + n)] - acc);
+                            if (e > max_err) max_err = e;
+                        }
+                    }
+                    ok((std::string("router_sigmoid_gemm_topk_scatter logits match host FP64") +
+                        at).c_str(), max_err < 1e-3, fmt("max_err=%.6g", max_err));
+                }
+
+                std::vector<RadTensor> rts = {
+                    T(d_lg, RAD_F32, { M, c.ne }),
+                    T(c.has_bias ? d_b : d_bz, RAD_F32, { c.ne }),
+                    T(d_id[0], RAD_I32, { M, c.k }), T(d_ew[0], RAD_F32, { M, c.k }),
+                    T(d_so[0], RAD_I32, { NS }), T(d_of[0], RAD_I32, { c.nl + 1 }),
+                    T(d_cn[0], RAD_I32, { c.nl }), RadTensor{}, T(d_iv[0], RAD_I32, { NS }) };
+                absent(rts[7]);
+                if (!c.has_inv) rts.pop_back();
+                std::vector<RadParam> rps = {
+                    PI("M", M), PI("n_expert", c.ne), PI("n_local", c.nl), PI("top_k", c.k),
+                    PI("norm", c.norm), PF("route_scale", c.scale), PS("dtype", "f32"),
+                    PI("expert_base", c.base), PI("logit_bias", c.lb) };
+                if (c.prot) rps.push_back(PS("protect", c.prot));
+                RadArgs ra{}; ra.t = rts.data(); ra.n_t = (int)rts.size();
+                ra.p = rps.data(); ra.n_p = (int)rps.size();
+                const int rrc = rf->launch(&ra, nullptr);
+                sync();
+                if (rrc != RAD_OK) { ok("router_sigmoid_gemm_topk_scatter ref", false); continue; }
+
+                auto same = [&](const char* what, void* a, void* b, size_t bytes) {
+                    std::vector<uint8_t> x(bytes), y(bytes);
+                    st_memcpy(x.data(), a, bytes, hipMemcpyDeviceToHost);
+                    st_memcpy(y.data(), b, bytes, hipMemcpyDeviceToHost);
+                    int64_t n_off = 0;
+                    for (size_t i = 0; i < bytes; ++i) if (x[i] != y[i]) ++n_off;
+                    ok((std::string("router_sigmoid_gemm_topk_scatter ") + what + at).c_str(),
+                       n_off == 0, n_off ? fmt("%lld byte(s) differ", (long long)n_off) : std::string());
+                };
+                same("expert_ids", d_id[0], d_id[1], (size_t)NS * 4);
+                same("expert_w", d_ew[0], d_ew[1], (size_t)NS * 4);
+                same("sorted_tok", d_so[0], d_so[1], (size_t)NS * 4);
+                same("expert_offset", d_of[0], d_of[1], (size_t)(c.nl + 1) * 4);
+                same("expert_count", d_cn[0], d_cn[1], (size_t)c.nl * 4);
+                if (c.has_inv) same("inv", d_iv[0], d_iv[1], (size_t)NS * 4);
+            }
+        }
+    }
+    rg->fini(inst);
+}
+
 /* moe_scatter_inv and moe_gather_inv against moe_scatter and moe_gather at GLM's shape (288 experts,
  * top 8, 4096 wide, f32 routing weights, the ungated shared arm folded in): the sort's three outputs,
  * the inverse against the table built from `sorted`, and the gathered rows, byte for byte. Each row
@@ -45972,6 +46151,7 @@ static void device_phase(const Plugin& pl) {
             for (int mode : { 0, 1, 2 }) moefuse_router(pl, rows, mode, -1);
         for (int64_t rows : { 1, 48, 128 }) moefuse_router(pl, rows, 2, -1, true);
     }
+    if (sel("router_sigmoid_gemm_topk_scatter_bf16")) router_sigmoid_gemm_fused_case(pl);
     if (sel("moe_scatter_inv_i32") || sel("moe_gather_inv_bf16")) {
         /* 512 slots is moe_gather's self-scan bound, 1024 the sort's one workgroup. */
         for (int64_t rows : { 1, 6, 48, 64, 65, 128, 129, 256 })
