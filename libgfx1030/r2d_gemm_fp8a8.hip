@@ -963,26 +963,47 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
     constexpr int UG = SB / 128;
     const int Kb = K / SK, kbase = ks * Kb, ng = Kb / 128, nkb = K / SB;
 
+    typedef __attribute__((address_space(1))) const r2d_u32x4* i8v_gu4;
+    auto ld_w = [](const uint8_t* p) -> uint4 {
+        if constexpr (MR >= 5) {
+            const r2d_u32x4 v = __builtin_nontemporal_load((i8v_gu4)p);
+            return make_uint4(v[0], v[1], v[2], v[3]);
+        } else {
+            const r2d_u32x4 v = *(i8v_gu4)p;
+            return make_uint4(v[0], v[1], v[2], v[3]);
+        }
+    };
+    auto ld_a = [](const uint8_t* p) -> uint4 {
+        const r2d_u32x4 v = *(i8v_gu4)p;
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    };
     struct Slot { uint4 w[4]; float wsc; };
     const uint8_t* wt = W + (size_t)ts * (K >> 6) * 1024 + c * 32 + p * 16;
     const uint16_t* wst = Ws + (size_t)ts * nkb * 16 + c;
     const int rot = (ROT && SK > 1 && (ng / UG) > 1) ? (((ts * 5 + ks * 3) % (ng / UG)) * UG) : 0;
     auto gmap = [&](int g) { return g + rot < ng ? g + rot : g + rot - ng; };
     auto load = [&](Slot& s, int g) {
-        const int k0 = __builtin_amdgcn_readfirstlane(kbase + gmap(g) * 128);
-        const int gabs = __builtin_amdgcn_readfirstlane(k0 / SB);
+        const int gm = gmap(g);
+        const int k0 = __builtin_amdgcn_readfirstlane(kbase + gm * 128);
         const uint8_t* ch = wt + (size_t)(k0 >> 6) * 1024;
-        s.w[0] = *(const uint4*)ch;
-        s.w[1] = *(const uint4*)(ch + 512);
-        s.w[2] = *(const uint4*)(ch + 1024);
-        s.w[3] = *(const uint4*)(ch + 1536);
-        s.wsc = __uint_as_float((uint32_t)wst[(size_t)gabs * 16] << 16);
+        s.w[0] = ld_w(ch);
+        s.w[1] = ld_w(ch + 512);
+        s.w[2] = ld_w(ch + 1024);
+        s.w[3] = ld_w(ch + 1536);
+        if constexpr (UG == 1) {
+            const int gabs = __builtin_amdgcn_readfirstlane(k0 / SB);
+            s.wsc = __uint_as_float((uint32_t)wst[(size_t)gabs * 16] << 16);
+        } else {
+            if (((kbase / 128 + gm) % UG) == UG - 1) {
+                const int gabs = __builtin_amdgcn_readfirstlane(k0 / SB);
+                s.wsc = __uint_as_float((uint32_t)wst[(size_t)gabs * 16] << 16);
+            }
+        }
     };
     Slot r[D];
 #pragma unroll
     for (int d = 0; d < D; ++d) {
-        if constexpr (MR <= 4) load(r[d], d < ng ? d : ng - 1);
-        else if (d < ng) load(r[d], d);
+        if (d < ng) load(r[d], d);
     }
     /* Static weight tiles W/Ws are RAD_OPD_WEIGHT (never written during a step), so issuing the
      * initial D=2 prefetch ring before r2d_chain_wait() overlaps DRAM/MALL weight fetch with the
@@ -1013,8 +1034,8 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                         int t = 0;
 #pragma unroll
                         for (int c2 = 0; c2 < 2; ++c2) {
-                            const uint4 a0 = *(const uint4*)(a_row + c2 * 64 + p32);
-                            const uint4 a1 = *(const uint4*)(a_row + c2 * 64 + p32 + 16);
+                            const uint4 a0 = ld_a(a_row + c2 * 64 + p32);
+                            const uint4 a1 = ld_a(a_row + c2 * 64 + p32 + 16);
                             const uint4 lo = r[d].w[2 * c2], hi = r[d].w[2 * c2 + 1];
                             t = i8v_dot4((int)lo.x, (int)a0.x, t);
                             t = i8v_dot4((int)lo.y, (int)a0.y, t);
@@ -1036,8 +1057,8 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                         const uint8_t* a_row = A + (size_t)m * a_ld + k0;
 #pragma unroll
                         for (int c2 = 0; c2 < 2; ++c2) {
-                            const uint4 a0 = *(const uint4*)(a_row + c2 * 64 + p32);
-                            const uint4 a1 = *(const uint4*)(a_row + c2 * 64 + p32 + 16);
+                            const uint4 a0 = ld_a(a_row + c2 * 64 + p32);
+                            const uint4 a1 = ld_a(a_row + c2 * 64 + p32 + 16);
                             const uint4 lo = r[d].w[2 * c2], hi = r[d].w[2 * c2 + 1];
                             int t = part[m];
                             t = i8v_dot4((int)lo.x, (int)a0.x, t);
@@ -1064,8 +1085,7 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                     }
                 }
             }
-            if constexpr (MR <= 4) load(r[d], g + D < ng ? g + D : ng - 1);
-            else if (g + D < ng) load(r[d], g + D);
+            if (g + D < ng) load(r[d], g + D);
         }
     }
 
