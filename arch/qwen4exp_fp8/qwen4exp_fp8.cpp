@@ -1178,7 +1178,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * steps, so step() falls back to step_serial there while keeping pure prefill steps
          * pipelined (prefill rows have phase < 2, where hc_token_gate_pid is a no-op). */
         m.cvec_has_pid = (ctx->cvec && ctx->cvec->tgate_has_pid != 0);
-        m.pipe_on = m.span_on && g.world > 1 && ar_exact_write_rows(g) < g.max_tok;
+        /* Three ranks keep the step serial too: on gfx1030 without peer access the lane
+         * all-reduces go through the pinned host mailbox, where their spinning blocks hold a large
+         * share of the CUs for the whole host transfer and slow the compute beside them by about
+         * 2x, which costs far more than the overlap saves. The gate sits here rather than in
+         * pipelined() so nothing at three ranks is declared for a pipeline that never runs -- no
+         * overlap-1 collectives, no concurrent mark on x -- and --prefill-span-pass step is taken
+         * below. */
+        m.pipe_on = m.span_on && g.world > 1 && g.world != 3 && ar_exact_write_rows(g) < g.max_tok;
         /* --prefill-span-pass step, where a spanned step runs serially: nothing there needs the
          * routed pass to be a piece (the pipelined step overlaps a piece's pass with the other
          * piece's all-reduce, and keeps them), and a pass over the whole step reads each expert's
