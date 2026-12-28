@@ -37,6 +37,8 @@
 #include "r2d_emit.h"
 #include "r2d_args.h"
 #include "r2d_common.h"
+#include "r2d_fwht.h"
+#include "r2d_q8.h"
 #include "r2d_moe_sort.h"
 #include "r2d_chain.h"
 #include "r2d_moe_gather.h"
@@ -643,4 +645,203 @@ extern "C" int r2d_rad_moe_gather(const RadArgs* a, RadStream s) {
 extern "C" int r2d_rad_moe_gather_inv(const RadArgs* a, RadStream s) {
     R2dChainScope r2d_chs_(r2d_chain_small(a, 1024));   /* r2d_chain.h */
     return r2d_moe::moe_gather_body(a, s, true);
+}
+
+/* ---- fused moe_gather_inv + FWHT-128 + per-(128/256) int8 quant (0-ULP bit-exact) ---------- */
+namespace r2d_moe {
+
+template <bool F32W, uint32_t GROUP, class CH>
+__global__ __launch_bounds__((GROUP / 128u) * 32u)
+void gather_inv_had_quant_kernel(
+    const uint16_t* __restrict__ ye, const void* __restrict__ ew,
+    const int32_t* __restrict__ inv,
+    const uint16_t* __restrict__ sh, const uint16_t* __restrict__ sg,
+    uint16_t* __restrict__ y, uint8_t* __restrict__ q_out, float* __restrict__ s_out,
+    uint32_t M, uint32_t n, uint32_t top_k,
+    uint32_t ye_ld, uint32_t ew_ld, uint32_t sh_ld, uint32_t sg_ld,
+    uint32_t y_ld, uint32_t q_ld, uint32_t s_ld, int sig) {
+    if constexpr (CH::on) r2d_chain_wait();
+    constexpr uint32_t kNW = GROUP / 128u;
+    __shared__ float s_mx[kNW > 1u ? kNW : 1u];
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 5));
+    const uint32_t t    = blockIdx.x;
+    const uint32_t g    = blockIdx.y;
+    const uint32_t c0   = g * GROUP + wave * 128u + lane * 4u;
+
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (top_k <= 32u) {
+        const uint32_t jl = lane < top_k ? lane : 0u;
+        const int32_t  il = inv[(size_t)t * top_k + jl];
+        const float    wl = r2d_moegather::gather_weight<F32W>(ew, (size_t)t * ew_ld + jl);
+        for (uint32_t j = 0u; j < top_k; ++j) {
+            const int32_t si = __builtin_amdgcn_readlane(il, (int)j);
+            if (si < 0) continue;
+            const float wj = __uint_as_float(
+                (uint32_t)__builtin_amdgcn_readlane((int)__float_as_uint(wl), (int)j));
+            const uint2 ev = *(const uint2*)(ye + (size_t)si * ye_ld + c0);
+            const float x0 = bf16_to_f32((uint16_t)(ev.x & 0xFFFFu));
+            const float x1 = bf16_to_f32((uint16_t)(ev.x >> 16));
+            const float x2 = bf16_to_f32((uint16_t)(ev.y & 0xFFFFu));
+            const float x3 = bf16_to_f32((uint16_t)(ev.y >> 16));
+            if constexpr (F32W) {
+                acc[0] = fmaf(wj, x0, acc[0]);
+                acc[1] = fmaf(wj, x1, acc[1]);
+                acc[2] = fmaf(wj, x2, acc[2]);
+                acc[3] = fmaf(wj, x3, acc[3]);
+            } else {
+                acc[0] += wj * x0;
+                acc[1] += wj * x1;
+                acc[2] += wj * x2;
+                acc[3] += wj * x3;
+            }
+        }
+    } else {
+        for (uint32_t j = 0u; j < top_k; ++j) {
+            const int32_t si = inv[(size_t)t * top_k + j];
+            if (si < 0) continue;
+            const float wj = r2d_moegather::gather_weight<F32W>(ew, (size_t)t * ew_ld + j);
+            const uint2 ev = *(const uint2*)(ye + (size_t)si * ye_ld + c0);
+            const float x0 = bf16_to_f32((uint16_t)(ev.x & 0xFFFFu));
+            const float x1 = bf16_to_f32((uint16_t)(ev.x >> 16));
+            const float x2 = bf16_to_f32((uint16_t)(ev.y & 0xFFFFu));
+            const float x3 = bf16_to_f32((uint16_t)(ev.y >> 16));
+            if constexpr (F32W) {
+                acc[0] = fmaf(wj, x0, acc[0]);
+                acc[1] = fmaf(wj, x1, acc[1]);
+                acc[2] = fmaf(wj, x2, acc[2]);
+                acc[3] = fmaf(wj, x3, acc[3]);
+            } else {
+                acc[0] += wj * x0;
+                acc[1] += wj * x1;
+                acc[2] += wj * x2;
+                acc[3] += wj * x3;
+            }
+        }
+    }
+
+    uint16_t h[4];
+    if (!sh) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) h[e] = f32_to_bf16(acc[e]);
+    } else {
+        const float v0 = bf16_to_f32(sg[(size_t)t * sg_ld]);
+        const float gate = sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+        const uint2 sv = *(const uint2*)(sh + (size_t)t * sh_ld + c0);
+        const uint16_t sb[4] = {
+            (uint16_t)(sv.x & 0xFFFFu), (uint16_t)(sv.x >> 16),
+            (uint16_t)(sv.y & 0xFFFFu), (uint16_t)(sv.y >> 16)
+        };
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint16_t g0 = f32_to_bf16(acc[e]);
+            const uint16_t p0 = f32_to_bf16(bf16_to_f32(sb[e]) * gate);
+            h[e] = f32_to_bf16(bf16_to_f32(p0) + bf16_to_f32(g0));
+        }
+    }
+    if (y) {
+        *(uint2*)(y + (size_t)t * y_ld + c0) =
+            make_uint2((uint32_t)h[0] | ((uint32_t)h[1] << 16),
+                       (uint32_t)h[2] | ((uint32_t)h[3] << 16));
+    }
+    float v[4] = { bf16_to_f32(h[0]), bf16_to_f32(h[1]), bf16_to_f32(h[2]), bf16_to_f32(h[3]) };
+    r2d_fwht_wave<128>(v, (int)lane);
+    float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    mx = r2d_wave_max(mx);
+    if constexpr (kNW > 1u) {
+        if (lane == 0u) s_mx[wave] = mx;
+        lds_barrier();
+        mx = fmaxf(s_mx[0], s_mx[1]);
+    }
+    const float sc = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+    if (wave == 0u && lane == 0u) s_out[(size_t)t * s_ld + g] = sc;
+    *(uint32_t*)(q_out + (size_t)t * q_ld + c0) =
+        q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+}  /* namespace r2d_moe */
+
+extern "C" int r2d_rad_moe_gather_inv_had_quant_i8g(const RadArgs* a, RadStream s) {
+    const RadTensor* ye   = r2d_opt(a, 0);
+    const RadTensor* ew   = r2d_opt(a, 1);
+    const RadTensor* inv  = r2d_opt(a, 2);
+    const RadTensor* sh   = r2d_opt(a, 3);
+    const RadTensor* sg   = r2d_opt(a, 4);
+    const RadTensor* Y    = r2d_opt(a, 5);
+    const RadTensor* Q    = r2d_opt(a, 6);
+    const RadTensor* S    = r2d_opt(a, 7);
+    if (!ye || !ew || !inv || !Q || !S) return R2D_NO(RAD_E_INVAL);
+    if (!ye->data || !ew->data || !inv->data || !Q->data || !S->data) return R2D_NO(RAD_E_INVAL);
+    const long long n     = r2d_geti_or(a, "n", 0);
+    const long long top_k = r2d_geti_or(a, "top_k", 0);
+    const long long grp   = r2d_geti_or(a, "group", 128);
+    if (n <= 0 || top_k <= 0 || (grp != 128 && grp != 256) || (n % grp) != 0)
+        return R2D_NO(RAD_E_SHAPE);
+    if (ye->dtype != RAD_BF16 || (ew->dtype != RAD_BF16 && ew->dtype != RAD_F32) ||
+        inv->dtype != RAD_I32 || Q->dtype != RAD_I8 || S->dtype != RAD_F32)
+        return R2D_NO(RAD_E_DTYPE);
+    if (Y && Y->data && Y->dtype != RAD_BF16) return R2D_NO(RAD_E_DTYPE);
+    if ((sh != nullptr) != (sg != nullptr)) return R2D_NO(RAD_E_INVAL);
+    if (sh && (sh->dtype != RAD_BF16 || sg->dtype != RAD_BF16)) return R2D_NO(RAD_E_DTYPE);
+    if (!r2d_contig(inv)) return R2D_NO(RAD_E_STRIDE);
+
+    long long M = 0, Ms = 0, Te = 0, Mw = 0, My = 0;
+    const long long q_ld  = r2d_rows_pitch(Q, n, &M);
+    const long long s_ld  = r2d_rows_pitch(S, n / grp, &Ms);
+    const long long ye_ld = r2d_rows_pitch(ye, n, &Te);
+    const long long ew_ld = r2d_rows_pitch(ew, top_k, &Mw);
+    if (q_ld < 0 || s_ld < 0 || ye_ld < 0 || ew_ld < 0 || M <= 0 || Ms < M || Mw < M)
+        return R2D_NO(RAD_E_STRIDE);
+    if (Te < M * top_k || r2d_numel(inv) < M * top_k) return R2D_NO(RAD_E_SHAPE);
+    long long y_ld = 0;
+    uint16_t* y_ptr = nullptr;
+    if (Y && Y->data) {
+        y_ld = r2d_rows_pitch(Y, n, &My);
+        if (y_ld < 0 || My < M) return R2D_NO(RAD_E_STRIDE);
+        y_ptr = (uint16_t*)Y->data;
+    }
+    long long sh_ld = 0, sg_ld = 0, shrows = 0, sgrows = 0;
+    int sig = 0;
+    if (sh) {
+        sh_ld = r2d_rows_pitch(sh, n, &shrows);
+        sg_ld = r2d_rows_pitch(sg, 1, &sgrows);
+        if (sh_ld < 0 || sg_ld < 0 || shrows < M || sgrows < M) return R2D_NO(RAD_E_STRIDE);
+        const char* const act = r2d_gets(a, "act");
+        if (act && !std::strcmp(act, "sigmoid"))  sig = 1;
+        else if (act && std::strcmp(act, "none")) return R2D_NO(RAD_E_UNSUPPORTED);
+    }
+    if (((uintptr_t)ye->data & 7u) != 0 || (ye_ld & 3) != 0 ||
+        ((uintptr_t)Q->data & 3u) != 0 || (q_ld & 3) != 0 ||
+        (y_ptr && (((uintptr_t)y_ptr & 7u) != 0 || (y_ld & 3) != 0)) ||
+        (sh && (((uintptr_t)sh->data & 7u) != 0 || (sh_ld & 3) != 0)))
+        return R2D_NO(RAD_E_ALIGN);
+
+    R2dChainScope r2d_chs_(r2d_chain_small(a, 1024));
+    const bool chain = r2d_chain_flag();
+    const bool f32w  = (ew->dtype == RAD_F32);
+    if ((n / grp) > 65535) return R2D_NO(RAD_E_SHAPE);
+    const dim3 grid((unsigned)M, (unsigned)(n / grp));
+    const dim3 block((unsigned)((grp / 128) * 32));
+    int rc = RAD_OK;
+#define R2D_GQ_EMIT(F32_, G_, CH_)                                                                \
+    R2D_EMIT(s, (r2d_moe::gather_inv_had_quant_kernel<F32_, G_, CH_>), grid, block, 0,            \
+             (const uint16_t*)ye->data, ew->data, (const int32_t*)inv->data,                      \
+             sh ? (const uint16_t*)sh->data : nullptr, sg ? (const uint16_t*)sg->data : nullptr,  \
+             y_ptr, (uint8_t*)Q->data, (float*)S->data,                                           \
+             (uint32_t)M, (uint32_t)n, (uint32_t)top_k,                                           \
+             (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)sh_ld, (uint32_t)sg_ld,                  \
+             (uint32_t)y_ld, (uint32_t)q_ld, (uint32_t)s_ld, sig)
+    if (grp == 256) {
+        if (f32w) rc = chain ? R2D_GQ_EMIT(true,  256u, r4dchain) : R2D_GQ_EMIT(true,  256u, R2dUnchained);
+        else      rc = chain ? R2D_GQ_EMIT(false, 256u, r4dchain) : R2D_GQ_EMIT(false, 256u, R2dUnchained);
+    } else {
+        if (f32w) rc = chain ? R2D_GQ_EMIT(true,  128u, r4dchain) : R2D_GQ_EMIT(true,  128u, R2dUnchained);
+        else      rc = chain ? R2D_GQ_EMIT(false, 128u, r4dchain) : R2D_GQ_EMIT(false, 128u, R2dUnchained);
+    }
+#undef R2D_GQ_EMIT
+    if (rc != RAD_OK) return rc;
+    R2D_MOE_CHK();
+    return RAD_OK;
 }

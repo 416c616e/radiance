@@ -25,67 +25,98 @@ namespace {
 
 constexpr int kSigmoidWave = 32;
 
+/* The rank's order-preserving 32-bit key (-0 folded to +0); 0 iff NaN (every non-NaN float maps
+ * to [0x007fffff, 0xff800000], strictly positive). */
+__device__ __forceinline__ uint32_t router_rank_hi(float rank) {
+    if (!(rank == rank)) return 0u;
+    uint32_t u = __float_as_uint(rank);
+    if (u == 0x80000000u) u = 0u;
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
 /* The rank's order-preserving bits (-0 folded to +0) over ~expert, so equal ranks order to the
  * lower expert; 0 for a NaN. */
 __device__ __forceinline__ unsigned long long router_rank_key(float rank, int e) {
-    uint32_t u = __float_as_uint(rank);
-    if (u == 0x80000000u) u = 0;
-    const uint32_t k = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-    return rank == rank ? ((unsigned long long)k << 32) | (uint32_t)~e : 0ull;
+    const uint32_t k = router_rank_hi(rank);
+    return k ? (((unsigned long long)k << 32) | (uint32_t)~e) : 0ull;
 }
+
+__device__ __forceinline__ uint32_t router_dpp_xor32(uint32_t v, int d) {
+#if defined(__HIP__) && !defined(__GFX12__)
+    if (d == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    if (d == 8)  return __builtin_amdgcn_mov_dpp(v, 0x168, 0xf, 0xf, true);
+    if (d == 4)  return __builtin_amdgcn_mov_dpp(v, 0x164, 0xf, 0xf, true);
+    if (d == 2)  return __builtin_amdgcn_mov_dpp(v, 0x162, 0xf, 0xf, true);
+    return __builtin_amdgcn_mov_dpp(v, 0x161, 0xf, 0xf, true);
+#else
+    return __shfl_xor(v, d, 32);
+#endif
+}
+
 __device__ __forceinline__ unsigned long long router_wave_max(unsigned long long b) {
+    auto x64 = [](unsigned long long v, int d) -> unsigned long long {
+        const uint32_t lo = router_dpp_xor32((uint32_t)v, d);
+        const uint32_t hi = router_dpp_xor32((uint32_t)(v >> 32), d);
+        return ((unsigned long long)hi << 32) | lo;
+    };
     unsigned long long o;
-    o = r2d_xor_lane_u64<16>(b);
+    o = x64(b, 16);
     b = b > o ? b : o;
-    o = r2d_xor_lane_u64<8>(b);
+    o = x64(b, 8);
     b = b > o ? b : o;
-    o = r2d_xor_lane_u64<4>(b);
+    o = x64(b, 4);
     b = b > o ? b : o;
-    o = r2d_xor_lane_u64<2>(b);
+    o = x64(b, 2);
     b = b > o ? b : o;
-    o = r2d_xor_lane_u64<1>(b);
+    o = x64(b, 1);
     b = b > o ? b : o;
     return b;
 }
 
 /* One row in one wave, from any grid. A lane below `k` returns its slot's expert as written to
  * `ids`, which is also the row's return value so a fused caller can hand the slot straight to the
- * sort. OWN is a template bound because the keys are registers; a lane-derived trip count would
- * index them divergently. */
+ * sort. Holds only 32-bit rank keys (`key_hi[OWN]`, halving VGPRs vs 64-bit keys): iterating
+ * i = 0..OWN-1 with strict `>` preserves the lower-expert tie-break, and zeroing the winning
+ * slot eliminates 64-bit comparisons inside the inner loop. Bit-identical to the 64-bit scan. */
 template <int OWN>
 __device__ __forceinline__ int router_sigmoid_row(const float* logits, const float* bias, int* ids,
                                                  float* weights, long lp, long bp, long ip,
                                                  long wp, int r, int ne, int k, int norm,
                                                  float factor, int lane, int logit_bias = 0) {
-    float p[OWN];
-    unsigned long long key[OWN];
+    uint32_t key_hi[OWN];
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
         const int e = lane + 32 * i, s = e < ne ? e : 0;
         const float x = logits[(long)r * lp + s];
-        p[i] = 1.0f / (1.0f + expf(-x));
-        const float rank = (logit_bias ? x : p[i]) + bias[(long)s * bp];
-        key[i] = e < ne ? router_rank_key(rank, e) : 0ull;
+        const float b = bias ? bias[(long)s * bp] : 0.0f;
+        const float rank = (logit_bias ? x : (1.0f / (1.0f + expf(-x)))) + b;
+        key_hi[i] = e < ne ? router_rank_hi(rank) : 0u;
     }
-    unsigned long long below = ~0ull, mine = 0;
+    unsigned long long mine = 0ull;
     for (int j = 0; j < k; ++j) {
-        unsigned long long best = 0;
+        uint32_t b_hi = 0u;
+        int b_e = 0;
 #pragma unroll
         for (int i = 0; i < OWN; ++i) {
-            const unsigned long long c = key[i] < below ? key[i] : 0ull;
-            best = c > best ? c : best;
+            const uint32_t kh = key_hi[i];
+            if (kh > b_hi) {
+                b_hi = kh;
+                b_e = lane + 32 * i;
+            }
         }
+        unsigned long long best =
+            b_hi ? (((unsigned long long)b_hi << 32) | (uint32_t)~b_e) : 0ull;
         best = router_wave_max(best);
         if (lane == j) mine = best;
-        below = best;
+        const int win_e = best ? (int)~(uint32_t)best : -1;
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) {
+            if (lane + 32 * i == win_e) key_hi[i] = 0u;
+        }
     }
     const int e = mine ? (int)~(uint32_t)mine : 0;
-    float chosen = 0;
-#pragma unroll
-    for (int i = 0; i < OWN; ++i) {
-        const float v = __shfl(p[i], e & 31, 32);
-        if ((e >> 5) == i) chosen = v;
-    }
+    const float chosen =
+        lane < k ? (1.0f / (1.0f + expf(-logits[(long)r * lp + e]))) : 0.0f;
     float total = 0;
     for (int j = 0; j < k; ++j)
         total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
@@ -95,6 +126,109 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
         weights[(long)r * wp + lane] = chosen * mult;
     }
     return e;
+}
+
+/* 8-wave parallel exact top-k for a single row (NW == 8, M == 1, ne <= 32 * OWN <= 512, k <= 32).
+ * All 8 waves must call this collectively; `cand` is an LDS array of at least `8 * 32` u64 slots.
+ * Bit-identical to router_sigmoid_row<OWN> for all inputs (NaNs, ties, ne < 512, k <= 32).
+ * Wave 0 lanes < k return their selected expert id; other threads return 0. */
+template <int OWN>
+__device__ __forceinline__ int router_sigmoid_row_par8(
+    unsigned long long* cand, const float* logits, const float* bias, int* ids, float* weights,
+    long lp, long bp, long ip, long wp, int r, int ne, int k, int norm, float factor,
+    int wave, int lane, int logit_bias = 0) {
+    constexpr int OWN_W = (OWN + 7) / 8; /* 2 for OWN <= 16 (64 experts/wave = 512 total) */
+    uint32_t key_hi[OWN_W];
+    const int base_e = wave * (32 * OWN_W);
+#pragma unroll
+    for (int i = 0; i < OWN_W; ++i) {
+        const int e = base_e + lane + 32 * i, s = e < ne ? e : 0;
+        const float x = logits[(long)r * lp + s];
+        const float b = bias ? bias[(long)s * bp] : 0.0f;
+        const float rank = (logit_bias ? x : (1.0f / (1.0f + expf(-x)))) + b;
+        key_hi[i] = e < ne ? router_rank_hi(rank) : 0u;
+    }
+    unsigned long long mine = 0ull;
+    for (int j = 0; j < k; ++j) {
+        uint32_t b_hi = 0u;
+        int b_e = 0;
+#pragma unroll
+        for (int i = 0; i < OWN_W; ++i) {
+            const uint32_t kh = key_hi[i];
+            if (kh > b_hi) {
+                b_hi = kh;
+                b_e = base_e + lane + 32 * i;
+            }
+        }
+        unsigned long long best =
+            b_hi ? (((unsigned long long)b_hi << 32) | (uint32_t)~b_e) : 0ull;
+        best = router_wave_max(best);
+        if (lane == j) mine = best;
+        const int win_e = best ? (int)~(uint32_t)best : -1;
+#pragma unroll
+        for (int i = 0; i < OWN_W; ++i) {
+            if (base_e + lane + 32 * i == win_e) key_hi[i] = 0u;
+        }
+    }
+    if (lane < k) cand[wave * k + lane] = mine;
+    lds_barrier();
+
+    int out_e = 0;
+    if (wave == 0) {
+        const int nc = 8 * k;
+        unsigned long long m2 = 0ull;
+        if (k <= 16) {
+            unsigned long long mk[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int idx = lane + 32 * i;
+                mk[i] = idx < nc ? cand[idx] : 0ull;
+            }
+            unsigned long long below = ~0ull;
+            for (int j = 0; j < k; ++j) {
+                unsigned long long best = 0ull;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const unsigned long long c = mk[i] < below ? mk[i] : 0ull;
+                    best = c > best ? c : best;
+                }
+                best = router_wave_max(best);
+                if (lane == j) m2 = best;
+                below = best;
+            }
+        } else {
+            unsigned long long mk[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int idx = lane + 32 * i;
+                mk[i] = idx < nc ? cand[idx] : 0ull;
+            }
+            unsigned long long below = ~0ull;
+            for (int j = 0; j < k; ++j) {
+                unsigned long long best = 0ull;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const unsigned long long c = mk[i] < below ? mk[i] : 0ull;
+                    best = c > best ? c : best;
+                }
+                best = router_wave_max(best);
+                if (lane == j) m2 = best;
+                below = best;
+            }
+        }
+        out_e = m2 ? (int)~(uint32_t)m2 : 0;
+        const float chosen =
+            lane < k ? (1.0f / (1.0f + expf(-logits[(long)r * lp + out_e]))) : 0.0f;
+        float total = 0.0f;
+        for (int j = 0; j < k; ++j)
+            total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
+        const float mult = norm ? factor / (total + 1e-20f) : factor;
+        if (lane < k) {
+            ids[(long)r * ip + lane] = out_e;
+            weights[(long)r * wp + lane] = chosen * mult;
+        }
+    }
+    return out_e;
 }
 
 /* A wave a row, up to 32 rows a workgroup: the standalone selection's grid rule. */

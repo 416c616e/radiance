@@ -945,7 +945,7 @@ __device__ __forceinline__ int i8v_dot4(int a, int b, int c) {
     return r2d_sudot4<true, true>(a, b, c);
 }
 
-template <int MR, int D, int SB>
+template <int MR, int D, int SB, class CH>
 __device__ __forceinline__ void r2d_gemm_i8v_body(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
@@ -963,27 +963,48 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
     constexpr int UG = SB / 128;
     const int Kb = K / SK, kbase = ks * Kb, ng = Kb / 128, nkb = K / SB;
 
+    typedef __attribute__((address_space(1))) const r2d_u32x4* i8v_gu4;
+    auto ld_w = [](const uint8_t* p) -> uint4 {
+        const r2d_u32x4 v = __builtin_nontemporal_load((i8v_gu4)p);
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    };
+    auto ld_a = [](const uint8_t* p) -> uint4 {
+        const r2d_u32x4 v = *(i8v_gu4)p;
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    };
     struct Slot { uint4 w[4]; float wsc; };
     const uint8_t* wt = W + (size_t)ts * (K >> 6) * 1024 + c * 32 + p * 16;
     const uint16_t* wst = Ws + (size_t)ts * nkb * 16 + c;
     const int rot = (ROT && SK > 1 && (ng / UG) > 1) ? (((ts * 5 + ks * 3) % (ng / UG)) * UG) : 0;
     auto gmap = [&](int g) { return g + rot < ng ? g + rot : g + rot - ng; };
     auto load = [&](Slot& s, int g) {
-        const int k0 = __builtin_amdgcn_readfirstlane(kbase + gmap(g) * 128);
-        const int gabs = __builtin_amdgcn_readfirstlane(k0 / SB);
+        const int gm = gmap(g);
+        const int k0 = __builtin_amdgcn_readfirstlane(kbase + gm * 128);
         const uint8_t* ch = wt + (size_t)(k0 >> 6) * 1024;
-        s.w[0] = *(const uint4*)ch;
-        s.w[1] = *(const uint4*)(ch + 512);
-        s.w[2] = *(const uint4*)(ch + 1024);
-        s.w[3] = *(const uint4*)(ch + 1536);
-        s.wsc = __uint_as_float((uint32_t)wst[(size_t)gabs * 16] << 16);
+        s.w[0] = ld_w(ch);
+        s.w[1] = ld_w(ch + 512);
+        s.w[2] = ld_w(ch + 1024);
+        s.w[3] = ld_w(ch + 1536);
+        if constexpr (UG == 1) {
+            const int gabs = __builtin_amdgcn_readfirstlane(k0 / SB);
+            s.wsc = __uint_as_float((uint32_t)wst[(size_t)gabs * 16] << 16);
+        } else {
+            if (((kbase / 128 + gm) % UG) == UG - 1) {
+                const int gabs = __builtin_amdgcn_readfirstlane(k0 / SB);
+                s.wsc = __uint_as_float((uint32_t)wst[(size_t)gabs * 16] << 16);
+            }
+        }
     };
     Slot r[D];
 #pragma unroll
     for (int d = 0; d < D; ++d) {
-        if constexpr (MR <= 4) load(r[d], d < ng ? d : ng - 1);
-        else if (d < ng) load(r[d], d);
+        if (d < ng) load(r[d], d);
     }
+    /* Static weight tiles W/Ws are RAD_OPD_WEIGHT (never written during a step), so issuing the
+     * initial D=2 prefetch ring before r2d_chain_wait() overlaps DRAM/MALL weight fetch with the
+     * preceding kernel's tail. Keep full r2d_chain_wait() (scalar+vector acquire) because Ascale
+     * is read through address_space(4) SMEM below. */
+    if constexpr (CH::on) r2d_chain_wait();
 
     float acc[MR];
     [[maybe_unused]] int part[UG == 1 ? 1 : MR];
@@ -1008,8 +1029,8 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                         int t = 0;
 #pragma unroll
                         for (int c2 = 0; c2 < 2; ++c2) {
-                            const uint4 a0 = *(const uint4*)(a_row + c2 * 64 + p32);
-                            const uint4 a1 = *(const uint4*)(a_row + c2 * 64 + p32 + 16);
+                            const uint4 a0 = ld_a(a_row + c2 * 64 + p32);
+                            const uint4 a1 = ld_a(a_row + c2 * 64 + p32 + 16);
                             const uint4 lo = r[d].w[2 * c2], hi = r[d].w[2 * c2 + 1];
                             t = i8v_dot4((int)lo.x, (int)a0.x, t);
                             t = i8v_dot4((int)lo.y, (int)a0.y, t);
@@ -1031,8 +1052,8 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                         const uint8_t* a_row = A + (size_t)m * a_ld + k0;
 #pragma unroll
                         for (int c2 = 0; c2 < 2; ++c2) {
-                            const uint4 a0 = *(const uint4*)(a_row + c2 * 64 + p32);
-                            const uint4 a1 = *(const uint4*)(a_row + c2 * 64 + p32 + 16);
+                            const uint4 a0 = ld_a(a_row + c2 * 64 + p32);
+                            const uint4 a1 = ld_a(a_row + c2 * 64 + p32 + 16);
                             const uint4 lo = r[d].w[2 * c2], hi = r[d].w[2 * c2 + 1];
                             int t = part[m];
                             t = i8v_dot4((int)lo.x, (int)a0.x, t);
@@ -1059,8 +1080,7 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                     }
                 }
             }
-            if constexpr (MR <= 4) load(r[d], g + D < ng ? g + D : ng - 1);
-            else if (g + D < ng) load(r[d], g + D);
+            if (g + D < ng) load(r[d], g + D);
         }
     }
 
@@ -1090,8 +1110,7 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_kernel(
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
         __hip_bfloat16* __restrict__ C,
         int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK, int TPB, int ROT) {
-    if constexpr (CH::on) r2d_chain_wait();
-    r2d_gemm_i8v_body<MR, D, SB>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK, TPB, ROT);
+    r2d_gemm_i8v_body<MR, D, SB, CH>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK, TPB, ROT);
     if constexpr (CH::on) r2d_chain_done();
 }
 
@@ -1136,9 +1155,11 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
  * that give the card I8V_WAVES waves, at most 16 a tile. */
 static int i8v_sk(int K, int N, int sb) {
     const int tiles = N / 16, nu = K / sb;
-    const int want = I8V_WAVES;
+    /* Large cold weight matrices (>= 4.5 MiB) stream faster from GDDR6 with fewer splits
+     * (longer sequential K walks, less split-K LDS reduction & channel contention). */
+    const int want = ((long long)N * K >= 4500000LL) ? (nu >= 12 ? 256 : 192) : I8V_WAVES;
     int best = 1;
-    if (tiles >= 576) return 1;
+    if (tiles >= want) return 1;
     for (int s = 1; s <= 16 && s <= nu; ++s) {
         if (nu % s) continue;
         best = s;
@@ -2398,7 +2419,6 @@ void r2d_gemm_i8a8_sm_dot4_kernel(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
         __hip_bfloat16* __restrict__ C, int M, int K, int N, int a_ld, int sa_ld, int c_ld) {
-    if constexpr (CH::on) r2d_chain_wait();
     constexpr int TPG = SB / 64;
     constexpr int NW_M = BM / 16;
     constexpr int NW_N = BN / 16;
@@ -2418,20 +2438,6 @@ void r2d_gemm_i8a8_sm_dot4_kernel(
     const int m0 = (int)blockIdx.y * BM;
     const int n0 = (int)blockIdx.x * BN;
 
-    const uint8_t* ap[A_ITERS];
-    int ag[A_ITERS], asw[A_ITERS];
-    r2d_u32x4 ra[A_ITERS];
-#pragma unroll
-    for (int ia = 0; ia < A_ITERS; ++ia) {
-        const int idx = tid + ia * NT;
-        const int ar = idx >> 2;
-        ag[ia] = idx & 3;
-        const int agr = m0 + ar < M ? m0 + ar : M - 1;
-        ap[ia] = A + (size_t)agr * a_ld + ag[ia] * 16;
-        asw[ia] = ar ^ ((ag[ia] & 1) << 3);
-        ra[ia] = *(i8pf_g4u)ap[ia];
-    }
-
     const bool w_do = (NT <= W_TOTAL) || (tid < W_TOTAL);
     const uint8_t* wp[W_ITERS];
     int wk[W_ITERS], wn_idx[W_ITERS];
@@ -2448,12 +2454,28 @@ void r2d_gemm_i8a8_sm_dot4_kernel(
             rw[iw] = *(i8pf_g4u)wp[iw];
         }
     }
-
-    const float* sp = Ascale + (size_t)(tid < BM ? (m0 + tid < M ? m0 + tid : M - 1) : 0) * sa_ld;
-    float rs = (tid < BM) ? sp[0] : 0.0f;
     const int nkb = K / SB;
     const uint16_t* wsp = Ws + (size_t)((n0 >> 4) + wn) * (size_t)nkb * 16 + ln * 2;
     uint16_t rws0 = wsp[0], rws1 = wsp[1];
+
+    if constexpr (CH::on) r2d_chain_wait();
+
+    const uint8_t* ap[A_ITERS];
+    int ag[A_ITERS], asw[A_ITERS];
+    r2d_u32x4 ra[A_ITERS];
+#pragma unroll
+    for (int ia = 0; ia < A_ITERS; ++ia) {
+        const int idx = tid + ia * NT;
+        const int ar = idx >> 2;
+        ag[ia] = idx & 3;
+        const int agr = m0 + ar < M ? m0 + ar : M - 1;
+        ap[ia] = A + (size_t)agr * a_ld + ag[ia] * 16;
+        asw[ia] = ar ^ ((ag[ia] & 1) << 3);
+        ra[ia] = *(i8pf_g4u)ap[ia];
+    }
+
+    const float* sp = Ascale + (size_t)(tid < BM ? (m0 + tid < M ? m0 + tid : M - 1) : 0) * sa_ld;
+    float rs = (tid < BM) ? sp[0] : 0.0f;
 
     float acc[4][2];
     int tmp[4][2];

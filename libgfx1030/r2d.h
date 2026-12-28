@@ -408,7 +408,8 @@ int  r2d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1, long peer
                                long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                                const void* j, int rank, long stream, int nblocks, int drain,
                                int acq, int pub, int chain,
-                               long gate = 0, long gate_ctr = 0);
+                               long gate = 0, long gate_ctr = 0, long junc_split = 0,
+                               int max_split_blocks = 32);
 void r2d_ar_hc_write_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                            long peer_flags0, long peer_flags1, long peer_flags2,
                            long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,

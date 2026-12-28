@@ -762,8 +762,11 @@ struct Attn {
         };
         const bool selecting = !sliding && p.select;
         const int64_t abs_rows = selecting ? T : p.nonabs ? p.DT : T;
-        /* every row of a small step is absorbed, so one launch gives o_proj its codes. */
-        const bool fused_q = op_expand_quant && abs_rows == T && T > 0 && T <= kFuseRows && (out.g8 == RAD_SCALE_GROUP || T > 64);
+        /* every row of a small step is absorbed, so one launch gives o_proj its codes.
+         * For group=256 (1 WG/head on M=1 -> only 8..16 WGPs), fuse from T >= 2 where
+         * grid=(1, H, zt) saturates all 36 WGPs. */
+        const bool fused_q = op_expand_quant && abs_rows == T && T > 0 && T <= kFuseRows &&
+                             (out.g8 == RAD_SCALE_GROUP || (out.g8 == 256 && T >= 2));
         if (abs_rows > 0) {
             RAD_ISSUE_N(c, op_absorb, abs_rows, brows(w.q_nope, abs_rows), RAD_W(kv_b),
                         brows(w.q_lat, abs_rows));

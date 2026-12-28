@@ -110,6 +110,8 @@ struct ArInst {
     int  rank = 0, world = 0;
     long my_scratch = 0, my_scratch_coarse = 0, my_flags = 0, my_seq = 0, locpack = 0;
     long my_scratch_host = 0, my_flags_host = 0, my_seq_host = 0;
+    long junc_split = 0;
+    int  single_card = 0;
     long peer_scratch[R2D_MAX_PEERS] = { 0 };
     long peer_scratch_coarse[R2D_MAX_PEERS] = { 0 };
     long peer_scratch_host[R2D_MAX_PEERS] = { 0 };
@@ -425,6 +427,11 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
             lp = r2d_ar_ipc_alloc(in->slot_bytes / 2 + in->slot_bytes / 32 + 4096, 0,
                                   handle, &hlen));
     }
+    long js = 0;
+    if (world == 4) {
+        R2D_TRY("ar_ipc_alloc(junc_split)",
+            js = r2d_ar_ipc_alloc((long)sizeof(r2d_ihc::JuncSplit), 0, handle, &hlen));
+    }
 
     in->my_scratch = sc;
     in->my_scratch_coarse = sc_c;
@@ -434,6 +441,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     in->my_seq     = sq;
     in->my_seq_host = sq_h;
     in->locpack    = lp;
+    in->junc_split = js;
     in->gate_ctr   = sq + 2L * maxb * 4;   /* the word after the sequence counters (r2d_ar_seq.h) */
 
     {
@@ -478,6 +486,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
         }
         in->peer_flags[j]   = in->shared_host_flags ? g_rv.flags[0] : g_rv.flags[r];
         ++j;
+        if (g_rv.dev[r] == dev) in->single_card = 1;
         if (!host && g_rv.dev[r] != dev)
             R2D_TRY("ar_ipc_enable_peer", r2d_ar_ipc_enable_peer((long)g_rv.dev[r]));
     }
@@ -571,6 +580,7 @@ void release(ArInst* in) {
     }
     r2d_ar_ipc_free(in->my_seq);
     r2d_ar_ipc_free(in->locpack);
+    if (in->junc_split) r2d_ar_ipc_free(in->junc_split);
     delete in;
 }
 
@@ -1387,7 +1397,7 @@ static int launch_4rank_exact_twoshot(const RadArgs* a, const ArCall& c, RadStre
             int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? c.nblocks : 48);
             if (nb < 1) nb = 1;
             if (nb > sh) nb = (int)sh;
-            if (nb > 64) nb = 64;
+            if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
             R2D_TRY("ar_twoshot_4rank_exact_coarse",
                 r2d_ar_twoshot_4rank_exact_coarse(
                     in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
@@ -1739,7 +1749,7 @@ extern "C" int r2d_rad_ar_twoshot_4rank_ti8(const RadArgs* a, RadStream s) {
         int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? c.nblocks : 32);
         if (nb < 1) nb = 1;
         if (nb > sg) nb = (int)sg;
-        if (nb > 64) nb = 64;
+        if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
         R2D_TRY("ar_twoshot_4rank_ti8_coarse",
             r2d_ar_twoshot_4rank_ti8_coarse(
                 in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
@@ -2008,6 +2018,132 @@ extern "C" int r2d_rad_ar_rmsnorm_quant_fp8(const RadArgs* a, RadStream s) {
 
 extern "C" int r2d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
     return rad_ar_rmsnorm_quant(a, s, true);
+}
+
+extern "C" int r2d_ar_rmsnorm_had_quant_i8g_4rank(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long x, long res, long w, long y, long q, long s,
+    int M, int n, float eps, float wadd, int w_f32,
+    int r_ld, int y_ld, int q_ld, int s_ld,
+    int rank, long stream, int nblocks, int drain, int acq, int pub,
+    int group, int chain, long gate, long gate_ctr);
+
+extern "C" int r2d_ar_rmsnorm_post_had_quant_i8g_4rank(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long x, long res, long w, long wp, long y, long q, long s,
+    int M, int n, float eps, float post_eps, float wadd, int w_f32,
+    int r_ld, int y_ld, int q_ld, int s_ld,
+    int rank, long stream, int nblocks, int drain, int acq, int pub,
+    int group, int chain, long gate, long gate_ctr);
+
+static int rad_ar_rmsnorm_had_quant_i8g_4rank_impl(const RadArgs* a, RadStream s, bool post) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+
+    const RadTensor* x   = r2d_opt(a, AL_X);
+    const RadTensor* rs  = r2d_opt(a, AL_RESID);
+    const RadTensor* w   = r2d_opt(a, AL_W);
+    const RadTensor* q   = r2d_opt(a, AL_Q);
+    const RadTensor* sc  = r2d_opt(a, AL_SCALE);
+    const RadTensor* ob  = r2d_opt(a, AL_OUTBF16);
+    const RadTensor* wpo = r2d_opt(a, AL_WPOST);
+    if (!x || !w || !q || !sc) return RAD_E_INVAL;
+    if (post ? (!wpo || !rs) : (wpo != nullptr)) return post ? RAD_E_INVAL : RAD_E_UNSUPPORTED;
+    if (x->dtype != RAD_BF16 || q->dtype != RAD_I8 || sc->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (ob && ob->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (rs && rs->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (wpo && wpo->dtype != w->dtype) return RAD_E_DTYPE;
+    if (!r2d_contig(w) || (wpo && !r2d_contig(wpo))) return RAD_E_STRIDE;
+    if (x->rank != 2 || q->rank != 2 || sc->rank != 2) return RAD_E_SHAPE;
+    if (ob && ob->rank != 2) return RAD_E_SHAPE;
+    if (rs && rs->rank != 2) return RAD_E_SHAPE;
+    const long long M = x->shape[0], K = x->shape[1];
+    if (M < 1 || K < 1) return RAD_E_SHAPE;
+    if (M * K > in->max_numel) return RAD_E_SHAPE;
+    if (K % 8) return RAD_E_SHAPE;
+
+    const long long g0 = r2d_quant_act_fp8_group();
+    const long long grp = r2d_geti_or(a, "group", g0);
+    if (grp != g0 && grp != R2D_I8_GROUP_WIDE) return RAD_E_SHAPE;
+    if (K % grp) return RAD_E_SHAPE;
+    const long long nkb = K / grp;
+    if (r2d_numel(w) != K || (wpo && r2d_numel(wpo) != K)) return RAD_E_SHAPE;
+    if (q->shape[0] != M || q->shape[1] != K) return RAD_E_SHAPE;
+    if (sc->shape[0] != M || sc->shape[1] != nkb) return RAD_E_SHAPE;
+    if (ob && (ob->shape[0] != M || ob->shape[1] != K)) return RAD_E_SHAPE;
+    if (rs && (rs->shape[0] != M || rs->shape[1] != K)) return RAD_E_SHAPE;
+
+    const long long xp = r2d_row_pitch(x), qp = r2d_row_pitch(q), sp = r2d_row_pitch(sc);
+    const long long yp = ob ? r2d_row_pitch(ob) : 0, rp = rs ? r2d_row_pitch(rs) : 0;
+    if (xp < 0 || qp < 0 || sp < 0 || yp < 0 || rp < 0) return RAD_E_STRIDE;
+    if (xp != K) return RAD_E_STRIDE;
+    if (!r2d_aligned(x->data, 16) || !r2d_aligned(q->data, 4)) return RAD_E_ALIGN;
+    if ((qp % 4) != 0) return RAD_E_STRIDE;
+
+    const int wire = (int)r2d_geti_or(a, "wire", 0);
+    if (wire != 0) return RAD_E_UNSUPPORTED;
+    if (post && r2d_geti_or(a, "sp", 0) != 0) return RAD_E_UNSUPPORTED;
+
+    R2dArCfg cfgv;
+    r2d_cfg_ar(a, &cfgv);
+    int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
+    if (nb > (int)M) nb = (int)M;
+    if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
+    if (nb > in->max_blocks) nb = in->max_blocks;
+    if (nb < 1) nb = 1;
+
+    const int chain = r2d_geti_or(a, "chain", 0) != 0 && r2d_chain_rows_ok(M) ? 1 : 0;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
+                             M * K * 2 <= in->host_slot_bytes;
+    const long early_x = use_host_mb ? 0L : early;
+
+    const float eps = (float)r2d_getf(a, "eps", 1e-6);
+    const float post_eps = (float)r2d_getf(a, "post_eps", eps);
+    const float wadd = (float)r2d_getf(a, "wadd", 0.0);
+    const long ps0 = use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0];
+    const long ps1 = use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1];
+    const long ps2 = use_host_mb ? in->peer_scratch_host[2] : in->peer_scratch[2];
+    const long pf0 = use_host_mb ? in->peer_flags_host[0]   : in->peer_flags[0];
+    const long pf1 = use_host_mb ? in->peer_flags_host[1]   : in->peer_flags[1];
+    const long pf2 = use_host_mb ? in->peer_flags_host[2]   : in->peer_flags[2];
+    const long msc = use_host_mb ? in->my_scratch_host      : in->my_scratch;
+    const long mfl = use_host_mb ? in->my_flags_host        : in->my_flags;
+    const long msq = use_host_mb ? in->my_seq_host          : in->my_seq;
+    const long s16 = use_host_mb ? in->host_slot16          : in->slot16;
+
+    const int e = post
+        ? r2d_ar_rmsnorm_post_had_quant_i8g_4rank(
+              ps0, ps1, ps2, pf0, pf1, pf2, msc, mfl, msq, s16,
+              r2d_addr(x), r2d_addr(rs), r2d_addr(w), r2d_addr(wpo), r2d_addr(ob),
+              r2d_addr(q), r2d_addr(sc), (int)M, (int)K, eps, post_eps, wadd,
+              w->dtype == RAD_F32, (int)rp, (int)yp, (int)qp, (int)sp,
+              (int)in->rank, (long)(uintptr_t)s, nb, cfgv.drain, cfgv.acq, cfgv.pub,
+              (int)grp, chain, early_x, early_x ? in->gate_ctr : 0L)
+        : r2d_ar_rmsnorm_had_quant_i8g_4rank(
+              ps0, ps1, ps2, pf0, pf1, pf2, msc, mfl, msq, s16,
+              r2d_addr(x), r2d_addr(rs), r2d_addr(w), r2d_addr(ob),
+              r2d_addr(q), r2d_addr(sc), (int)M, (int)K, eps, wadd,
+              w->dtype == RAD_F32, (int)rp, (int)yp, (int)qp, (int)sp,
+              (int)in->rank, (long)(uintptr_t)s, nb, cfgv.drain, cfgv.acq, cfgv.pub,
+              (int)grp, chain, early_x, early_x ? in->gate_ctr : 0L);
+    if (e != 0) return RAD_E_SHAPE;
+    return early_x ? RAD_LINK_ENDED : RAD_OK;
+}
+
+extern "C" int r2d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs* a, RadStream s) {
+    return rad_ar_rmsnorm_had_quant_i8g_4rank_impl(a, s, false);
+}
+
+extern "C" int r2d_rad_ar_rmsnorm_post_had_quant_i8g_4rank(const RadArgs* a, RadStream s) {
+    return rad_ar_rmsnorm_had_quant_i8g_4rank_impl(a, s, true);
 }
 
 /* The all-reduce and the sandwich-norm junction after it, int8 out: exact `all_reduce` of `x`, then
@@ -2929,8 +3065,10 @@ extern "C" int r2d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream
     if (nb < 1) nb = 1;
     const int chain = r2d_geti_or(a, "chain", 0) != 0 && j.M <= 64 ? 1 : 0;
     const long gate = link_gate(a), early = in->host ? 0L : gate;
-    const bool use_host_mb = in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
                              j.M * (long long)j.r.n * 2 <= in->host_slot_bytes;
+    const long early_x = use_host_mb ? 0L : early;
+    const int max_split_blocks = std::min(in->single_card ? 16 : 32, in->max_blocks);
     const int e = r2d_ar_ihc_junction_4rank(
         use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
         use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
@@ -2943,7 +3081,8 @@ extern "C" int r2d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream
         use_host_mb ? in->my_seq_host          : in->my_seq,
         use_host_mb ? in->host_slot16          : in->slot16,
         &j, (int)in->rank, (long)(uintptr_t)s, nb, cfgv.drain, cfgv.acq,
-        cfgv.pub, chain, early, early ? in->gate_ctr : 0L);
+        cfgv.pub, chain, early_x, early_x ? in->gate_ctr : 0L,
+        in->junc_split, max_split_blocks);
     if (e != 0) return RAD_E_SHAPE;
-    return early ? RAD_LINK_ENDED : RAD_OK;
+    return early_x ? RAD_LINK_ENDED : RAD_OK;
 }

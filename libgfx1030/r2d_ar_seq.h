@@ -46,10 +46,12 @@
 // The barrier fences LDS only, since it publishes just the two LDS words. A full __syncthreads
 // would wait for the outstanding parity atomics and invalidate the vector caches, putting that
 // traffic on the path to the first push.
-__device__ __forceinline__ void r2d_ar_seq_take(unsigned int* __restrict__ ctrs, unsigned int nbw,
-                                                unsigned int& s_seq, unsigned int& s_slot,
-                                                unsigned int steps = 1u) {
-  const unsigned int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+__device__ __forceinline__ void r2d_ar_seq_take_at(unsigned int* __restrict__ ctrs,
+                                                   unsigned int nbw, unsigned int b,
+                                                   unsigned int nb, unsigned int& s_seq,
+                                                   unsigned int& s_slot,
+                                                   unsigned int steps = 1u) {
+  const unsigned int tid = threadIdx.x, nt = blockDim.x;
   unsigned int* const par = ctrs + nbw;
   const unsigned int pt = nt > 32u ? 32u : 0u;   // first lane of the second wave, if there is one
   if (tid == 0) s_seq = atomicAdd(&ctrs[b], steps) + 1u;
@@ -58,6 +60,12 @@ __device__ __forceinline__ void r2d_ar_seq_take(unsigned int* __restrict__ ctrs,
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
   __builtin_amdgcn_s_barrier();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+__device__ __forceinline__ void r2d_ar_seq_take(unsigned int* __restrict__ ctrs, unsigned int nbw,
+                                                unsigned int& s_seq, unsigned int& s_slot,
+                                                unsigned int steps = 1u) {
+  r2d_ar_seq_take_at(ctrs, nbw, blockIdx.x, gridDim.x, s_seq, s_slot, steps);
 }
 
 // The engine's hold on the link, released by the launch (rad_abi.h, rad_kernel_collective
