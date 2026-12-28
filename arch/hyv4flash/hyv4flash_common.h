@@ -569,9 +569,10 @@ struct Trunk {
  * in front of the next layer and writes h between); `next` the head's collapse makes the last one
  * end in the final norm. Disabled during calibration runs (hooks inspect intermediates). */
 /* The four-rank twin (ar_rmsnorm_ihc_junction_4rank) fuses [add_bf16 +] exact all_reduce +
- * rmsnorm_ihc_junction into one chained kernel at decode heights (kjRows4 = 8 keeps single-stream
- * depth-5..7 verify fused without hurting multi-sequence c=2..16). */
-enum { kjRows4 = 8 };
+ * rmsnorm_ihc_junction into one chained kernel at decode heights. With shared_host_mb active up to
+ * 512 KiB (85 rows at n_embd=3072), kjRows4 = 32 keeps c=1 (M<=8), c=4 (M<=16), and c=8 (M<=32)
+ * fused in one launch instead of splitting into all_reduce + rmsnorm_ihc_junction. */
+constexpr int64_t kjRows4 = 32;
 inline int64_t junction_ar_rows(int world, int64_t max_tok) {
     if (world != 4) return 0;
     return kjRows4 < max_tok ? kjRows4 : max_tok;

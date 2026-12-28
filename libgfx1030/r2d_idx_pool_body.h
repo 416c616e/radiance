@@ -207,8 +207,7 @@ __device__ __forceinline__ void idx_pool_math(IDX_POOL_MATH_PARAMS) {
             v[d] = v[d] * norm;
             am = fmaxf(am, fabsf(v[d]));
         }
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask, 32));
+        am = r2d_wave_max(am);
         /* i8 (idx_pool_gated_i8): symmetric int8 codes at an f32 scale amax / 127, else E4M3 at a
          * power-of-two scale. */
         float sc;

@@ -349,17 +349,17 @@ __device__ __forceinline__ void junction_row(JuncLds<HC, POST>& L, uint16_t* ybu
 // divides over blocks by whole waves without moving a bit: block `part` of `parts` owns the waves
 // [part * kWaves / parts, (part + 1) * kWaves / parts) and, through junction_pieces, exactly the
 // words and pieces the same thread index handled with the row on one block. The blocks of a row
-// meet at two words a (launch parity, row): `folded`, which the block that pushed and folded the
+// meet at two words a row: `folded`, which the block that pushed and folded the
 // row sets so that the others may read the reduced row, and `arrive`, which every block adds to
 // once its h and its waves' sums are out, whose last arriver finishes the row (the gates, the
-// collapse, the norm and the quantiser's codes) and resets both. Both are zero at a launch's start:
-// zeroed at allocation, reset by the row's last arriver, and two launches in flight use different
-// parities (the wire's own rule).
+// collapse, the norm and the quantiser's codes) and resets both. `JuncSplit` is single-parity:
+// one split launch is in flight per rank on a serialized stream, both words are zeroed at
+// allocation, and the row's last arriver resets both before the launch returns.
 enum { kSplitRows = 8, kSplitParts = 4, kSplitStride = 2 * 8 + 1 };   /* 17: the widest R + 1 */
 struct JuncSplit {
-    float part[2][kSplitRows][kWaves][kSplitStride];   // the waves' sums, R + 1 a wave
-    unsigned int arrive[2][kSplitRows];
-    unsigned int folded[2][kSplitRows];
+    float part[kSplitRows][kWaves][kSplitStride];   // the waves' sums, R + 1 a wave
+    unsigned int arrive[kSplitRows];
+    unsigned int folded[kSplitRows];
 };
 
 // One row over `parts` blocks: the stages of junction_row, the last arriver taking the tail. `part`
@@ -389,6 +389,8 @@ __device__ __forceinline__ void junction_row_split(JuncLds<HC, POST>& L, uint16_
                  (unsigned int)parts;
     __syncthreads();
     if (!s_last) return;
+    /* Invalidate L0 on both CUs of the WGP before reading part[] and r.hr written by other blocks. */
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     if (t == 0) {
         __hip_atomic_store(arrive, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store(folded, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);

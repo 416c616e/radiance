@@ -454,9 +454,31 @@ struct Ffn {
              * rotated int8 at a group the latent divides (probed here, as lat_in's is above; the
              * linear checks the form again and quantises for itself if it disagrees). The pair is the
              * trunk's, shared by every layer of this width and group (Codes). */
+            const char* lon = nm.f("blk.%d.ffn_latent_out.weight", l);
+            RAD_ARCH_TRY(map_linear(b, lon, { nm.ckpt("%s.routed_expert_up_proj.weight", mp) }));
+            lat_out.mapped = true;
+            const CodeForm fo = code_form(b, lon);
+            ActQ lat_out_in{};
+            MoeQ::Src src_l = *src;
+            if (fo.rot && (fo.g8 == RAD_SCALE_GROUP || fo.g8 == 256) && (s.latent % fo.g8) == 0 &&
+                calib_dir() == nullptr && rad_op_declared(b, "moe_gather_inv_had_quant_i8g")) {
+                Codes* cs = codes_of(b);
+                const Codes::Pair* pr = cs ? cs->get(s.latent, fo.g8, "lat_out") : nullptr;
+                if (!pr) return RAD_E_INVAL;
+                src_l.cfg.gather_quant_group = fo.g8;
+                src_l.cfg.gather_q8 = pr->q8;
+                src_l.cfg.gather_s8 = pr->s8;
+                src_l.cfg.gather_quant_writes_x = taps_on() ? 1 : 0;
+                lat_out_in.x = w.lat.x;
+                lat_out_in.q8 = pr->q8;
+                lat_out_in.s8 = pr->s8;
+                lat_out_in.g8 = fo.g8;
+                lat_out_in.q8_fed = lat_out_in.q8_rot = true;
+            }
             /* Quantised experts read their codes (MoeWire); bf16 ones the bf16 plane. */
             ge.w_bf16 = src->cfg.expert_bf16 != 0;
-            RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, *src, false, false));
+            RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, src_l, false, false));
+            lat_out.fed_codes = moe.op_gather_quant ? &lat_out_in : nullptr;
             RAD_ARCH_TRY(lat_out.declare(b, nm, g, nm.f("blk.%d.ffn_latent_out", l), s.n_embd,
                                          s.latent, RAD_SHARD_NONE, grp,
                                          { nm.ckpt("%s.routed_expert_up_proj.weight", mp) }, w.lat,

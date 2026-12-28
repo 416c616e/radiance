@@ -95,7 +95,7 @@ jobs:
       - name: Check out PR source
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install host build dependencies
@@ -181,7 +181,7 @@ jobs:
       - name: Check out PR source
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Prepare ccache directory
@@ -199,9 +199,28 @@ jobs:
 
       - name: Cross-compile gfx1030 and run plugin audits
         shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          SCA_FILES=""
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
+            git cat-file -e "${BASE_SHA}^{commit}"
+            mapfile -t changed_full < <(git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD -- \
+              'libgfx1030/*.h' 'libgfx1030/*.inc' 'tests/chain_scalar_audit.py' \
+              'abi/*.h' 'kernelcommon/*' 'core/device/*.h' 'libgfx1030/CMakeLists.txt')
+            mapfile -t changed_hip < <(git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD -- 'libgfx1030/*.hip')
+            if [[ ${#changed_full[@]} -gt 0 ]]; then
+              SCA_FILES=""
+            elif [[ ${#changed_hip[@]} -gt 0 ]]; then
+              SCA_FILES="--files ${changed_hip[*]}"
+            else
+              SCA_FILES="SKIP"
+            fi
+          fi
           docker run --rm \
+            -e SCA_FILES="$SCA_FILES" \
             -v "$PWD:/src:ro" \
             -v "${{ runner.temp }}/ccache-gfx1030:/ccache" \
             ghcr.io/opengfx1030/rocm-base:10.2.0@sha256:23638388adb06e0fd2ab078e6d9d9bb6df0b1bf5c131ab18bb8d1b37d34839c2 \
@@ -209,7 +228,7 @@ jobs:
               trap "chmod -R a+rX /ccache || true" EXIT
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                cmake ninja-build pkg-config gawk libopenblas-dev ccache
+                cmake ninja-build pkg-config gawk libopenblas-dev ccache python3
               export ROCM_PATH=/opt/rocm \
                      HIP_PATH=/opt/rocm \
                      CC=/opt/rocm/lib/llvm/bin/clang \
@@ -223,6 +242,7 @@ jobs:
                      CCACHE_COMPRESSLEVEL=6
               ccache -z
               cmake -S /src -B /build -G Ninja \
+                -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
                 -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG" \
                 -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG" \
                 -DCMAKE_CXX_FLAGS="-include /opt/rocm/include/rocm_smi/kfd_ioctl.h" \
@@ -240,6 +260,10 @@ jobs:
                 -j"$(nproc)"
               ccache -s
               RAD_TEST_CPU_BUDGET_SCALE=5 ctest --test-dir /build -R "^(plugin_symbols|kernel_schema_sync|kernel_table_selftest|plugin_test)$" --no-tests=error --output-on-failure
+              if [[ "$SCA_FILES" != "SKIP" ]]; then
+                # shellcheck disable=SC2086
+                J="$(nproc)" python3 /src/tests/chain_scalar_audit.py /build /build/chain_scalar_audit --target gfx1030 --check $SCA_FILES
+              fi
               /build/bin/radiance --help > /dev/null
             '
 
