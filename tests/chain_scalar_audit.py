@@ -276,7 +276,7 @@ def _zero_step(zeros, s):
     return zeros, False
 
 
-def _confirm_path_sensitive(bs, at, init_k, bad_sites):
+def _confirm_path_sensitive(bs, at, init_k, bad_sites, unreachable_bad):
     """When meet-over-all-paths flags a post-acquire s_load whose base is not proven kernarg,
     re-check reachability distinguishing zero-predicate guard registers (`s_mov 0` +
     `s_and_saveexec_b32 _, sR; s_cbranch_execz`) so LLVM split-tail paths like r2d_chain_done()
@@ -297,7 +297,9 @@ def _confirm_path_sensitive(bs, at, init_k, bad_sites):
     start_state = (0, init_k, frozenset(), False, frozenset())
     seen = {start_state}
     work = [start_state]
-    real_bad = {}
+    # Preserve findings in blocks with no modeled CFG edge (e.g. jump-table targets behind
+    # s_setpc_b64): path-sensitive reachability may only refine reachable blocks.
+    real_bad = dict(unreachable_bad)
     cap = 50000
     while work and len(seen) < cap:
         i, k_f, lanes_f, acq, gzero = work.pop()
@@ -310,10 +312,13 @@ def _confirm_path_sensitive(bs, at, init_k, bad_sites):
             st = step(st, s, tmp_row if (i, insn_i) in bad_sites else None)
             if tmp_row["after"]:
                 real_bad[(i, insn_i)] = s
+            op_s = s.split()[0]
             zeros, ez = _zero_step(zeros, s)
             if ez:
                 exec_zero = True
-            elif s.startswith(("s_mov_b32 exec", "s_or_b32 exec", "s_and_b32 exec", "s_andn2_b32 exec")):
+            elif not op_s.startswith("s_cbranch_exec") and (
+                    "exec" in s or op_s.startswith(("v_cmpx", "s_call", "s_swappc")) or
+                    "_saveexec_" in op_s):
                 exec_zero = False
         nz = frozenset(zeros & guard_regs)
         nk = frozenset(st[0])
@@ -371,7 +376,8 @@ def audit(row, lines, init_k=frozenset({0, 1})):
             if tmp_row["after"]:
                 bad_sites[(i, insn_i)] = s
     if bad_sites and not row["dc"]:
-        bad_sites = _confirm_path_sensitive(bs, at, init_k, bad_sites)
+        unreachable_bad = {site: msg for site, msg in bad_sites.items() if entry[site[0]] is None}
+        bad_sites = _confirm_path_sensitive(bs, at, init_k, bad_sites, unreachable_bad)
     row["after"] = len(bad_sites)
     row["ex"] = list(bad_sites.values())[:2]
 

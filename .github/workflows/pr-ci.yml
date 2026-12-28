@@ -206,8 +206,12 @@ jobs:
           set -euo pipefail
           SCA_FILES=""
           if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
+            git cat-file -e "${BASE_SHA}^{commit}"
+            mapfile -t changed_hdr < <(git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD -- 'libgfx1030/*.h' 'libgfx1030/*.inc')
             mapfile -t changed_hip < <(git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD -- 'libgfx1030/*.hip')
-            if [[ ${#changed_hip[@]} -gt 0 ]]; then
+            if [[ ${#changed_hdr[@]} -gt 0 ]]; then
+              SCA_FILES=""
+            elif [[ ${#changed_hip[@]} -gt 0 ]]; then
               SCA_FILES="--files ${changed_hip[*]}"
             else
               SCA_FILES="SKIP"
