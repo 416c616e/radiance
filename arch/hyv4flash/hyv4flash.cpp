@@ -902,7 +902,7 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
     RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l),
                                   g, l, cvec, m.proj_on, m.tr.h, s.hc, 0, m.tgate_row_gates,
                                   /*allow_hc_fold=*/true));
-    if (cvec && cvec->glp_hook_point == RAD_GLP_HOOK_HC_FOLD &&
+    if (cvec && m.proj_on && cvec->glp_hook_point == RAD_GLP_HOOK_HC_FOLD &&
         HcProject::layer_active(cvec, l) && (!lay.proj.steered() || !lay.attn_proj.steered())) {
         fprintf(stderr, "radiance: hyv4flash: layer %lld failed atomic pairing of fold and "
                         "companion attention writer\n", (long long) l);

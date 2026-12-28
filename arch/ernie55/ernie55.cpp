@@ -386,7 +386,7 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
     RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l), g, l, m.cvec,
                                   m.proj_on, m.h0, kStreams, 0, m.row_gates,
                                   /*allow_hc_fold=*/true));
-    if (m.cvec && m.cvec->glp_hook_point == RAD_GLP_HOOK_HC_FOLD &&
+    if (m.cvec && m.proj_on && m.cvec->glp_hook_point == RAD_GLP_HOOK_HC_FOLD &&
         HcProject::layer_active(m.cvec, l) && (!lay.proj.steered() || !lay.attn_proj.steered())) {
         fprintf(stderr, "radiance: ernie55: layer %d failed atomic pairing of fold and companion "
                         "attention writer\n", l);
@@ -900,8 +900,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.cvec && m.cvec->glp_hook_point == RAD_GLP_HOOK_HC_FOLD && m.proj_on &&
         (m.draft || m.draft_calib)) {
         fprintf(stderr, "radiance: ernie55: a GLP hc_fold_pre_engram control vector is not served "
-                        "beside the DSpark drafter, whose stages it does not fold; set "
-                        "num-speculative-tokens: 0\n");
+                        "beside the DSpark drafter, whose stages it does not fold; %s\n",
+                m.draft ? "set num-speculative-tokens: 0"
+                        : "lower calib-layer-hi to exclude the drafter layers");
         return RAD_E_UNSUPPORTED;
     }
     RAD_ARCH_TRY(block_wires(b, m));
