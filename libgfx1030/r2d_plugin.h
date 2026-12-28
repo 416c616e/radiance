@@ -623,6 +623,8 @@ int  r2d_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int  r2d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int  r2d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
+int  r2d_rad_ar_rmsnorm_post_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_hc_write(const RadArgs*, RadStream);
 /* ar_hc_write at three and four ranks, exact wire only, on an instance of the wide family keyed by
  * its own M bound. */
@@ -665,6 +667,7 @@ int r2d_rad_gemm_mxfp4a8_gemv(const RadArgs*, RadStream);
 int r2d_rad_gemm_mxfp4a8_gated(const RadArgs*, RadStream);
 int64_t r2d_rad_gemm_mxfp4a8_gated_scratch(const RadArgs*);
 int r2d_rad_rowtopk         (const RadArgs*, RadStream);
+int r2d_rad_cast_rowtopk    (const RadArgs*, RadStream);
 int64_t r2d_rad_rowtopk_scratch(const RadArgs*);
 int r2d_rad_rowtopk_merge   (const RadArgs*, RadStream);
 int r2d_rad_logit_rerank    (const RadArgs*, RadStream);
@@ -967,6 +970,8 @@ int r2d_rad_moe_scatter_inv(const RadArgs*, RadStream);
 int r2d_shape_moe_scatter_inv(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_moe_gather_inv(const RadArgs*, RadStream);
 int r2d_shape_moe_gather_inv(const RadParam*, int, int, RadOpdDesc*);
+int r2d_rad_moe_gather_inv_had_quant_i8g(const RadArgs*, RadStream);
+int r2d_shape_moe_gather_inv_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
 int r2d_shape_router_sigmoid_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_gelu_mul        (const RadArgs*, RadStream);
 /* -- the vision tower's ops (r2d_vit_bf16.hip) -- */
@@ -1036,6 +1041,7 @@ int r2d_shape_ar_reduce_scatter    (const RadParam*, int, int operand, RadOpdDes
 int r2d_shape_ar_ln_had_quant_i8   (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_rmsnorm_quant_fp8 (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_ar_rmsnorm_post_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_hc_write          (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_gather_hc_write   (const RadParam*, int, int operand, RadOpdDesc*);
 

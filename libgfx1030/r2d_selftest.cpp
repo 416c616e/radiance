@@ -46634,13 +46634,15 @@ static void device_phase(const Plugin& pl) {
     }
     if (sel("moe_gather_inv_strip_bf16")) test_moe_gather_inv_strip(pl);
     if (sel("moe_gather_inv_had_quant_i8g")) {
-        const RadKernelInfo* rf = find(pl, "moe_gather_inv_had_quant_i8g");
+        const RadKernelInfo* rf128 = find(pl, "moe_gather_inv_had_quant_i8g");
+        const RadKernelInfo* rf256 = find(pl, "moe_gather_inv_had_quant_i8g_256");
         const RadKernelInfo* rg = find(pl, "moe_gather_inv_bf16");
         const RadKernelInfo* rq = find(pl, "had_quant_act_i8g");
-        if (!rf || !rg || !rq) {
+        if (!rf128 || !rf256 || !rg || !rq) {
             ok("moe_gather_inv_had_quant_i8g", false, "row absent");
         } else {
             for (const int64_t grp : { (int64_t)128, (int64_t)256 }) {
+                const RadKernelInfo* rf = (grp == 256) ? rf256 : rf128;
                 for (const int wf32 : { 0, 1 }) {
                     for (const int shared : { 0, 1 }) {
                         const int64_t M = 8, n = 1024, top_k = 8, Ttot = M * top_k;

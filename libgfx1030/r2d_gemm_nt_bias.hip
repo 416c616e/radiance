@@ -234,7 +234,7 @@ void r2d_gemm_nt_bias_decode_kernel(
   if (niter > 0) wv0 = __builtin_nontemporal_load((nb_g4u)(wn + k_off));
   else if (rem > 0 && k_off < rem) wv0 = __builtin_nontemporal_load((nb_g4u)(wn + k_off));
 
-  if constexpr (CH::on) r2d_chain_wait_vec();
+  if constexpr (CH::on) r2d_chain_wait();
 
   auto dot_vec8_g = [&](const r2d_u32x4& wv, int k) {
     const nb_bf162* wp = (const nb_bf162*)&wv;

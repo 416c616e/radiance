@@ -649,7 +649,7 @@ __global__ __launch_bounds__(kQThreads) void kv_expand_gate_quant(
  * 16 waves/block (512 threads = 1 WGP / 2 CUs). Each wave computes QG/16 output columns (8 for
  * QG=128, 16 for QG=256) using the exact BF16->FP32 FMA order of kv_expand_gemv_kernel, holds
  * RT (1..4) rows of K=512 x in registers across all columns, double-buffers kv_b with col 0
- * prefetched before r2d_chain_wait_vec(), stages [RT][QG] gated bf16 in <=2 KiB LDS, then
+ * prefetched before r2d_chain_wait(), stages [RT][QG] gated bf16 in <=2 KiB LDS, then
  * runs in-register r2d_fwht_wave<128> + symmetric i8 quant (one wave per row).
  * Zero ds_bpermute_b32, zero flat_load, PRIV=0, bit-identical to kv_expand_gemv + had_quant_i8g. */
 template <int RT, int QG, typename CH, int NW = 16, bool NT = false>
@@ -673,11 +673,11 @@ __global__ __launch_bounds__(NW * 32) void kv_expand_gate_quant_gemv_kernel(
     };
 
     const uint16_t* const wh = w + ((long)head * kRows + kKd + o_base) * m.wp;
-    /* Prefetch column 0 of static kv_b before r2d_chain_wait_vec(). */
+    /* Prefetch column 0 of static kv_b before r2d_chain_wait(). */
     r2d_u32x4 w0 = ldW(wh + lane * 8);
     r2d_u32x4 w1 = ldW(wh + 256 + lane * 8);
 
-    if constexpr (CH::on) r2d_chain_wait_vec();
+    if constexpr (CH::on) r2d_chain_wait();
 
     const uint16_t* const xh = x + (long)head * kLatent;
     r2d_u32x4 x0[RT], x1[RT];
@@ -992,7 +992,7 @@ __global__ __launch_bounds__(BM * 4) void kv_absorb_tiled_fdot2_kernel(
 /* Zero-LDS streaming GEMV for mode=expand / mla_expand_gate (M <= 16, aligned):
  * 8 waves/block (256 threads), 1 output column per wave (o = blockIdx.x * 8 + wave).
  * Each column of kv_b is K = 512 contiguous bf16 = just TWO 16-byte uint4 loads per lane!
- * When chained (CH::on), 100% of kv_b (w0, w1) is prefetched into VGPRs BEFORE r2d_chain_wait_vec(),
+ * When chained (CH::on), 100% of kv_b (w0, w1) is prefetched into VGPRs BEFORE r2d_chain_wait(),
  * overlapping the entire 4 MiB weight read with the preceding attention kernel's tail. */
 template <int MT, bool GATE, typename CH>
 __global__ __launch_bounds__(256) void kv_expand_gemv_kernel(
@@ -1012,7 +1012,7 @@ __global__ __launch_bounds__(256) void kv_expand_gemv_kernel(
     const r2d_u32x4 w0 = *(g_u4)(wo + lane * 8);
     const r2d_u32x4 w1 = *(g_u4)(wo + 256 + lane * 8);
 
-    if constexpr (CH::on) r2d_chain_wait_vec();
+    if constexpr (CH::on) r2d_chain_wait();
 
     const kv_bf162* const wp0 = (const kv_bf162*)&w0;
     const kv_bf162* const wp1 = (const kv_bf162*)&w1;

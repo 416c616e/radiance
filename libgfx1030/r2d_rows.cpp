@@ -1483,15 +1483,15 @@ static const RadConstraint cMoeGather[] = {
 static const RadConstraint cMoeGatherStrip[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_GE("col_n", 1), C_IN("dtype", "bf16"),
 };
-extern "C" int r2d_rad_moe_gather_inv_had_quant_i8g(const RadArgs*, RadStream);
-extern "C" int r2d_shape_moe_gather_inv_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
 static const RadConstraint cMoeGatherQuantI8g[] = {
-    C_GE("M", 1), C_DIV("n", 128), C_GE("top_k", 1), C_IN("group", "128 256"), C_IN("dtype", "bf16"),
+    C_GE("M", 1), C_DIV("n", 128), C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMoeGatherQuantI8g256[] = {
+    C_GE("M", 1), C_DIV("n", 256), C_GE("top_k", 1), C_EQ("group", 256), C_IN("dtype", "bf16"),
 };
 
 /* R <= 32 is stage 2's PT (R2D_TOPK_PT2): a lane holds the whole answer, so no distribution of the
  * candidates over lanes can lose one. The merge and the rerank share the limit. */
-extern "C" int r2d_rad_cast_rowtopk(const RadArgs*, RadStream);
 
 static const RadConstraint cRowTopK[] = {
     C_DIV("N", 8), C_GE("M", 1), C_GE("R", 1), C_LE("R", 32), C_IN("dtype", "bf16"),
@@ -1713,10 +1713,6 @@ static const RadConstraint cRmsNormHadQuantI8g[] = {
 static const RadConstraint cRmsNormPostI8g[] = {
     C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
 };
-extern "C" int r2d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
-extern "C" int r2d_rad_ar_rmsnorm_post_had_quant_i8g_4rank(const RadArgs*, RadStream);
-extern "C" int r2d_shape_ar_rmsnorm_post_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
-
 static const RadConstraint cArRmsNormHadQuantI8g[] = {
     C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2),
@@ -6249,7 +6245,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 
 { "moe_gemm_iqr_gated", "moe_gemm_q_iqr_gated", "moe",
   "M<=8 fused routed gate_up (IQR computed trellis, 2 classes) + optional clamped SiLU*up + FWHT-128 + per-128 int8 quant",
-  "M<=8 (M<=8 when n_expert>=256, else M=1), parts=2, fc_max % 128 == 0, at most 512 experts, computed trellis kRowF32",
+  "M<=8, parts=2, fc_max % 128 == 0, at most 512 experts, computed trellis kRowF32",
   "as moe_gemm_iqr, writing rotated int8 codes and per-128 f32 scales directly",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cMoeGemmIqrGated), NOTUNE,
@@ -6327,11 +6323,20 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_shape_moe_gather_inv },
 
 { "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g", "moe",
-  "fused moe_gather_inv + FWHT-128 + per-(128/256) int8 quantisation (byte-identical to unfused pair)",
-  "any M, n divisible by group in {128, 256}, bf16 inputs",
+  "fused moe_gather_inv + FWHT-128 + per-128 int8 quantisation (byte-identical to unfused pair)",
+  "any M, n divisible by 128, group 128, bf16 inputs",
   "writes rotated i8 codes + f32 scales directly (optional bf16 y)",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cMoeGatherQuantI8g), NOTUNE,
+  nullptr, nullptr, r2d_rad_moe_gather_inv_had_quant_i8g, nullptr, nullptr, nullptr,
+  r2d_shape_moe_gather_inv_had_quant_i8g },
+
+{ "moe_gather_inv_had_quant_i8g_256", "moe_gather_inv_had_quant_i8g", "moe",
+  "fused moe_gather_inv + FWHT-128 + per-256 int8 quantisation (byte-identical to unfused pair)",
+  "any M, n divisible by 256, group 256, bf16 inputs",
+  "writes rotated i8 codes + f32 scales directly (optional bf16 y)",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMoeGatherQuantI8g256), NOTUNE,
   nullptr, nullptr, r2d_rad_moe_gather_inv_had_quant_i8g, nullptr, nullptr, nullptr,
   r2d_shape_moe_gather_inv_had_quant_i8g },
 
@@ -7937,7 +7942,7 @@ extern "C" int rad_kernel_chain(int i) {
         "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
         "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16",
         "engram_gate_bf16", "engram_gate_ihc_attn_bf16",
-        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_post_had_quant_i8g_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "gemm_bf16_nt_bias_tiled"
+        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_post_had_quant_i8g_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g_256", "gemm_bf16_nt_bias_tiled"
     };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;
