@@ -450,7 +450,7 @@ extern "C" int r2d_shape_hc_token_gate_eval(const RadParam* p, int n_p, int oper
 }
 extern "C" int r2d_shape_hc_token_gate_pid(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), ng = pi(p, n_p, "n_gates");
-    const int64_t ms = pi(p, n_p, "max_slots"), ph = pi(p, n_p, "pid_hist", 65);
+    const int64_t ms = pi(p, n_p, "max_slots"), ph = pi(p, n_p, "pid_hist", RAD_CONTROL_VECTOR_PID_HIST);
     if (M <= 0 || ng <= 0 || ms <= 0 || ph <= 0) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = {
         opd((uint32_t)RAD_F32, M, ng),
