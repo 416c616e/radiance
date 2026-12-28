@@ -480,7 +480,8 @@ struct Engram {
             return RAD_OK;
         const bool has_post = !hc_attn.head && post != 0;
         const int64_t rows = has_post ? 2 * s.hc : s.hc;
-        const bool qc = pair && pair->q8 && pair->s8 && (E % 128) == 0 && pair->g8 == 128;
+        const bool qc = pair && pair->q8 && pair->s8 &&
+                        (pair->g8 == 128 || pair->g8 == 256) && (E % pair->g8) == 0;
         std::vector<RadParam> ps = {
             RAD_RANGE("M", 1, T), RAD_INT("n", E), RAD_INT("hc", s.hc),
             RAD_INT("rows", rows), RAD_F64("engram_eps", engram_eps()),
@@ -488,7 +489,7 @@ struct Engram {
         };
         if (has_post) ps.push_back(RAD_F64("post_mag", s.hc_mag));
         ps.push_back(RAD_STR("dtype", "bf16"));
-        if (qc) ps.push_back(RAD_INT("group", 128));
+        if (qc) ps.push_back(RAD_INT("group", pair->g8));
         const rad_weight ws[8] = {
             key_g, query_g, val_g, branch, hc_attn.fn, hc_attn.scale, hc_attn.base, w_next
         };
@@ -515,7 +516,7 @@ struct Engram {
         if (qc) {
             attn_codes.q8 = pair->q8;
             attn_codes.s8 = pair->s8;
-            attn_codes.g8 = 128;
+            attn_codes.g8 = pair->g8;
             attn_codes.q8_fed = attn_codes.q8_rot = true;
         }
         return RAD_OK;
