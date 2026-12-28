@@ -1328,6 +1328,21 @@ static int ar_rmsnorm_had_quant_i8g_4rank_launch(
     int nb = nblocks < 1 ? 1 : nblocks;
     if (nb > M) nb = M;
     if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
+    try {
+        const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
+        const bool shared_mb = (pf[0] == my_flags);
+        const long flag_bytes = (long)nb * WS * (shared_mb ? 64L : (long)sizeof(unsigned int));
+        r2d_ar_check_extent(my_scratch, slot_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "my_scratch");
+        r2d_ar_check_extent(my_flags, flag_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "my_flags");
+        r2d_ar_check_extent(seq_ctrs, 2L * R2D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                            "ar_rmsnorm_had_quant_i8g_4rank", "seq_ctrs");
+        for (int i = 0; i < NPEERS; ++i) {
+            r2d_ar_check_extent(ps[i], slot_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "peer scratch");
+            r2d_ar_check_extent(pf[i], flag_bytes, "ar_rmsnorm_had_quant_i8g_4rank", "peer flags");
+        }
+    } catch (...) {
+        return -8;
+    }
 
     const int thr = r2d_act_threads(M, n);
     if (thr != 256 && thr != 512 && thr != 1024) return -6;

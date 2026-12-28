@@ -2081,7 +2081,9 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     if (a_ld < 0 || M <= 0) return R2D_NO(RAD_E_STRIDE);
     const long long as_ld = r2d_rows_pitch(As, K / a_group, &Ms);
     if (as_ld < 0 || Ms < M) return R2D_NO(RAD_E_STRIDE);
-    if (r2d_numel(sorted) < T || r2d_numel(off) < n_expert + 1) return R2D_NO(RAD_E_SHAPE);
+    if (r2d_numel(sorted) < T || r2d_numel(off) < n_expert + 1 || !r2d_contig(sorted) ||
+        !r2d_contig(off))
+        return R2D_NO(RAD_E_SHAPE);
     const char* ord = r2d_gets(a, "a_order");
     const bool a_sorted = ord && !std::strcmp(ord, "sorted");
     if (ord && !a_sorted && std::strcmp(ord, "token")) return R2D_NO(RAD_E_UNSUPPORTED);
@@ -2440,6 +2442,9 @@ int moe_iqr_gated_launch(const RadArgs* a, RadStream stream, int ncls) {
         return R2D_NO(RAD_E_UNSUPPORTED);
     const bool a_sorted = ord && !std::strcmp(ord, "sorted");
     const long long max_m = (ncls == 2) ? 8LL : 1LL;
+    if (r2d_numel(sorted) < T || r2d_numel(off) < n_expert + 1 || !r2d_contig(sorted) ||
+        !r2d_contig(off))
+        return R2D_NO(RAD_E_SHAPE);
     if (q_ld < 0 || s_ld < 0 || a_ld < 0 || as_ld < 0 || T <= 0 || Ts < T || M < 1 || Ms < M)
         return R2D_NO(RAD_E_SHAPE);
     if (a_sorted ? (M < T) : (M > max_m || T > M * top_k))

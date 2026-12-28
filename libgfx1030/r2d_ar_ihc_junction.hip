@@ -330,9 +330,9 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_split_kernel(
     const int wpr = (int)(r.n >> 3);
     const int rk0 = row * wpr;
     int4* const a4 = (int4*)a;
-    unsigned int* const folded_p = &jsplit->folded[0][row];
-    unsigned int* const arrive_p = &jsplit->arrive[0][row];
-    float* const part_p = &jsplit->part[0][row][0][0];
+    unsigned int* const folded_p = &jsplit->folded[row];
+    unsigned int* const arrive_p = &jsplit->arrive[row];
+    float* const part_p = &jsplit->part[row][0][0];
 
     if (sub == 0) {
         R2dArWidePeers<int4, NPEERS> peers;

@@ -15,8 +15,9 @@
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include "r4d_args.h"
 #include "r4d_common.h"
-#include "r4d_q8.h"   // q8_row_had_i8g: the next norm's rotated int8 codes
+#include "r4d_q8.h"   // q8_row_had_i8g / q8_row_had_i8g_256: the next norm's rotated int8 codes
 
 namespace r4d_ihc {
 
@@ -244,7 +245,7 @@ struct JuncRow {
     uint64_t cqp, csp;        // the row pitches of cq and cs
     uint32_t n;
     float eps, ieps, heps, pmag, wadd, mult;
-    uint32_t cgroup = 128u;
+    uint32_t cgroup = (uint32_t)R4D_I8_GROUP;
 };
 static_assert(sizeof(JuncRow) == 15 * 8 + 8 * 4, "JuncRow carries no padding");
 
@@ -303,12 +304,14 @@ __device__ __forceinline__ void junction_tail(JuncLds<HC, POST>& L, uint16_t* yb
         *(uint4*)(r.xnr + 8u * q) = w;
         if (r.cq) *(uint4*)(ybuf + 8u * q) = w;   // each thread its own words, read before
     });
-    // had_quant_act_i8g's codes over the bf16 row just stored (q8_row_had_i8g, a wave a
-    // 128-column group), so the consumers of xn read them and no quantiser follows.
+    // had_quant_act_i8g's codes over the bf16 row just stored (q8_row_had_i8g for 128-column
+    // groups, q8_row_had_i8g_256 for 256-column IQ8R wide groups), so the consumers of xn read
+    // them and no quantiser follows.
     if (r.cq) {
         __syncthreads();
-        if (r.cgroup == 256u) q8_row_had_i8g_256<kThreads>(ybuf, r.cq, r.cs, n);
-        else q8_row_had_i8g<kThreads>(ybuf, r.cq, r.cs, n);
+        if (r.cgroup == R4D_I8_GROUP_WIDE) q8_row_had_i8g_256<kThreads>(ybuf, r.cq, r.cs, n);
+        else if (r.cgroup == R4D_I8_GROUP) q8_row_had_i8g<kThreads>(ybuf, r.cq, r.cs, n);
+        else __builtin_trap();
     }
 }
 

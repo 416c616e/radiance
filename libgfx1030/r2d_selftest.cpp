@@ -46081,6 +46081,100 @@ static void device_phase(const Plugin& pl) {
         rowtopk_shard_case(pl);
     }
 
+    if (sel("cast_rowtopk_f32")) {
+        const RadKernelInfo* rc = find(pl, "cast_rowtopk_f32");
+        const RadKernelInfo* rr = find(pl, "rowtopk_bf16");
+        if (!rc || !rr) {
+            ok("cast_rowtopk_f32", false, "row absent");
+        } else {
+            const int64_t Mr = 16, Nr = 4096, R = 8;
+            std::vector<float> hx((size_t)(Mr * Nr));
+            std::vector<uint16_t> hxb((size_t)(Mr * Nr));
+            std::vector<int32_t> io((size_t)(Mr * R));
+            std::vector<float> vo((size_t)(Mr * R));
+            for (int64_t m = 0; m < Mr; ++m) {
+                std::vector<std::pair<float, int32_t>> row_vals((size_t)Nr);
+                for (int64_t c = 0; c < Nr; ++c) {
+                    const float base = (float)((m * 37 + c * 13) % 97) - 48.0f;
+                    const float frac = (float)((c * 17 + m * 5) % 1024) * 3e-4f;
+                    const float v = (c % 29 == 0) ? base : (base + frac);
+                    const uint16_t b = h_to_bf16(v);
+                    const uint32_t u = (uint32_t)b << 16;
+                    float rv = 0.0f;
+                    std::memcpy(&rv, &u, sizeof(float));
+                    hx[(size_t)(m * Nr + c)] = v;
+                    hxb[(size_t)(m * Nr + c)] = b;
+                    row_vals[(size_t)c] = { rv, (int32_t)c };
+                }
+                std::partial_sort(row_vals.begin(), row_vals.begin() + R, row_vals.end(),
+                                  [](const auto& a, const auto& b) {
+                                      return a.first != b.first ? a.first > b.first
+                                                                : a.second < b.second;
+                                  });
+                for (int64_t k = 0; k < R; ++k) {
+                    vo[(size_t)(m * R + k)] = row_vals[(size_t)k].first;
+                    io[(size_t)(m * R + k)] = row_vals[(size_t)k].second;
+                }
+            }
+            void* dxf = dalloc(hx.size() * sizeof(float));
+            void* dxb = dalloc(hxb.size() * sizeof(uint16_t));
+            void* dic = dalloc((size_t)(Mr * R) * sizeof(int32_t));
+            void* dvc = dalloc((size_t)(Mr * R) * sizeof(float));
+            void* dir = dalloc((size_t)(Mr * R) * sizeof(int32_t));
+            void* dvr = dalloc((size_t)(Mr * R) * sizeof(float));
+            st_memcpy(dxf, hx.data(), hx.size() * sizeof(float), hipMemcpyHostToDevice);
+            st_memcpy(dxb, hxb.data(), hxb.size() * sizeof(uint16_t), hipMemcpyHostToDevice);
+
+            std::vector<RadTensor> tc = {
+                T(dxf, RAD_F32, { Mr, Nr }),
+                T(dic, RAD_I32, { Mr, R }),
+                T(dvc, RAD_F32, { Mr, R }),
+            };
+            std::vector<RadParam> pc = {
+                PI("M", Mr), PI("N", Nr), PI("R", R), PS("dtype", "f32"),
+            };
+            run_case(rc, tc, pc);
+
+            std::vector<RadTensor> tr = {
+                T(dxb, RAD_BF16, { Mr, Nr }),
+                T(dir, RAD_I32, { Mr, R }),
+                T(dvr, RAD_F32, { Mr, R }),
+            };
+            std::vector<RadParam> pr = {
+                PI("M", Mr), PI("N", Nr), PI("R", R), PS("dtype", "bf16"),
+            };
+            run_case(rr, tr, pr);
+
+            std::vector<int32_t> ic((size_t)(Mr * R)), ir((size_t)(Mr * R));
+            std::vector<float> vc((size_t)(Mr * R)), vr((size_t)(Mr * R));
+            st_memcpy(ic.data(), dic, ic.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
+            st_memcpy(vc.data(), dvc, vc.size() * sizeof(float), hipMemcpyDeviceToHost);
+            st_memcpy(ir.data(), dir, ir.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
+            st_memcpy(vr.data(), dvr, vr.size() * sizeof(float), hipMemcpyDeviceToHost);
+            const bool cast_ok =
+                std::memcmp(ic.data(), io.data(), ic.size() * sizeof(int32_t)) == 0 &&
+                std::memcmp(vc.data(), vo.data(), vc.size() * sizeof(float)) == 0;
+            const bool ref_ok =
+                std::memcmp(ir.data(), io.data(), ir.size() * sizeof(int32_t)) == 0 &&
+                std::memcmp(vr.data(), vo.data(), vr.size() * sizeof(float)) == 0;
+            std::string why;
+            if (!cast_ok || !ref_ok) {
+                for (size_t k = 0; k < io.size(); ++k) {
+                    if (ic[k] != io[k] || std::memcmp(&vc[k], &vo[k], sizeof(float)) != 0 ||
+                        ir[k] != io[k] || std::memcmp(&vr[k], &vo[k], sizeof(float)) != 0) {
+                        why = fmt("idx %zu: cast (%d, %.6g) ref (%d, %.6g) oracle (%d, %.6g)",
+                                  k, ic[k], (double)vc[k], ir[k], (double)vr[k],
+                                  io[k], (double)vo[k]);
+                        break;
+                    }
+                }
+            }
+            ok("cast_rowtopk_f32 and rowtopk_bf16 match host bf16-round top-R oracle",
+               cast_ok && ref_ok, why);
+            dfree_all();
+        }
+    }
+
     /* dequant_w4_bf16's case is the w4 round trip, named for the row so the coverage check sees
      * it. */
     if (sel("dequant_w4_bf16")) {
@@ -46883,16 +46977,18 @@ static void device_phase(const Plugin& pl) {
         moefuse_gather_tp8_qfn(pl);
     }
     if (sel("moe_gather_inv_strip_bf16")) test_moe_gather_inv_strip(pl);
-    if (sel("moe_gather_inv_had_quant_i8g")) {
+    if (sel("moe_gather_inv_had_quant_i8g") || sel("moe_gather_inv_had_quant_i8g_256")) {
         const RadKernelInfo* rf128 = find(pl, "moe_gather_inv_had_quant_i8g");
         const RadKernelInfo* rf256 = find(pl, "moe_gather_inv_had_quant_i8g_256");
         const RadKernelInfo* rg = find(pl, "moe_gather_inv_bf16");
-        const RadKernelInfo* rq = find(pl, "had_quant_act_i8g");
-        if (!rf128 || !rf256 || !rg || !rq) {
+        const RadKernelInfo* rq128 = find(pl, "had_quant_act_i8g");
+        const RadKernelInfo* rq256 = find(pl, "had_quant_act_iq8r");
+        if (!rf128 || !rf256 || !rg || !rq128 || !rq256) {
             ok("moe_gather_inv_had_quant_i8g", false, "row absent");
         } else {
             for (const int64_t grp : { (int64_t)128, (int64_t)256 }) {
                 const RadKernelInfo* rf = (grp == 256) ? rf256 : rf128;
+                const RadKernelInfo* rq = (grp == 256) ? rq256 : rq128;
                 for (const int wf32 : { 0, 1 }) {
                     for (const int shared : { 0, 1 }) {
                         const int64_t M = 8, n = 1024, top_k = 8, Ttot = M * top_k;

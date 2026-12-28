@@ -1397,7 +1397,7 @@ static int launch_4rank_exact_twoshot(const RadArgs* a, const ArCall& c, RadStre
             int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? c.nblocks : 48);
             if (nb < 1) nb = 1;
             if (nb > sh) nb = (int)sh;
-            if (nb > 64) nb = 64;
+            if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
             R2D_TRY("ar_twoshot_4rank_exact_coarse",
                 r2d_ar_twoshot_4rank_exact_coarse(
                     in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
@@ -1748,7 +1748,7 @@ extern "C" int r2d_rad_ar_twoshot_4rank_ti8(const RadArgs* a, RadStream s) {
         int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? c.nblocks : 32);
         if (nb < 1) nb = 1;
         if (nb > sg) nb = (int)sg;
-        if (nb > 64) nb = 64;
+        if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
         R2D_TRY("ar_twoshot_4rank_ti8_coarse",
             r2d_ar_twoshot_4rank_ti8_coarse(
                 in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
@@ -2094,7 +2094,7 @@ static int rad_ar_rmsnorm_had_quant_i8g_4rank_impl(const RadArgs* a, RadStream s
     r2d_cfg_ar(a, &cfgv);
     int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
     if (nb > (int)M) nb = (int)M;
-    if (nb > 64) nb = 64;
+    if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
     if (nb > in->max_blocks) nb = in->max_blocks;
     if (nb < 1) nb = 1;
 

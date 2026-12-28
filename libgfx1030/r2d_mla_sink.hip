@@ -1856,15 +1856,20 @@ int sink_body(const RadArgs* a, RadStream stream) {
 #define SINK_EMIT(HG, WD, K8) (kb == 1 ? SINK_EMIT2(HG, WD, K8, 1) : SINK_EMIT2(HG, WD, K8, 2))
     int rc;
     if constexpr (!SEL) {
-        if (window > 0 && !kv8 && wide && !fused && splits == 1 && !last_reduce && !chain &&
-            rows >= 16 && heads <= 16) {
+        if (!stable && window > 0 && !kv8 && wide && !fused && splits == 1 && !last_reduce &&
+            !chain && rows >= 16 && heads <= 16) {
             return R2D_EMIT(stream, mla_sink_rows_4row_win,
                             dim3((unsigned)((rows + 3) / 4), 1u, 1u), dim3(512), 0,
                             qp, rp, kp, bp, up, cp, sp, op, m);
         }
     }
-    const bool hgb_pinned = !form && r2d_geti_or(a, "hg", 0) != 0;
-    if (form == 0 && !hgb_pinned && wide && !last_reduce && (heads % 8 == 0) && heads <= 16) {
+    /* Direct v_dot2_f32_f16 path for wide 8/16-head shapes: selected solely by operand/op shape
+     * (wide && !last_reduce && heads % 8 == 0 && heads <= 16), independent of M, chain, splits,
+     * fused, form (for bf16, form == 3 sets wide = false; for kv_dtype i8 there is no narrow path
+     * so wide is always true), and hg (only hg=1 is valid for heads <= 16). Because the 4-row
+     * sliding-window prefill fast path above is gated on !stable, every stable == 1 verify/decode
+     * shape routes uniformly here and produces identical bits. */
+    if (wide && !last_reduce && (heads % 8 == 0) && heads <= 16) {
 #define FDOT2_EMIT2(K8, FU)                                                                        \
     (chain ? R2D_EMIT(stream, (mla_sink_fdot2_h8_kernel<K8, SEL, FU, r4dchain>),                   \
                       dim3((unsigned)rows, (unsigned)(heads / 8), (unsigned)splits), dim3(128), 0, \

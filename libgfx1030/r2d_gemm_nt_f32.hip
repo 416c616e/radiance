@@ -132,8 +132,8 @@ gemm_nt_f32_tiled_kernel(const uint16_t* __restrict__ x,
                          float* __restrict__ y,
                          int M, int N, int K,
                          long ldx, long ldw, long ldy) {
-    __shared__ float sx[16][64];
-    __shared__ float sw[16][64];
+    __shared__ __align__(16) float sx[16][64];
+    __shared__ __align__(16) float sw[16][64];
 
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;

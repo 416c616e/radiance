@@ -1,6 +1,7 @@
 // r4d_q8.h -- the 8-bit activation codes the trunk GEMMs read, written by every quantising producer:
-// E4M3 (dtype fp8a8) or int8 (gemm_i8a8_*). One scale per (row, 128 columns); only the largest
-// code and the conversion differ.
+// E4M3 (dtype fp8a8) or int8 (gemm_i8a8_*). One scale per (row, 128 columns), or per (row, 256
+// columns) in q8_row_had_i8g_256 for IQ8R wide activations; only the largest code and conversion
+// differ.
 //
 // E4M3: scale `amax * (1 / 448)`, clamp to +-448, two packed conversions. The clamp is required:
 // v_cvt_pk_fp8_f32 returns NaN for out-of-range input instead of saturating, and
@@ -11,6 +12,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include "r4d_args.h"     // R4D_I8_GROUP / R4D_I8_GROUP_WIDE
 #include "r4d_common.h"   // r4d_wave_max, for q8_row_i8g
 #include "r4d_fwht.h"     // the rotation q8_row_had_i8g puts before the absmax
 
@@ -89,21 +91,30 @@ __device__ __forceinline__ void q8_row_had_i8g(const uint16_t* row, signed char*
     }
 }
 
+// q8_row_had_i8g for R4D_I8_GROUP_WIDE-column IQ8R wide groups (`n % R4D_I8_GROUP_WIDE == 0`):
+// two independent R4D_I8_GROUP-wide FWHTs (r4d_fwht_wave<R4D_I8_GROUP>) over consecutive halves of
+// the wide group whose rotated outputs share a single absmax and scale, matching
+// had_quant_act_i8g's `wide` form. Codes row-major into `q`, the `n / R4D_I8_GROUP_WIDE` scales
+// into `s`. The caller publishes `row` behind a barrier first.
 template <uint32_t THR>
 __device__ __forceinline__ void q8_row_had_i8g_256(const uint16_t* row, signed char* __restrict__ q,
                                                    float* __restrict__ s, uint32_t n) {
+    static_assert(R4D_I8_GROUP_WIDE == 2 * R4D_I8_GROUP,
+                  "q8_row_had_i8g_256 splits each wide group into two R4D_I8_GROUP halves");
+    constexpr uint32_t kG = (uint32_t)R4D_I8_GROUP;
+    constexpr uint32_t kGW = (uint32_t)R4D_I8_GROUP_WIDE;
     const uint32_t lane = threadIdx.x & 31u, wave = threadIdx.x >> 5;
-    for (uint32_t kb = wave; kb < n / 256u; kb += THR / 32u) {
-        const uint32_t c0 = kb * 256u + lane * 4u;
-        const uint32_t c1 = c0 + 128u;
+    for (uint32_t kb = wave; kb < n / kGW; kb += THR / 32u) {
+        const uint32_t c0 = kb * kGW + lane * 4u;
+        const uint32_t c1 = c0 + kG;
         float v0[4], v1[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             v0[j] = __uint_as_float((uint32_t)row[c0 + j] << 16);
             v1[j] = __uint_as_float((uint32_t)row[c1 + j] << 16);
         }
-        r4d_fwht_wave<128>(v0, (int)lane);
-        r4d_fwht_wave<128>(v1, (int)lane);
+        r4d_fwht_wave<R4D_I8_GROUP>(v0, (int)lane);
+        r4d_fwht_wave<R4D_I8_GROUP>(v1, (int)lane);
         float m0 = fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3])));
         float m1 = fmaxf(fmaxf(fabsf(v1[0]), fabsf(v1[1])), fmaxf(fabsf(v1[2]), fabsf(v1[3])));
         const float m = r4d_wave_max(fmaxf(m0, m1));
