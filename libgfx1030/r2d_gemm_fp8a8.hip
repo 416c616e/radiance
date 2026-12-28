@@ -965,13 +965,8 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
 
     typedef __attribute__((address_space(1))) const r2d_u32x4* i8v_gu4;
     auto ld_w = [](const uint8_t* p) -> uint4 {
-        if constexpr (MR >= 5) {
-            const r2d_u32x4 v = __builtin_nontemporal_load((i8v_gu4)p);
-            return make_uint4(v[0], v[1], v[2], v[3]);
-        } else {
-            const r2d_u32x4 v = *(i8v_gu4)p;
-            return make_uint4(v[0], v[1], v[2], v[3]);
-        }
+        const r2d_u32x4 v = __builtin_nontemporal_load((i8v_gu4)p);
+        return make_uint4(v[0], v[1], v[2], v[3]);
     };
     auto ld_a = [](const uint8_t* p) -> uint4 {
         const r2d_u32x4 v = *(i8v_gu4)p;
@@ -1160,9 +1155,11 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
  * that give the card I8V_WAVES waves, at most 16 a tile. */
 static int i8v_sk(int K, int N, int sb) {
     const int tiles = N / 16, nu = K / sb;
-    const int want = I8V_WAVES;
+    /* Large cold weight matrices (>= 4.5 MiB) stream faster from GDDR6 with fewer splits
+     * (longer sequential K walks, less split-K LDS reduction & channel contention). */
+    const int want = ((long long)N * K >= 4500000LL) ? (nu >= 12 ? 256 : 192) : I8V_WAVES;
     int best = 1;
-    if (tiles >= 576) return 1;
+    if (tiles >= want) return 1;
     for (int s = 1; s <= 16 && s <= nu; ++s) {
         if (nu % s) continue;
         best = s;
