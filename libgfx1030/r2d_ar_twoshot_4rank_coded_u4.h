@@ -806,6 +806,302 @@ __global__ void twoshot_4rank_q6_kernel(
   if constexpr (CH::on) r2d_chain_done();
 }
 
+// ---- Q4 (4.25-bit single-uint4 symmetric block-quantized) 4-rank two-shot with HOST_BCAST + shard_w + WRES.
+// 2.85x fewer wire bytes than lossless coded_u4 (512 B single-uint4 payload + 32 B FP16 scales = 544 B
+// per 1,024-elem chunk). Opt-in via RADIANCE_AR4_PREFILL_Q4=1 for prefill >= 256 KiB; decode stays exact.
+struct Q4Enc {
+  unsigned w32;
+  unsigned scale_h;
+};
+
+__device__ __forceinline__ Q4Enc q4_enc_dpp(int4 v, bool valid) {
+  const unsigned d[4] = {(unsigned)v.x, (unsigned)v.y, (unsigned)v.z, (unsigned)v.w};
+  float xf[8];
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float f0 = valid ? __uint_as_float((d[i] & 0xFFFFu) << 16) : 0.0f;
+    const float f1 = valid ? __uint_as_float(d[i] & 0xFFFF0000u) : 0.0f;
+    xf[2 * i]     = f0;
+    xf[2 * i + 1] = f1;
+    amax = fmaxf(amax, fmaxf(fabsf(f0), fabsf(f1)));
+  }
+  amax = fmaxf(amax, __uint_as_float(r2d_xor_lane_u32<1>(__float_as_uint(amax))));
+  amax = fmaxf(amax, __uint_as_float(r2d_xor_lane_u32<2>(__float_as_uint(amax))));
+  amax = fmaxf(amax, __uint_as_float(r2d_xor_lane_u32<4>(__float_as_uint(amax))));
+  const __half sh = __float2half(amax * (1.0f / 7.0f));
+  const float sf = __half2float(sh);
+  const float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+  unsigned w = 0u;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int qi = __float2int_rn(fmaxf(-7.0f, fminf(7.0f, xf[i] * inv))) + 8;
+    w |= ((unsigned)qi & 15u) << (4 * i);
+  }
+  Q4Enc r;
+  r.w32 = w;
+  r.scale_h = (unsigned)__half_as_ushort(sh);
+  return r;
+}
+
+__device__ __forceinline__ void q4_dec_add(unsigned w, float sf, float* acc) {
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    acc[i] += (float)((int)((w >> (4 * i)) & 15u) - 8) * sf;
+}
+
+__device__ __forceinline__ int4 q4_dec_bf16(unsigned w, float sf) {
+  float v[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    v[i] = (float)((int)((w >> (4 * i)) & 15u) - 8) * sf;
+  return pack_bf16_f32(v);
+}
+
+static constexpr int kQ4PayBytes   = kWave * 16; // 512 B (single uint4 per lane)
+static constexpr int kQ4ScaleBytes = 32;         // 16 x fp16
+
+template <bool PIECED, bool HOST_BCAST = false, class CH = R2dUnchained, bool WRES = false>
+__global__ void twoshot_4rank_q4_kernel(
+    const int4* __restrict__ in4, R2dArWidePeers<char, 3> peers, char* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, int4* __restrict__ out4,
+    unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
+    long sc_off_bytes, long b_off_bytes, int rank, int drain, int acq,
+    int pub, long long* gate, unsigned int* gate_ctr, int pieces_arg, Wres4Args wres = {}) {
+  if constexpr (CH::on) r2d_chain_wait();
+  constexpr int WS = 4;
+  constexpr int NPEERS = 3;
+  const int pieces = PIECED ? pieces_arg : 1;
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  const int lane  = tid & (kWave - 1);
+  const int wid   = tid >> 5;
+  const int nwarp = nt >> 5;
+  const int lig   = lane & (kLpg - 1);
+  const int gw    = lane >> 3;
+
+  __shared__ unsigned int s_seq, s_slot;
+  const long long gate_word = r2d_ar_link_word(gate, (unsigned int)tid);
+  r2d_ar_seq_take(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot, (unsigned int)pieces);
+  const unsigned int v0 = 2u * s_seq - 1u;
+  const int parity = (int)s_slot;
+
+  const int sc_max = sh.sc_max;
+  const int cpb = (sc_max + nb - 1) / nb;
+  const int cA = b * cpb;
+  const int cB = (cA + cpb < sc_max) ? (cA + cpb) : sc_max;
+  const int pc = PIECED ? ((cpb + pieces - 1) / pieces) : cpb;
+
+  char* pslot[NPEERS];
+#pragma unroll
+  for (int p = 0; p < NPEERS; ++p)
+    pslot[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes;
+  char* const my_bcast = my_base +
+                         ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes + b_off_bytes;
+
+  const int my_g_len = sh.off[rank + 1] - sh.off[rank];
+  const int my_c_len = (my_g_len + kCg - 1) / kCg;
+  const int4* my_in  = in4  + (size_t)sh.off[rank] * kLpg;
+  int4*       my_out = out4 + (size_t)sh.off[rank] * kLpg;
+
+  R2dArWresCoeff wcoef;
+  if constexpr (WRES) {
+    r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
+                            wres.rbf16, wres.rst, wres.mf, wcoef);
+  }
+  auto wres_store = [&](size_t idx, int4 val) {
+    if constexpr (WRES) {
+      const uint32_t u = (uint32_t)idx;
+      const uint32_t n8 = (uint32_t)wres.n8;
+      uint32_t row = __umulhi(u, wres.inv_n8);
+      if (row * n8 > u) --row;
+      while ((row + 1u) * n8 <= u) ++row;
+      const int col = (int)((u - row * n8) << 3);
+      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, val, wcoef);
+    }
+  };
+
+  auto push1 = [&](int j) {
+    const int pA = PIECED ? (cA + j * pc) : cA;
+    const int pB = PIECED ? (pA + pc < cB ? pA + pc : cB) : cB;
+    for (int i = 0; i < NPEERS; ++i) {
+      const int p = (i + rank) % NPEERS;
+      const int owner = peers.rank[p];
+      const int g_len = sh.off[owner + 1] - sh.off[owner];
+      const int c_len = (g_len + kCg - 1) / kCg;
+      const int cE = pB < c_len ? pB : c_len;
+      if (pA >= cE) continue;
+      const int4* src = in4 + (size_t)sh.off[owner] * kLpg;
+      uint4* dst_lo = (uint4*)pslot[p];
+      ulonglong4* dst_sc = (ulonglong4*)(pslot[p] + sc_off_bytes);
+      for (int c = pA + wid; c < cE; c += nwarp) {
+        auto enc_t = [&](int t, unsigned long long& s64) -> unsigned {
+          const int g = c * kCg + t * kGpw + gw;
+          const bool live = (g < g_len);
+          const int4 v = live
+              ? (WRES ? r2d_ar_wres_u_word(in4, wres.u2_4, (int)((size_t)(sh.off[owner] + g) * kLpg + lig))
+                      : src[(size_t)g * kLpg + lig])
+              : make_int4(0, 0, 0, 0);
+          Q4Enc e = q4_enc_dpp(v, live);
+          s64 = pack_wave_scales_q6(e.scale_h);
+          return e.w32;
+        };
+        unsigned long long s0, s1, s2, s3;
+        const unsigned w0 = enc_t(0, s0);
+        const unsigned w1 = enc_t(1, s1);
+        const unsigned w2 = enc_t(2, s2);
+        const unsigned w3 = enc_t(3, s3);
+        dst_lo[(long)c * kWave + lane] = make_uint4(w0, w1, w2, w3);
+        if (lane == 0) dst_sc[c] = make_ulonglong4(s0, s1, s2, s3);
+      }
+    }
+  };
+
+  auto reduce2 = [&](int j) {
+    const int pA = PIECED ? (cA + j * pc) : cA;
+    const int pB = PIECED ? (pA + pc < cB ? pA + pc : cB) : cB;
+    const int cE = pB < my_c_len ? pB : my_c_len;
+    if (pA >= cE) return;
+    const uint4*      peer_lo[WS];
+    const ulonglong4* peer_sc[WS];
+#pragma unroll
+    for (int r = 0; r < WS; ++r) {
+      const char* base = my_base + ((size_t)parity * WS + r) * (size_t)slot_stride_bytes;
+      peer_lo[r] = (const uint4*)base;
+      peer_sc[r] = (const ulonglong4*)(base + sc_off_bytes);
+    }
+    for (int c = pA + wid; c < cE; c += nwarp) {
+      const long cbase = (long)c * kWave + lane;
+      uint4      plo[NPEERS];
+      ulonglong4 psc[NPEERS];
+#pragma unroll
+      for (int p = 0; p < NPEERS; ++p) {
+        const int pr = peers.rank[p];
+        plo[p] = peer_lo[pr][cbase];
+        psc[p] = peer_sc[pr][c];
+      }
+      auto do_t = [&](int t, unsigned long long& s64_out) -> unsigned {
+        const int g = c * kCg + t * kGpw + gw;
+        const bool live = (g < my_g_len);
+        float acc[kEpl];
+#pragma unroll
+        for (int e = 0; e < kEpl; ++e) acc[e] = 0.0f;
+        if (live) {
+#pragma unroll
+          for (int r = 0; r < WS; ++r) {
+            if (r == rank) {
+              const int4 v = WRES ? r2d_ar_wres_u_word(in4, wres.u2_4, (int)((size_t)(sh.off[rank] + g) * kLpg + lig))
+                                  : my_in[(size_t)g * kLpg + lig];
+              unpack_bf16_add(v, acc);
+            } else {
+              const int pi = (r < rank) ? r : (r - 1);
+              const unsigned w32 = (t == 0) ? plo[pi].x : (t == 1) ? plo[pi].y : (t == 2) ? plo[pi].z : plo[pi].w;
+              const unsigned long long sw = (t == 0) ? psc[pi].x : (t == 1) ? psc[pi].y
+                                          : (t == 2) ? psc[pi].z : psc[pi].w;
+              const unsigned short sh_u = (unsigned short)((sw >> (gw * 16)) & 0xFFFFu);
+              q4_dec_add(w32, __half2float(__ushort_as_half(sh_u)), acc);
+            }
+          }
+        }
+        const int4 o = live ? pack_bf16_f32(acc) : make_int4(0, 0, 0, 0);
+        if (live) {
+          if constexpr (WRES) wres_store((size_t)(sh.off[rank] + g) * kLpg + lig, o);
+          else                my_out[(size_t)g * kLpg + lig] = o;
+        }
+        Q4Enc e = q4_enc_dpp(o, live);
+        s64_out = pack_wave_scales_q6(e.scale_h);
+        return e.w32;
+      };
+      unsigned long long s0, s1, s2, s3;
+      const unsigned w0 = do_t(0, s0);
+      const unsigned w1 = do_t(1, s1);
+      const unsigned w2 = do_t(2, s2);
+      const unsigned w3 = do_t(3, s3);
+      const uint4 out_lo = make_uint4(w0, w1, w2, w3);
+      if constexpr (HOST_BCAST) {
+        ((uint4*)my_bcast)[cbase] = out_lo;
+        if (lane == 0) ((ulonglong4*)(my_bcast + sc_off_bytes))[c] = make_ulonglong4(s0, s1, s2, s3);
+      } else {
+#pragma unroll
+        for (int i = 0; i < NPEERS; ++i) {
+          const int p = (i + rank) % NPEERS;
+          ((uint4*)(pslot[p] + b_off_bytes))[cbase] = out_lo;
+          if (lane == 0) ((ulonglong4*)(pslot[p] + b_off_bytes + sc_off_bytes))[c] = make_ulonglong4(s0, s1, s2, s3);
+        }
+      }
+    }
+  };
+
+  auto assemble_range = [&](int pA, int pB) {
+    for (int p = 0; p < NPEERS; ++p) {
+      const int owner = peers.rank[p];
+      const int g_len = sh.off[owner + 1] - sh.off[owner];
+      const int c_len = (g_len + kCg - 1) / kCg;
+      const int cE = pB < c_len ? pB : c_len;
+      if (pA >= cE) continue;
+      const char* baseB = HOST_BCAST
+          ? (peers.scratch[p] + ((size_t)parity * WS + owner) * (size_t)slot_stride_bytes + b_off_bytes)
+          : (my_base + ((size_t)parity * WS + owner) * (size_t)slot_stride_bytes + b_off_bytes);
+      const uint4*      src_lo = (const uint4*)baseB;
+      const ulonglong4* src_sc = (const ulonglong4*)(baseB + sc_off_bytes);
+      int4* dst = out4 + (size_t)sh.off[owner] * kLpg;
+      for (int c = pA + wid; c < cE; c += nwarp) {
+        const uint4      lo = src_lo[(long)c * kWave + lane];
+        const ulonglong4 sc = src_sc[c];
+        auto dec_t = [&](int t, unsigned w32, unsigned long long sw) {
+          const int g = c * kCg + t * kGpw + gw;
+          if (g < g_len) {
+            const unsigned short sh_u = (unsigned short)((sw >> (gw * 16)) & 0xFFFFu);
+            const int4 v = q4_dec_bf16(w32, __half2float(__ushort_as_half(sh_u)));
+            if constexpr (WRES) wres_store((size_t)(sh.off[owner] + g) * kLpg + lig, v);
+            else                dst[(size_t)g * kLpg + lig] = v;
+          }
+        };
+        dec_t(0, lo.x, sc.x);
+        dec_t(1, lo.y, sc.y);
+        dec_t(2, lo.z, sc.z);
+        dec_t(3, lo.w, sc.w);
+      }
+    }
+  };
+
+  push1(0);
+  r2d_ar_handshake<WS>(peers, my_flags, b, rank, v0, drain, acq, pub);
+  for (int j = 0; j < pieces; ++j) {
+    reduce2(j);
+    if (j + 1 < pieces) push1(j + 1);
+    if constexpr (PIECED) {
+      if (j > 0) {
+        r2d_ar_publish<WS>(peers, b, rank, v0 + 1u + (unsigned int)j, drain, pub);
+        const int aA = cA + (j - 1) * pc;
+        const int aB = aA + pc < cB ? aA + pc : cB;
+        assemble_range(aA, aB);
+        r2d_ar_await<WS>(peers, my_flags, b, v0 + 1u + (unsigned int)j, acq);
+      } else {
+        r2d_ar_handshake<WS>(peers, my_flags, b, rank, v0 + 1u + (unsigned int)j, drain, acq, pub);
+      }
+    } else {
+      r2d_ar_handshake<WS>(peers, my_flags, b, rank, v0 + 1u + (unsigned int)j, drain, acq, pub);
+    }
+  }
+  r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+  if constexpr (PIECED) {
+    const int aA = cA + (pieces - 1) * pc;
+    const int aB = aA + pc < cB ? aA + pc : cB;
+    assemble_range(aA, aB);
+  } else {
+    assemble_range(cA, cB);
+  }
+  if constexpr (CH::on) r2d_chain_done();
+}
+
+static inline bool q4_prefill_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("RADIANCE_AR4_PREFILL_Q4");
+    return e && e[0] == '1' && e[1] == '\0';
+  }();
+  return on;
+}
+
 static inline bool q6_prefill_enabled() {
   static const bool on = [] {
     const char* e = std::getenv("RADIANCE_AR4_PREFILL_Q6");
@@ -882,6 +1178,32 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
   }
 
   RadStream st = (RadStream)(uintptr_t)stream_i;
+  if (q4_prefill_enabled() && n_elem >= 131072L) {
+    const long q4_sc_off = (long)sh.sc_max * kQ4PayBytes;
+    const long q4_b_off  = (q4_sc_off + (long)sh.sc_max * kQ4ScaleBytes + 255L) & ~255L;
+    if (2 * q4_b_off <= slot_stride_bytes) {
+#define R2D_Q4_EMIT(PIECED_, HB_, CH_, WR_, NP_)                                                   \
+      R2D_EMIT(st, (twoshot_4rank_q4_kernel<PIECED_, HB_, CH_, WR_>), dim3((unsigned)nb),          \
+               dim3((unsigned)nt), 0, (const int4*)inp, peers, (char*)my_scratch,                  \
+               (unsigned int*)my_flags, (int4*)out, (unsigned int*)seq_ctrs, sh, slot_stride_bytes,\
+               q4_sc_off, q4_b_off, (int)rank, (int)drain, (int)acq, (int)pub,                     \
+               (long long*)gate, (unsigned int*)gate_ctr, (int)(NP_), wres)
+#define R2D_Q4_DISPATCH2(PIECED_, HB_, WR_, NP_)                                                   \
+      (chain ? R2D_Q4_EMIT(PIECED_, HB_, r4dchain, WR_, NP_)                                       \
+             : R2D_Q4_EMIT(PIECED_, HB_, R2dUnchained, WR_, NP_))
+#define R2D_Q4_DISPATCH(PIECED_, HB_, NP_)                                                         \
+      (use_wres ? R2D_Q4_DISPATCH2(PIECED_, HB_, true, NP_)                                        \
+                : R2D_Q4_DISPATCH2(PIECED_, HB_, false, NP_))
+      const int rc = (np > 1)
+          ? (host_bcast ? R2D_Q4_DISPATCH(true, true, np) : R2D_Q4_DISPATCH(true, false, np))
+          : (host_bcast ? R2D_Q4_DISPATCH(false, true, 1) : R2D_Q4_DISPATCH(false, false, 1));
+#undef R2D_Q4_DISPATCH
+#undef R2D_Q4_DISPATCH2
+#undef R2D_Q4_EMIT
+      if (rc != RAD_OK) throw std::runtime_error("q4 ar: R2D_EMIT failed");
+      return;
+    }
+  }
   if (q6_prefill_enabled() && n_elem >= 131072L) {
     const long q6_hi_off = (long)sh.sc_max * kQ6PayLoBytes;
     const long q6_sc_off = q6_hi_off + (long)sh.sc_max * kQ6PayHiBytes;
