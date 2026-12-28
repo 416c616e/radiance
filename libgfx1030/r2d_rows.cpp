@@ -6223,6 +6223,17 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_layout_moe_iqr_mod4, r2d_rad_relayout_moe_iqr_mod4, nullptr,
   r2d_rad_unrelayout_moe_iqr_mod4 },
 
+{ "moe_gemm_iqr_gated", "moe_gemm_q_iqr_gated", "moe",
+  "M=1 fused routed gate_up (IQR computed trellis, 2 classes) + optional clamped SiLU*up + FWHT-128 + per-128 int8 quant",
+  "M=1, parts=2, fc_max % 128 == 0, at most 512 experts, computed trellis kRowF32",
+  "as moe_gemm_iqr, writing rotated int8 codes and per-128 f32 scales directly",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMoeGemmIqrGatedM1), NOTUNE,
+  r2d_rad_moe_gemm_iqr_mod4_gated_init, r2d_rad_moe_gemm_iqr_mod4_gated_fini,
+  r2d_rad_moe_gemm_iqr_gated, r2d_rad_moe_gemm_iqr_gated_scratch,
+  r2d_rad_layout_moe_iqr, r2d_rad_relayout_moe_iqr, nullptr,
+  r2d_rad_unrelayout_moe_iqr },
+
 { "moe_gemm_iqr_mod4_gated", "moe_gemm_q_mod4_gated", "moe",
   "M=1 fused routed gate_up (IQR computed trellis mod 4) + SiLU*up + FWHT-128 + per-128 int8 quant",
   "M=1, parts=2, fc_max % 128 == 0, at most 512 experts, computed trellis kRowF32",
@@ -7778,7 +7789,7 @@ extern "C" int rad_kernel_chain(int i) {
          * routed trellis GEMM at decode heights (their other forms stay plain), the computed
          * trellis's GEMV and 16-token tile, plain and gated, and the 128-group gated and gate
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
-        "hc_read_e4m3", "hc_write_read_e4m3", "hc_write_read_ar_e4m3", "hc_gather_write_read_ar_e4m3", "router_gemm_topk_scatter_bf16", "router_sigmoid_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4", "moe_gemm_iqr_mod4_gated",
+        "hc_read_e4m3", "hc_write_read_e4m3", "hc_write_read_ar_e4m3", "hc_gather_write_read_ar_e4m3", "router_gemm_topk_scatter_bf16", "router_sigmoid_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4", "moe_gemm_iqr_gated", "moe_gemm_iqr_mod4_gated",
         "gemm_iqr_nt_m64", "gemm_iqr_multi_m4", "gemm_iqr_gated", "gemm_i8a8h_gated_nt_m16", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind

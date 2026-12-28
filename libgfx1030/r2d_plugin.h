@@ -724,6 +724,8 @@ int     r2d_rad_unrelayout_iqr_multi(const RadParam*, int, int, const RadEncodin
 int     r2d_rad_moe_gemm_iqr      (const RadArgs*, RadStream);
 int     r2d_rad_moe_gemm_iqr_mod4 (const RadArgs*, RadStream);
 int64_t r2d_rad_moe_gemm_iqr_scratch(const RadArgs*);
+int     r2d_rad_moe_gemm_iqr_gated        (const RadArgs*, RadStream);
+int64_t r2d_rad_moe_gemm_iqr_gated_scratch(const RadArgs*);
 int     r2d_rad_moe_gemm_iqr_mod4_gated_init(const RadParam*, int, int, int, void**);
 void    r2d_rad_moe_gemm_iqr_mod4_gated_fini(void*);
 int     r2d_rad_moe_gemm_iqr_mod4_gated     (const RadArgs*, RadStream);

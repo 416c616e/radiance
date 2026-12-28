@@ -2220,30 +2220,45 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                      {down_eff.cq(), down_eff.cs()});
         }
     }
-    /* M=1 fused routed IQR-trellis mod-4 gate_up + SiLU + FWHT-128 + int8 quantisation
-     * (moe_gemm_q_mod4_gated). Eliminates the intermediate bf16 plane and gated_had_quant_i8g
-     * launch on single-token decode; unfused op_gu + gq_exp stay declared for fallback. */
-    if (cohorts.size() == 1 && cohorts[0].len >= 4 && cohorts[0].s[0].f == 11 && ncls == 4 &&
+    /* M=1 fused routed IQR-trellis gate_up + (optional clamped) SiLU + FWHT-128 + int8 quantisation
+     * (moe_gemm_q_iqr_gated for 2-class cohorts, moe_gemm_q_mod4_gated for 4-class cohorts).
+     * Eliminates the intermediate bf16 plane and swiglu/gated_had_quant_i8g launch on single-token
+     * decode; unfused op_gu + gq_exp stay declared for fallback (M >= 2, CPU tail, etc.). */
+    if (cohorts.size() == 1 && cohorts[0].s[0].f == 11 &&
+        ((ncls == 4 && cohorts[0].len >= 4 && rad_op_declared(b, "moe_gemm_q_mod4_gated")) ||
+         (ncls == 2 && cohorts[0].len >= 2 && rad_op_declared(b, "moe_gemm_q_iqr_gated"))) &&
         !c.cyclic6 && prot.empty() && gu == 2 &&
         !src.experts_gate_up_bias && !down_codebook_fp8 && a8 && rot && dn_g == RAD_SCALE_GROUP &&
-        (wq[0] % 128) == 0 && (wq[1] % 128) == 0 && (wq[2] % 128) == 0 && (wq[3] % 128) == 0 &&
-        !std::strcmp(gact, "silu") && c.swiglu_limit == 0.0 && c.swiglu_step == 0 &&
+        (wq[0] % 128) == 0 && (wq[1] % 128) == 0 &&
+        (ncls < 4 || ((wq[2] % 128) == 0 && (wq[3] % 128) == 0)) &&
+        !std::strcmp(gact, "silu") && (ncls == 2 ? c.swiglu_limit >= 0.0 : c.swiglu_limit == 0.0) &&
+        c.swiglu_step == 0 &&
         c.swiglu_alpha == 0.0 && c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0 &&
-        !c.calib && rad_op_declared(b, "moe_gemm_q_mod4_gated")) {
+        !c.calib) {
         const Cohort& co = cohorts[0];
         const char* const dtype = edtype_of(co, 0);
         if (dtype && !std::strcmp(dtype, "i8a8h")) {
             const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
-            const RadParam pg[] = { RAD_RANGE("M", 1, 1),
-                                    RAD_INT("N", gu * wq[0]), RAD_INT("K", g.n_embd),
-                                    RAD_INT("n_expert", co.len), RAD_INT("top_k", c.top_k),
-                                    RAD_INT("group", RAD_SCALE_GROUP),
-                                    RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
-                                    RAD_INT("N_1", gu * wq[1]), RAD_INT("K_1", g.n_embd),
-                                    RAD_INT("N_2", gu * wq[2]), RAD_INT("K_2", g.n_embd),
-                                    RAD_INT("N_3", gu * wq[3]), RAD_INT("K_3", g.n_embd),
-                                    RAD_INT("parts", gu), RAD_INT("a_group", gin_g) };
-            rad_op hg = decl_q("moe_gemm_q_mod4_gated", pg, (int)(sizeof pg / sizeof *pg), tab, true);
+            std::vector<RadParam> pg = {
+                RAD_RANGE("M", 1, 1),
+                RAD_INT("N", gu * wq[0]), RAD_INT("K", g.n_embd),
+                RAD_INT("n_expert", co.len), RAD_INT("top_k", c.top_k),
+                RAD_INT("group", RAD_SCALE_GROUP),
+                RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
+            };
+            if (ncls == 4) {
+                pg.push_back(RAD_INT("N_1", gu * wq[1])); pg.push_back(RAD_INT("K_1", g.n_embd));
+                pg.push_back(RAD_INT("N_2", gu * wq[2])); pg.push_back(RAD_INT("K_2", g.n_embd));
+                pg.push_back(RAD_INT("N_3", gu * wq[3])); pg.push_back(RAD_INT("K_3", g.n_embd));
+            } else {
+                pg.push_back(RAD_INT("N_odd", gu * wq[1])); pg.push_back(RAD_INT("K_odd", g.n_embd));
+            }
+            pg.push_back(RAD_INT("parts", gu));
+            pg.push_back(RAD_INT("a_group", gin_g));
+            if (c.swiglu_limit > 0.0) pg.push_back(RAD_F64("limit", c.swiglu_limit));
+            const char* const op_name =
+                ncls == 4 ? "moe_gemm_q_mod4_gated" : "moe_gemm_q_iqr_gated";
+            rad_op hg = decl_q(op_name, pg.data(), (int)pg.size(), tab, true);
             if (hg) op_gu_gated_m1 = rw(b, hg, {gin_q, gin_s, w.sorted, w.eoff},
                                         {down_eff.cq(), down_eff.cs()});
         }
@@ -3492,19 +3507,31 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     } else if (use_gu_gated_m1) {
         const Cohort& co = cohorts[0];
         const int64_t b = co.base;
-        const int64_t nq[4] = { (co.len + 3) / 4, (co.len + 2) / 4,
-                                (co.len + 1) / 4, (co.len + 0) / 4 };
         const RadOperand coff = brow_slice(w.eoff, b, co.len + 1, 1);
-        const RadOperand o_[] = {
-            brow_slice(gin_q, r0, rows, g.n_embd),
-            brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
-            RAD_WTAB(w_gu[(size_t)(b + 0)], nq[0]), RAD_WTAB(w_gus[(size_t)(b + 0)], nq[0]),
-            brows(w.sorted, rows * k), coff,
-            RAD_WTAB(w_gu[(size_t)(b + 1)], nq[1]), RAD_WTAB(w_gus[(size_t)(b + 1)], nq[1]),
-            RAD_WTAB(w_gu[(size_t)(b + 2)], nq[2]), RAD_WTAB(w_gus[(size_t)(b + 2)], nq[2]),
-            RAD_WTAB(w_gu[(size_t)(b + 3)], nq[3]), RAD_WTAB(w_gus[(size_t)(b + 3)], nq[3]),
-            brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k) };
-        rad_issue(c_, op_gu_gated_m1, o_, (int)(sizeof o_ / sizeof *o_), rows);
+        if (ncls == 4) {
+            const int64_t nq[4] = { (co.len + 3) / 4, (co.len + 2) / 4,
+                                    (co.len + 1) / 4, (co.len + 0) / 4 };
+            const RadOperand o_[] = {
+                brow_slice(gin_q, r0, rows, g.n_embd),
+                brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
+                RAD_WTAB(w_gu[(size_t)(b + 0)], nq[0]), RAD_WTAB(w_gus[(size_t)(b + 0)], nq[0]),
+                brows(w.sorted, rows * k), coff,
+                RAD_WTAB(w_gu[(size_t)(b + 1)], nq[1]), RAD_WTAB(w_gus[(size_t)(b + 1)], nq[1]),
+                RAD_WTAB(w_gu[(size_t)(b + 2)], nq[2]), RAD_WTAB(w_gus[(size_t)(b + 2)], nq[2]),
+                RAD_WTAB(w_gu[(size_t)(b + 3)], nq[3]), RAD_WTAB(w_gus[(size_t)(b + 3)], nq[3]),
+                brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k) };
+            rad_issue(c_, op_gu_gated_m1, o_, (int)(sizeof o_ / sizeof *o_), rows);
+        } else {
+            const int64_t n0 = (co.len + 1) / 2, n1 = co.len / 2;
+            const RadOperand o_[] = {
+                brow_slice(gin_q, r0, rows, g.n_embd),
+                brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
+                RAD_WTAB(w_gu[(size_t)(b + 0)], n0), RAD_WTAB(w_gus[(size_t)(b + 0)], n0),
+                brows(w.sorted, rows * k), coff,
+                RAD_WTAB(w_gu[(size_t)(b + 1)], n1), RAD_WTAB(w_gus[(size_t)(b + 1)], n1),
+                brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k) };
+            rad_issue(c_, op_gu_gated_m1, o_, (int)(sizeof o_ / sizeof *o_), rows);
+        }
     } else if (use_gu_fused) {
         for (const Cohort& co : cohorts) {
             const int64_t b = co.base;

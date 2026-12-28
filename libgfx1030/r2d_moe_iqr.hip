@@ -710,6 +710,97 @@ void moe_iqr_dot_kernel(R2D_MOEIQR_PARAMS) {
     if (CH::on) r2d_chain_done();
 }
 
+__device__ __forceinline__ uint32_t mig_expert_of_wave(const int32_t* off, uint32_t n_expert,
+                                                       uint32_t y, uint32_t lane) {
+    const uint32_t stride = (n_expert + 31u) >> 5;
+    const uint32_t idx1 = lane * stride;
+    const bool p1 = (idx1 < n_expert) && ((uint32_t)off[idx1] <= y);
+    const uint32_t m1 = (uint32_t)__ballot(p1);
+    const uint32_t base = (31u - (uint32_t)__clz(m1)) * stride;
+    const uint32_t idx2 = base + lane;
+    const bool p2 = (lane < stride) && (idx2 < n_expert) && ((uint32_t)off[idx2] <= y);
+    const uint32_t m2 = (uint32_t)__ballot(p2);
+    return (uint32_t)__builtin_amdgcn_readfirstlane((int)(base + (31u - (uint32_t)__clz(m2))));
+}
+
+/* Dedicated M=1 (T <= top_k) low-VGPR routed IQR GEMV: only instantiates dot_run<NR=1> (~70 VGPR,
+ * PRIV=0, 0 LDS for KW=1) and replaces the 513-entry off[] scan with 2-ballot mig_expert_of_wave.
+ * Grid: dim3(N / (16 * RTB), T), block: dim3(KW * RTB * 32). */
+template <class F, uint32_t KW, uint32_t RTB, class CH, int WPE = 8>
+__global__ __launch_bounds__(KW * RTB * kWave)
+__attribute__((amdgpu_waves_per_eu(1, WPE)))
+void moe_iqr_m1_kernel(
+    const int8_t* __restrict__ X, const float* __restrict__ XS,
+    const IqrCls c_0, const IqrCls c_1, const IqrCls c_2, const IqrCls c_3,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
+    uint16_t* __restrict__ Y,
+    uint32_t T, uint32_t fy, uint32_t n_expert, uint32_t inv_k,
+    uint32_t x_ld, uint32_t xs_ld, uint32_t y_ld, uint32_t mode,
+    uint32_t run_tiles, uint32_t inv_ft) {
+    if constexpr (CH::on) r2d_chain_wait();
+    __shared__ float s_red[KW > 1u ? RTB : 1u][KW > 1u ? KW : 1u][KW > 1u ? 16u : 1u];
+    const uint32_t tid = threadIdx.x, lane = tid & 31u;
+    const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 5));
+    const uint32_t rtb = wave / KW, kph = wave % KW;
+    const uint32_t sr = blockIdx.y;
+    const uint32_t ty = blockIdx.x * RTB + rtb;
+    const uint32_t live = (uint32_t)off[n_expert];
+    const uint32_t a_sorted = mode & 1u;
+    const uint32_t cshift = (mode >> 1) & 3u;
+    const uint32_t ash = (mode >> 3) & 1u;
+    const bool skip_tail = (mode & 16u) != 0u;
+    const uint32_t ft = fy >> 4;
+    const uint32_t part = inv_ft ? __umulhi(ty, inv_ft) : 0u;
+    const uint32_t tin = ty - part * ft;
+    if (sr >= live) {
+        if (!skip_tail && kph == 0u && lane < 16u)
+            Y[(size_t)sr * y_ld + part * fy + tin * 16u + lane] = 0u;
+    } else {
+        const uint32_t e = mig_expert_of_wave(off, n_expert, sr, lane);
+        const uint32_t cls = e & ((1u << cshift) - 1u);
+        const IqrCls& C = cls == 0u ? c_0 : cls == 1u ? c_1 : cls == 2u ? c_2 : c_3;
+        const uint32_t fc = C.fc;
+        const bool pad = (tin * 16u) >= fc;
+        const int32_t fr = (int32_t)__builtin_amdgcn_readfirstlane((uint32_t)sorted[sr]);
+        const uint32_t tk = a_sorted ? sr : (fr < 0 ? 0u : slot_token((uint32_t)fr, inv_k));
+        const bool dok = a_sorted || fr >= 0;
+        const uint32_t rt = part * (fc >> 4) + tin;
+        const uint32_t q = red16_row(lane);
+        Ctx c{};
+        c.W = uniform((const uint8_t*)C.w[e >> cshift]);
+        c.S = uniform((const uint8_t*)C.s[e >> cshift]);
+        c.tab = nullptr;
+        c.N = C.n;
+        c.nkb = C.k / kBlock;
+        c.run_tiles = run_tiles;
+        const int8_t* bdrow[kDotRows];
+        const float*  bdsr[kDotRows];
+        bdrow[0] = X + (size_t)tk * x_ld;
+        bdsr[0]  = XS + (size_t)tk * xs_ld;
+#pragma unroll
+        for (uint32_t r = 1u; r < kDotRows; ++r) { bdrow[r] = bdrow[0]; bdsr[r] = bdsr[0]; }
+        float v[kDotRows];
+        v[0] = 0.0f;
+        if (!pad) dot_run<F, KW, 1u>(c, rt, kph, lane, bdrow, bdsr, ash, v);
+        if constexpr (KW == 1u) {
+            if (lane < 16u)
+                Y[(size_t)sr * y_ld + part * fy + tin * 16u + q] =
+                    f32_to_bf16(!pad && dok ? v[0] * row_scale<F>(c, rt * 16u + q) : 0.0f);
+        } else {
+            if (lane < 16u) s_red[rtb][kph][lane] = v[0];
+            __syncthreads();
+            if (kph == 0u && lane < 16u) {
+                float o = 0.0f;
+#pragma unroll
+                for (uint32_t w = 0; w < KW; ++w) o += s_red[rtb][w][lane];
+                Y[(size_t)sr * y_ld + part * fy + tin * 16u + q] =
+                    f32_to_bf16(!pad && dok ? o * row_scale<F>(c, rt * 16u + q) : 0.0f);
+            }
+        }
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
 /* Three-bucket run map for prefill (nrows <= 16, 17..32, 33..64 + tail) packed into
  * (4 + 2 * cap) uint32_t scratch buffer:
  *   map[0] = cnt_s, map[1] = cnt_m, map[2] = cnt_l, map[3] = 0
@@ -1793,6 +1884,7 @@ struct Launch {
     bool pf_i8;
     bool dot_only;
     bool low_t;
+    bool m1_fast;
     bool complete_run;
 };
 
@@ -1863,7 +1955,33 @@ int launch_form(const Launch& g, RadStream stream) {
         }
         return launch_prefill_form<F, false>(g, stream);
     } else if (g.map)                       R2D_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
-    else if (g.dot_only && g.nkb >= 8u && (g.N % 32u) == 0u) R2D_MOEIQR_GO6D(2u, 2u, false, 1u, 1u);
+    else if (g.m1_fast && g.nkb < 8u && (g.N % 64u) == 0u) {
+        if (g.chain)
+            rc = R2D_EMIT(stream, (moe_iqr_m1_kernel<F, 1u, 4u, r4dchain, 8>),
+                          dim3(g.N / 64u, g.T), dim3(128u), 0, g.x, g.xs,
+                          g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y,
+                          g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k,
+                          g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft);
+        else
+            rc = R2D_EMIT(stream, (moe_iqr_m1_kernel<F, 1u, 4u, R2dUnchained, 8>),
+                          dim3(g.N / 64u, g.T), dim3(128u), 0, g.x, g.xs,
+                          g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y,
+                          g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k,
+                          g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft);
+    } else if (g.m1_fast && g.nkb >= 8u && (g.N % 32u) == 0u) {
+        if (g.chain)
+            rc = R2D_EMIT(stream, (moe_iqr_m1_kernel<F, 2u, 2u, r4dchain, 8>),
+                          dim3(g.N / 32u, g.T), dim3(128u), 0, g.x, g.xs,
+                          g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y,
+                          g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k,
+                          g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft);
+        else
+            rc = R2D_EMIT(stream, (moe_iqr_m1_kernel<F, 2u, 2u, R2dUnchained, 8>),
+                          dim3(g.N / 32u, g.T), dim3(128u), 0, g.x, g.xs,
+                          g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y,
+                          g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k,
+                          g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft);
+    } else if (g.dot_only && g.nkb >= 8u && (g.N % 32u) == 0u) R2D_MOEIQR_GO6D(2u, 2u, false, 1u, 1u);
     else if (g.dot_only && wide_k)          R2D_MOEIQR_GOD(4u, 1u, false, 1u, 1u);
     else if (g.dot_only && !two && g.low_t) R2D_MOEIQR_GOD(1u, 4u, false, 1u, 1u);
     else if (g.dot_only && !two)            R2D_MOEIQR_GO6D(1u, 4u, false, 1u, 1u);
@@ -2010,12 +2128,14 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         g.gx = (uint32_t)T;
         g.dot_only = (T <= 16LL * top_k);
         g.low_t = (T <= 8LL * top_k);
+        g.m1_fast = (T <= top_k);
         /* The band's one launch has a chained form; the run map's two launches stay plain. */
         g.chain = r2d_geti_or(a, "chain", 0) != 0;
     } else {
         g.chain = false;
         g.dot_only = false;
         g.low_t = false;
+        g.m1_fast = false;
         const long long cap = r2d_moe_blockmap_cap(T, n_expert, kRows * kMapTiles);
         const bool use_pf_i8 = !g.chain && ((g.N / (g.mode >> 8)) % 128u == 0u);
         const long long need_bytes = r2d_moe_blockmap_bytes(cap) + (use_pf_i8 ? 16 : 0);
@@ -2074,10 +2194,10 @@ extern "C" int r2d_rad_moe_gemm_iqr_mod4(const RadArgs* a, RadStream s) {
 }
 extern "C" int64_t r2d_rad_moe_gemm_iqr_scratch(const RadArgs* a) { return moe_iqr_scratch(a); }
 
-/* ---- M=1 fused routed gate_up (IQR mod 4) + SiLU*up + FWHT-128 + per-128 int8 quant (Rock D4B) */
+/* ---- M=1 fused routed gate_up (IQR 2-class or mod-4) + (clamped) SiLU*up + FWHT-128 + i8g */
 namespace {
 
-constexpr int kMoeGatedCtrSlots  = 128;
+constexpr int kMoeGatedCtrSlots  = 256;
 constexpr int kMoeGatedCtrStride = 256;
 
 struct MoeIqrGatedCtrBlock {
@@ -2092,26 +2212,13 @@ struct MoeIqrGatedInst {
 std::mutex g_mig_mu;
 std::map<int, MoeIqrGatedCtrBlock> g_mig_blocks;
 
-__device__ __forceinline__ uint32_t mig_expert_of_wave(const int32_t* off, uint32_t n_expert,
-                                                       uint32_t y, uint32_t lane) {
-    const uint32_t stride = (n_expert + 31u) >> 5;
-    const uint32_t idx1 = lane * stride;
-    const bool p1 = (idx1 < n_expert) && ((uint32_t)off[idx1] <= y);
-    const uint32_t m1 = (uint32_t)__ballot(p1);
-    const uint32_t base = (31u - (uint32_t)__clz(m1)) * stride;
-    const uint32_t idx2 = base + lane;
-    const bool p2 = (lane < stride) && (idx2 < n_expert) && ((uint32_t)off[idx2] <= y);
-    const uint32_t m2 = (uint32_t)__ballot(p2);
-    return (uint32_t)__builtin_amdgcn_readfirstlane((int)(base + (31u - (uint32_t)__clz(m2))));
-}
-
-/* Grid: dim3(fc_max / 16, T), block: dim3(128) (4 waves).
- * Waves 0..1 compute gate tile `tin` with KW=2; waves 2..3 compute up tile `fc/16 + tin` with KW=2.
- * Preserves the exact KW=2 FP32 reduction order and gated_quant_fp8_kernel BF16/SiLU/FWHT-128/int8
- * arithmetic (0-byte-diff). Every 8 blocks covering a 128-col group synchronize via a self-resetting
- * arrival counter in `ctr` and wave 0 of the 8th block writes (q_out, s_out). */
-template <class F, class CH, int WPE = 4>
-__global__ __launch_bounds__(128)
+/* Grid: dim3(fc_max / 16, T), block: dim3(KW * 2 * 32).
+ * Waves 0..KW-1 compute gate tile `tin`; waves KW..2*KW-1 compute up tile `fc/16 + tin`.
+ * Supports NCLS in {2, 4} and optional SwiGLU clamp (`limit > 0`, exact match to
+ * swiglu_clamped_had_quant_i8g). Every 8 blocks covering a 128-col group synchronize via a
+ * self-resetting arrival counter in `ctr` and wave 0 of the 8th block writes (q_out, s_out). */
+template <class F, class CH, int WPE = 8, uint32_t NCLS = 4, uint32_t KW = 2>
+__global__ __launch_bounds__(KW * 2u * 32u)
 __attribute__((amdgpu_waves_per_eu(1, WPE)))
 void moe_iqr_gated_m1_kernel(
     const int8_t* __restrict__ X, const float* __restrict__ XS,
@@ -2121,14 +2228,14 @@ void moe_iqr_gated_m1_kernel(
     unsigned int* __restrict__ ctr,
     uint32_t T, uint32_t fc_max, uint32_t n_expert, uint32_t inv_k,
     uint32_t x_ld, uint32_t xs_ld, uint32_t q_ld, uint32_t s_ld,
-    uint32_t mode, uint32_t run_tiles) {
+    uint32_t mode, uint32_t run_tiles, float limit) {
     if constexpr (CH::on) r2d_chain_wait();
-    __shared__ float s_red[2][2][16];
+    __shared__ float s_red[2][KW][16];
     __shared__ alignas(8) uint16_t s_h[16];
     const uint32_t tid = threadIdx.x, lane = tid & 31u;
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 5));
-    const uint32_t rtb = wave >> 1;      /* 0 = gate, 1 = up */
-    const uint32_t kph = wave & 1u;      /* 0..1, exact KW=2 reduction */
+    const uint32_t rtb = wave / KW;      /* 0 = gate, 1 = up */
+    const uint32_t kph = wave % KW;
     const uint32_t tin = blockIdx.x;
     const uint32_t sr  = blockIdx.y;
     const uint32_t g   = tin >> 3;
@@ -2143,11 +2250,14 @@ void moe_iqr_gated_m1_kernel(
         const uint32_t a_sorted = mode & 1u;
         const uint32_t ash = (mode >> 3) & 1u;
         const uint32_t e = mig_expert_of_wave(off, n_expert, sr, lane);
-        const uint32_t cls = e & 3u;
-        const IqrCls& C = cls == 0u ? c_0 : cls == 1u ? c_1 : cls == 2u ? c_2 : c_3;
+        constexpr uint32_t kCShift = (NCLS == 4u) ? 2u : 1u;
+        const uint32_t cls = e & (NCLS - 1u);
+        const IqrCls& C = (NCLS == 4u)
+                        ? (cls == 0u ? c_0 : cls == 1u ? c_1 : cls == 2u ? c_2 : c_3)
+                        : (cls == 0u ? c_0 : c_1);
         Ctx c{};
-        c.W = uniform((const uint8_t*)C.w[e >> 2]);
-        c.S = uniform((const uint8_t*)C.s[e >> 2]);
+        c.W = uniform((const uint8_t*)C.w[e >> kCShift]);
+        c.S = uniform((const uint8_t*)C.s[e >> kCShift]);
         c.tab = nullptr;
         c.N = C.n;
         c.nkb = C.k / kBlock;
@@ -2178,7 +2288,7 @@ void moe_iqr_gated_m1_kernel(
         for (uint32_t r = 1u; r < kDotRows; ++r) { bdrow[r] = bdrow[0]; bdsr[r] = bdsr[0]; }
         float v[kDotRows];
         v[0] = 0.0f;
-        dot_run<F, 2u, 1u>(c, rt, kph, lane, bdrow, bdsr, ash, v);
+        dot_run<F, KW, 1u>(c, rt, kph, lane, bdrow, bdsr, ash, v);
         if (lane < 16u) s_red[rtb][kph][lane] = v[0];
         __syncthreads();
         if (wave == 0u) {
@@ -2186,13 +2296,26 @@ void moe_iqr_gated_m1_kernel(
             if (lane < 16u) {
                 uint16_t h = 0u;
                 if (dok) {
-                    const float og = (s_red[0][0][lane] + s_red[0][1][lane]) * rs_g;
-                    const float ou = (s_red[1][0][lane] + s_red[1][1][lane]) * rs_u;
+                    float sg = 0.0f, su = 0.0f;
+#pragma unroll
+                    for (uint32_t w = 0u; w < KW; ++w) {
+                        sg += s_red[0][w][lane];
+                        su += s_red[1][w][lane];
+                    }
+                    const float og = sg * rs_g;
+                    const float ou = su * rs_u;
                     const uint16_t gb = f32_to_bf16(og);
                     const uint16_t ub = f32_to_bf16(ou);
-                    const float gv = __uint_as_float((uint32_t)gb << 16);
-                    const float uv = __uint_as_float((uint32_t)ub << 16);
-                    const float a  = gv / (1.0f + __expf(-gv));
+                    float gv = __uint_as_float((uint32_t)gb << 16);
+                    float uv = __uint_as_float((uint32_t)ub << 16);
+                    float a;
+                    if (limit > 0.0f) {
+                        gv = fminf(gv, limit);
+                        uv = fmaxf(-limit, fminf(uv, limit));
+                        a  = gv / (1.0f + expf(-gv));
+                    } else {
+                        a  = gv / (1.0f + __expf(-gv));
+                    }
                     h = f32_to_bf16(a * uv);
                 }
                 s_h[q_pre] = h;
@@ -2233,6 +2356,125 @@ void moe_iqr_gated_m1_kernel(
         }
     }
     if constexpr (CH::on) r2d_chain_done();
+}
+
+int moe_iqr_gated_launch(const RadArgs* a, RadStream stream, int ncls) {
+    if (ncls != 2 && ncls != 4) return R2D_NO(RAD_E_INVAL);
+    const RadTensor* Aq     = r2d_opt(a, 0);
+    const RadTensor* As     = r2d_opt(a, 1);
+    const RadTensor* sorted = r2d_opt(a, 4);
+    const RadTensor* off    = r2d_opt(a, 5);
+    const RadTensor* Wc[4]  = { r2d_opt(a, 2), r2d_opt(a, 6),
+                                ncls == 4 ? r2d_opt(a, 8) : nullptr,
+                                ncls == 4 ? r2d_opt(a, 10) : nullptr };
+    const RadTensor* Wsc[4] = { r2d_opt(a, 3), r2d_opt(a, 7),
+                                ncls == 4 ? r2d_opt(a, 9) : nullptr,
+                                ncls == 4 ? r2d_opt(a, 11) : nullptr };
+    const RadTensor* Qout   = r2d_opt(a, ncls == 4 ? 12 : 8);
+    const RadTensor* Sout   = r2d_opt(a, ncls == 4 ? 13 : 9);
+    if (!Aq || !As || !sorted || !off || !Qout || !Sout) return R2D_NO(RAD_E_INVAL);
+    if (!Aq->data || !As->data || !sorted->data || !off->data || !Qout->data || !Sout->data)
+        return R2D_NO(RAD_E_INVAL);
+    const MoeIqrGatedInst* inst = (const MoeIqrGatedInst*)a->instance;
+    if (!inst || !inst->ctr) return R2D_NO(RAD_E_STATE);
+
+    const long long parts    = r2d_geti_or(a, "parts", 1);
+    const long long n_expert = r2d_geti_or(a, "n_expert", 0);
+    const long long top_k    = r2d_geti_or(a, "top_k", 0);
+    const long long a_group  = r2d_geti_or(a, "a_group", kBlock);
+    const float limit        = (float)r2d_getf(a, "limit", 0.0);
+    if (parts != 2 || n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || limit < 0.0f)
+        return R2D_NO(RAD_E_SHAPE);
+    if (r2d_geti_or(a, "group", kBlock) != (long long)kBlock) return R2D_NO(RAD_E_SHAPE);
+    if (a_group != (long long)kBlock && a_group != 2 * (long long)kBlock)
+        return R2D_NO(RAD_E_UNSUPPORTED);
+
+    static const char* const kNk[4][2] = { { "N", "K" }, { "N_1", "K_1" }, { "N_2", "K_2" }, { "N_3", "K_3" } };
+    long long Nc[4]{}, Kc[4]{};
+    Nc[0] = r2d_geti_or(a, "N", 0);
+    Kc[0] = r2d_geti_or(a, "K", 0);
+    for (int q = 1; q < ncls; ++q) {
+        Nc[q] = r2d_geti_or(a, ncls == 4 ? kNk[q][0] : "N_odd", Nc[0]);
+        Kc[q] = r2d_geti_or(a, ncls == 4 ? kNk[q][1] : "K_odd", Kc[0]);
+    }
+    const uint32_t wdt = Wc[0] ? Wc[0]->dtype : 0u;
+    if (!is_weight_dtype(wdt)) return R2D_NO(RAD_E_DTYPE);
+    const uint32_t word_ = wdt & kWordMask;
+    const Form fm = form(word_);
+    if (fm.kind != kTrellisMad || fm.scale != kRowF32 || fm.lrb != 0 || fm.lrun < 4)
+        return R2D_NO(RAD_E_DTYPE);
+    const long long run = (long long)1 << fm.lrun;
+
+    IqrCls cls[4]{};
+    long long N = 0, K = 0;
+    for (int q = 0; q < ncls; ++q) {
+        if (!Wc[q] || !Wsc[q] || Nc[q] <= 0 || Kc[q] <= 0) return R2D_NO(RAD_E_INVAL);
+        if (Wc[q]->dtype != wdt || Wsc[q]->dtype != (R2D_DT_IQR_S | word_))
+            return R2D_NO(RAD_E_DTYPE);
+        if (Kc[q] % a_group || Nc[q] % (2 * 128) || (Nc[q] / 2) % run)
+            return R2D_NO(RAD_E_SHAPE);
+        cls[q].w = (const void* const*)Wc[q]->data;
+        cls[q].s = (const void* const*)Wsc[q]->data;
+        cls[q].n = (uint32_t)Nc[q];
+        cls[q].fc = (uint32_t)(Nc[q] / 2);
+        cls[q].k = (uint32_t)Kc[q];
+        if (Nc[q] > N) N = Nc[q];
+        if (Kc[q] > K) K = Kc[q];
+    }
+    for (int q = ncls; q < 4; ++q) cls[q] = cls[0];
+    if (Aq->dtype != RAD_I8 || As->dtype != RAD_F32 || Qout->dtype != RAD_I8 ||
+        Sout->dtype != RAD_F32 || sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
+        return R2D_NO(RAD_E_DTYPE);
+    const long long fc_max = N / 2;
+    long long T = 0, Ts = 0, M = 0, Ms = 0;
+    const long long q_ld = r2d_rows_pitch(Qout, fc_max, &T);
+    const long long s_ld = r2d_rows_pitch(Sout, fc_max / 128, &Ts);
+    const long long a_ld = r2d_rows_pitch(Aq, K, &M);
+    const long long as_ld = r2d_rows_pitch(As, K / a_group, &Ms);
+    if (q_ld < 0 || s_ld < 0 || a_ld < 0 || as_ld < 0 || T <= 0 || Ts < T || M != 1 || Ms < M)
+        return R2D_NO(RAD_E_SHAPE);
+    if (T > top_k || T * (fc_max / 128) > kMoeGatedCtrStride)
+        return R2D_NO(RAD_E_SHAPE);
+    if (!a->scratch || a->scratch_bytes < T * fc_max * (long long)sizeof(uint16_t))
+        return R2D_NO(RAD_E_SCRATCH);
+    const char* ord = r2d_gets(a, "a_order");
+    const bool a_sorted = ord && !std::strcmp(ord, "sorted");
+    const uint32_t inv_k = top_k == 1 ? 0u : (uint32_t)(((uint64_t)1 << 32) / (uint64_t)top_k + 1u);
+    const uint32_t mode = (a_sorted ? 1u : 0u) | (a_group == 2 * (long long)kBlock ? 8u : 0u);
+    const bool chain = r2d_geti_or(a, "chain", 0) != 0;
+    const bool use_kw4 = (ncls == 2 && K >= 1024 && (K % 512) == 0);
+    const dim3 grid((unsigned)(fc_max / 16), (unsigned)T);
+    const dim3 block(use_kw4 ? 256u : 128u);
+    int rc = R2D_NO(RAD_E_DTYPE);
+#define R2D_MOEIQR_GDO(FG_, CH_, NC_, KW_)                                                        \
+    R2D_EMIT(stream, (moe_iqr_gated_m1_kernel<FG_, CH_, 8, NC_, KW_>), grid, block, 0,            \
+             (const int8_t*)Aq->data, (const float*)As->data,                                     \
+             cls[0], cls[1], cls[2], cls[3],                                                      \
+             (const int32_t*)sorted->data, (const int32_t*)off->data,                             \
+             (uint16_t*)a->scratch, (uint8_t*)Qout->data, (float*)Sout->data, inst->ctr,          \
+             (uint32_t)T, (uint32_t)fc_max, (uint32_t)n_expert, inv_k,                            \
+             (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)q_ld, (uint32_t)s_ld,                     \
+             mode, (uint32_t)(run / 16), limit)
+#define R2D_MOEIQR_GCASE(b_, l_)                                                                  \
+    if (fm.bits == b_ && fm.L == l_) {                                                            \
+        using FG_ = FormT<kTrellisMad, b_, 0, l_, 0, kRowF32>;                                    \
+        if (ncls == 4) {                                                                          \
+            rc = chain ? R2D_MOEIQR_GDO(FG_, r4dchain, 4u, 2u)                                    \
+                       : R2D_MOEIQR_GDO(FG_, R2dUnchained, 4u, 2u);                               \
+        } else if (use_kw4) {                                                                     \
+            rc = chain ? R2D_MOEIQR_GDO(FG_, r4dchain, 2u, 4u)                                    \
+                       : R2D_MOEIQR_GDO(FG_, R2dUnchained, 2u, 4u);                               \
+        } else {                                                                                  \
+            rc = chain ? R2D_MOEIQR_GDO(FG_, r4dchain, 2u, 2u)                                    \
+                       : R2D_MOEIQR_GDO(FG_, R2dUnchained, 2u, 2u);                               \
+        }                                                                                         \
+    }
+    R2D_MOEIQR_FORMS(R2D_MOEIQR_GCASE)
+#undef R2D_MOEIQR_GCASE
+#undef R2D_MOEIQR_GDO
+    if (rc != RAD_OK) return rc;
+    R2D_MOEIQR_CHK();
+    return RAD_OK;
 }
 
 }  // namespace
@@ -2287,7 +2529,7 @@ extern "C" int64_t r2d_rad_moe_gemm_iqr_mod4_gated_scratch(const RadArgs* a) {
     const long long M     = r2d_geti_or(a, "M", 0);
     if (parts != 2 || top_k <= 0 || M != 1) return 0;
     long long N = r2d_geti_or(a, "N", 0);
-    for (const char* k : { "N_1", "N_2", "N_3" }) {
+    for (const char* k : { "N_odd", "N_1", "N_2", "N_3" }) {
         const long long v = r2d_geti_or(a, k, N);
         if (v > N) N = v;
     }
@@ -2297,111 +2539,14 @@ extern "C" int64_t r2d_rad_moe_gemm_iqr_mod4_gated_scratch(const RadArgs* a) {
     return (T * fc_max * (long long)sizeof(uint16_t) + 255LL) & ~255LL;
 }
 
+extern "C" int64_t r2d_rad_moe_gemm_iqr_gated_scratch(const RadArgs* a) {
+    return r2d_rad_moe_gemm_iqr_mod4_gated_scratch(a);
+}
+
+extern "C" int r2d_rad_moe_gemm_iqr_gated(const RadArgs* a, RadStream stream) {
+    return moe_iqr_gated_launch(a, stream, 2);
+}
+
 extern "C" int r2d_rad_moe_gemm_iqr_mod4_gated(const RadArgs* a, RadStream stream) {
-    constexpr int ncls = 4;
-    const RadTensor* Aq     = r2d_opt(a, 0);
-    const RadTensor* As     = r2d_opt(a, 1);
-    const RadTensor* sorted = r2d_opt(a, 4);
-    const RadTensor* off    = r2d_opt(a, 5);
-    const RadTensor* Wc[4]  = { r2d_opt(a, 2), r2d_opt(a, 6), r2d_opt(a, 8), r2d_opt(a, 10) };
-    const RadTensor* Wsc[4] = { r2d_opt(a, 3), r2d_opt(a, 7), r2d_opt(a, 9), r2d_opt(a, 11) };
-    const RadTensor* Qout   = r2d_opt(a, 12);
-    const RadTensor* Sout   = r2d_opt(a, 13);
-    if (!Aq || !As || !sorted || !off || !Qout || !Sout) return R2D_NO(RAD_E_INVAL);
-    if (!Aq->data || !As->data || !sorted->data || !off->data || !Qout->data || !Sout->data)
-        return R2D_NO(RAD_E_INVAL);
-    const MoeIqrGatedInst* inst = (const MoeIqrGatedInst*)a->instance;
-    if (!inst || !inst->ctr) return R2D_NO(RAD_E_STATE);
-
-    const long long parts    = r2d_geti_or(a, "parts", 1);
-    const long long n_expert = r2d_geti_or(a, "n_expert", 0);
-    const long long top_k    = r2d_geti_or(a, "top_k", 0);
-    const long long a_group  = r2d_geti_or(a, "a_group", kBlock);
-    if (parts != 2 || n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0)
-        return R2D_NO(RAD_E_SHAPE);
-    if (r2d_geti_or(a, "group", kBlock) != (long long)kBlock) return R2D_NO(RAD_E_SHAPE);
-    if (a_group != (long long)kBlock && a_group != 2 * (long long)kBlock)
-        return R2D_NO(RAD_E_UNSUPPORTED);
-
-    static const char* const kNk[4][2] = { { "N", "K" }, { "N_1", "K_1" }, { "N_2", "K_2" }, { "N_3", "K_3" } };
-    long long Nc[4]{}, Kc[4]{};
-    Nc[0] = r2d_geti_or(a, "N", 0);
-    Kc[0] = r2d_geti_or(a, "K", 0);
-    for (int q = 1; q < ncls; ++q) {
-        Nc[q] = r2d_geti_or(a, kNk[q][0], Nc[0]);
-        Kc[q] = r2d_geti_or(a, kNk[q][1], Kc[0]);
-    }
-    const uint32_t wdt = Wc[0] ? Wc[0]->dtype : 0u;
-    if (!is_weight_dtype(wdt)) return R2D_NO(RAD_E_DTYPE);
-    const uint32_t word_ = wdt & kWordMask;
-    const Form fm = form(word_);
-    if (fm.kind != kTrellisMad || fm.scale != kRowF32 || fm.lrb != 0 || fm.lrun < 4)
-        return R2D_NO(RAD_E_DTYPE);
-    const long long run = (long long)1 << fm.lrun;
-
-    IqrCls cls[4]{};
-    long long N = 0, K = 0;
-    for (int q = 0; q < ncls; ++q) {
-        if (!Wc[q] || !Wsc[q] || Nc[q] <= 0 || Kc[q] <= 0) return R2D_NO(RAD_E_INVAL);
-        if (Wc[q]->dtype != wdt || Wsc[q]->dtype != (R2D_DT_IQR_S | word_))
-            return R2D_NO(RAD_E_DTYPE);
-        if (Kc[q] % a_group || Nc[q] % (2 * 128) || (Nc[q] / 2) % run)
-            return R2D_NO(RAD_E_SHAPE);
-        cls[q].w = (const void* const*)Wc[q]->data;
-        cls[q].s = (const void* const*)Wsc[q]->data;
-        cls[q].n = (uint32_t)Nc[q];
-        cls[q].fc = (uint32_t)(Nc[q] / 2);
-        cls[q].k = (uint32_t)Kc[q];
-        if (Nc[q] > N) N = Nc[q];
-        if (Kc[q] > K) K = Kc[q];
-    }
-    if (Aq->dtype != RAD_I8 || As->dtype != RAD_F32 || Qout->dtype != RAD_I8 ||
-        Sout->dtype != RAD_F32 || sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
-        return R2D_NO(RAD_E_DTYPE);
-    const long long fc_max = N / 2;
-    long long T = 0, Ts = 0, M = 0, Ms = 0;
-    const long long q_ld = r2d_rows_pitch(Qout, fc_max, &T);
-    const long long s_ld = r2d_rows_pitch(Sout, fc_max / 128, &Ts);
-    const long long a_ld = r2d_rows_pitch(Aq, K, &M);
-    const long long as_ld = r2d_rows_pitch(As, K / a_group, &Ms);
-    if (q_ld < 0 || s_ld < 0 || a_ld < 0 || as_ld < 0 || T <= 0 || Ts < T || M != 1 || Ms < M)
-        return R2D_NO(RAD_E_SHAPE);
-    if (T > top_k || T * (fc_max / 128) > kMoeGatedCtrStride)
-        return R2D_NO(RAD_E_SHAPE);
-    if (!a->scratch || a->scratch_bytes < T * fc_max * (long long)sizeof(uint16_t))
-        return R2D_NO(RAD_E_SCRATCH);
-    const char* ord = r2d_gets(a, "a_order");
-    const bool a_sorted = ord && !std::strcmp(ord, "sorted");
-    const uint32_t inv_k = top_k == 1 ? 0u : (uint32_t)(((uint64_t)1 << 32) / (uint64_t)top_k + 1u);
-    const uint32_t mode = (a_sorted ? 1u : 0u) | (a_group == 2 * (long long)kBlock ? 8u : 0u);
-    const bool chain = r2d_geti_or(a, "chain", 0) != 0;
-    const dim3 grid((unsigned)(fc_max / 16), (unsigned)T);
-    const dim3 block(128u);
-    int rc = R2D_NO(RAD_E_DTYPE);
-#define R2D_MOEIQR_GCASE(b_, l_)                                                                  \
-    if (fm.bits == b_ && fm.L == l_) {                                                            \
-        using FG_ = FormT<kTrellisMad, b_, 0, l_, 0, kRowF32>;                                    \
-        rc = chain                                                                                \
-           ? R2D_EMIT(stream, (moe_iqr_gated_m1_kernel<FG_, r4dchain, 4>), grid, block, 0,        \
-                      (const int8_t*)Aq->data, (const float*)As->data,                            \
-                      cls[0], cls[1], cls[2], cls[3],                                             \
-                      (const int32_t*)sorted->data, (const int32_t*)off->data,                    \
-                      (uint16_t*)a->scratch, (uint8_t*)Qout->data, (float*)Sout->data, inst->ctr, \
-                      (uint32_t)T, (uint32_t)fc_max, (uint32_t)n_expert, inv_k,                   \
-                      (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)q_ld, (uint32_t)s_ld,            \
-                      mode, (uint32_t)(run / 16))                                                 \
-           : R2D_EMIT(stream, (moe_iqr_gated_m1_kernel<FG_, R2dUnchained, 4>), grid, block, 0,    \
-                      (const int8_t*)Aq->data, (const float*)As->data,                            \
-                      cls[0], cls[1], cls[2], cls[3],                                             \
-                      (const int32_t*)sorted->data, (const int32_t*)off->data,                    \
-                      (uint16_t*)a->scratch, (uint8_t*)Qout->data, (float*)Sout->data, inst->ctr, \
-                      (uint32_t)T, (uint32_t)fc_max, (uint32_t)n_expert, inv_k,                   \
-                      (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)q_ld, (uint32_t)s_ld,            \
-                      mode, (uint32_t)(run / 16));                                                \
-    }
-    R2D_MOEIQR_FORMS(R2D_MOEIQR_GCASE)
-#undef R2D_MOEIQR_GCASE
-    if (rc != RAD_OK) return rc;
-    R2D_MOEIQR_CHK();
-    return RAD_OK;
+    return moe_iqr_gated_launch(a, stream, 4);
 }
