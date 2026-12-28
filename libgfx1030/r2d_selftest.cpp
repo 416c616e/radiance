@@ -998,7 +998,9 @@ static std::vector<RadParam> with_point(const std::vector<RadParam>& ps, const T
  * whose data is null, sizes and allocates scratch from the row's own hook, then synchronises so a
  * launch failure is attributed here and not to whatever runs next. */
 static void run_case(const RadKernelInfo* r, std::vector<RadTensor>& ts,
-                     std::vector<RadParam>& ps, int expect = RAD_OK, void* instance = nullptr) {
+                     std::vector<RadParam>& ps, int expect = RAD_OK, void* instance = nullptr,
+                     const char* label = nullptr) {
+    const char* tag = label ? label : r->name;
     for (auto& t : ts) if (!t.data && t.rank) t.data = alloc_for(t);
 
     RadArgs a;
@@ -1010,7 +1012,7 @@ static void run_case(const RadKernelInfo* r, std::vector<RadTensor>& ts,
 
     if (r->scratch) {
         const int64_t need = r->scratch(&a);
-        if (need < 0) { ok(r->name, false, "scratch hook returned " + std::to_string(need)); return; }
+        if (need < 0) { ok(tag, false, "scratch hook returned " + std::to_string(need)); return; }
         if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
     }
 
@@ -1019,7 +1021,7 @@ static void run_case(const RadKernelInfo* r, std::vector<RadTensor>& ts,
     const hipError_t he = (hipError_t)st_stream_sync(st);
     std::string d = "rc=" + std::to_string(rc);
     if (he != hipSuccess) d += std::string(" hip=") + hipGetErrorString(he);
-    ok(r->name, rc == expect && he == hipSuccess, d);
+    ok(tag, rc == expect && he == hipSuccess, d);
 }
 
 static const RadKernelInfo* find(const Plugin& pl, const char* name) {
@@ -46133,31 +46135,9 @@ static void device_phase(const Plugin& pl) {
                 st_memcpy(dxf, hx.data(), hx.size() * sizeof(float), hipMemcpyHostToDevice);
                 st_memcpy(dxb, hxb.data(), hxb.size() * sizeof(uint16_t), hipMemcpyHostToDevice);
 
-                auto run_tagged = [&](const RadKernelInfo* row, std::vector<RadTensor>& ts,
-                                      std::vector<RadParam>& ps) {
-                    RadArgs a;
-                    std::memset(&a, 0, sizeof(a));
-                    a.t = ts.data(); a.n_t = (int)ts.size();
-                    a.p = ps.data(); a.n_p = (int)ps.size();
-                    a.world_size = 1;
-                    if (row->scratch) {
-                        const int64_t need = row->scratch(&a);
-                        if (need < 0) {
-                            ok(fmt("%s M=%lld N=%lld R=%lld", row->name,
-                                   (long long)Mr, (long long)Nr, (long long)R).c_str(),
-                               false, fmt("scratch hook returned %lld", (long long)need));
-                            return;
-                        }
-                        if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
-                    }
-                    hipStream_t st = nullptr;
-                    const int lr = row->launch(&a, (RadStream)st);
-                    const hipError_t he = (hipError_t)st_stream_sync(st);
-                    std::string d = "rc=" + std::to_string(lr);
-                    if (he != hipSuccess) d += std::string(" hip=") + hipGetErrorString(he);
-                    ok(fmt("%s M=%lld N=%lld R=%lld", row->name,
-                           (long long)Mr, (long long)Nr, (long long)R).c_str(),
-                       lr == RAD_OK && he == hipSuccess, d);
+                const auto shape_label = [&](const char* name) {
+                    return fmt("%s M=%lld N=%lld R=%lld", name,
+                               (long long)Mr, (long long)Nr, (long long)R);
                 };
 
                 std::vector<RadTensor> tc = {
@@ -46168,7 +46148,7 @@ static void device_phase(const Plugin& pl) {
                 std::vector<RadParam> pc = {
                     PI("M", Mr), PI("N", Nr), PI("R", R), PS("dtype", "f32"),
                 };
-                run_tagged(rc, tc, pc);
+                run_case(rc, tc, pc, RAD_OK, /*instance=*/nullptr, shape_label(rc->name).c_str());
 
                 std::vector<RadTensor> tr = {
                     T(dxb, RAD_BF16, { Mr, Nr }),
@@ -46178,7 +46158,7 @@ static void device_phase(const Plugin& pl) {
                 std::vector<RadParam> pr = {
                     PI("M", Mr), PI("N", Nr), PI("R", R), PS("dtype", "bf16"),
                 };
-                run_tagged(rr, tr, pr);
+                run_case(rr, tr, pr, RAD_OK, /*instance=*/nullptr, shape_label(rr->name).c_str());
 
                 std::vector<int32_t> ic((size_t)(Mr * R)), ir((size_t)(Mr * R));
                 std::vector<float> vc((size_t)(Mr * R)), vr((size_t)(Mr * R));
@@ -46204,8 +46184,7 @@ static void device_phase(const Plugin& pl) {
                         }
                     }
                 }
-                ok(fmt("cast_rowtopk_f32 M=%lld N=%lld R=%lld matches host bf16-round top-R oracle",
-                       (long long)Mr, (long long)Nr, (long long)R).c_str(),
+                ok((shape_label(rc->name) + " matches host bf16-round top-R oracle").c_str(),
                    cast_ok && ref_ok, why);
                 dfree_all();
             }
