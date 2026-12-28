@@ -3978,7 +3978,7 @@ static void router_gemm_fused_case(const Plugin& pl) {
                             ? rg->init(ip.data(), (int)ip.size(), 0, 1, &inst) : RAD_E_INVAL;
         ok("router_gemm_topk_scatter init takes an instance", irc == RAD_OK && inst != nullptr,
            "rc=" + std::to_string(irc));
-        if (irc != RAD_OK || !inst) return;
+        if (irc != RAD_OK || !inst) { dfree_all(); return; }
     }
 
     for (const RgCase& c : cfgs) {
@@ -27894,6 +27894,7 @@ static void router_sigmoid_gemm_fused_case(const Plugin& pl) {
         !d_so[0] || !d_so[1] || !d_of[0] || !d_of[1] || !d_cn[0] || !d_cn[1] || !d_iv[0] ||
         !d_iv[1]) {
         ok("router_sigmoid_gemm_topk_scatter", false, "hipMalloc failed");
+        dfree_all();
         return;
     }
     st_memset(d_bz, 0, (size_t)maxNe * 4);
@@ -27907,7 +27908,7 @@ static void router_sigmoid_gemm_fused_case(const Plugin& pl) {
                             ? rg->init(ip.data(), (int)ip.size(), 0, 1, &inst) : RAD_E_INVAL;
         ok("router_sigmoid_gemm_topk_scatter init takes an instance",
            irc == RAD_OK && inst != nullptr, "rc=" + std::to_string(irc));
-        if (irc != RAD_OK || !inst) return;
+        if (irc != RAD_OK || !inst) { dfree_all(); return; }
         int churn_rc = RAD_OK;
         for (int i = 0; i < 4500 && churn_rc == RAD_OK; ++i) {
             void* tmp = nullptr;
@@ -28035,6 +28036,7 @@ static void router_sigmoid_gemm_fused_case(const Plugin& pl) {
         }
     }
     rg->fini(inst);
+    dfree_all();
 }
 
 /* moe_scatter_inv and moe_gather_inv against moe_scatter and moe_gather at GLM's shape (288 experts,
@@ -38761,7 +38763,12 @@ static void test_ar_rmsnorm_ihc_junction_4rank(const Plugin& pl, const std::vect
                                   PI("rows", ROWS), PS("dtype", "bf16"), PI("tail", 1) };
                 void* inst = nullptr;
                 int rc = row->init(ip, (int)(sizeof(ip) / sizeof(ip[0])), r, W, &inst);
-                if (rc != RAD_OK) { init_err.fetch_add(1); bar.wait(); return; }
+                if (rc != RAD_OK) {
+                    init_err.fetch_add(1);
+                    bar.wait();
+                    (void)hipStreamDestroy(st);
+                    return;
+                }
                 void *da=0,*db=0,*dwp=0,*dpost=0,*dh=0,*dfn=0,*dsc=0,*dbs=0,*dwn=0,*dxn=0,*dgw=0;
                 (void)hipMalloc(&da, M*N*2); (void)hipMalloc(&db, M*N*2); (void)hipMalloc(&dwp, N*4);
                 (void)hipMalloc(&dpost, M*HC*4); (void)hipMalloc(&dh, M*HC*N*2);
@@ -38779,6 +38786,14 @@ static void test_ar_rmsnorm_ihc_junction_4rank(const Plugin& pl, const std::vect
                 long long ginit = 1;
                 (void)hipMemcpy(dgw, &ginit, 8, hipMemcpyHostToDevice);
                 bar.wait();
+                if (init_err.load()) {
+                    row->fini(inst);
+                    (void)hipFree(da); (void)hipFree(db); (void)hipFree(dwp); (void)hipFree(dpost);
+                    (void)hipFree(dh); (void)hipFree(dfn); (void)hipFree(dsc); (void)hipFree(dbs);
+                    (void)hipFree(dwn); (void)hipFree(dxn); (void)hipFree(dgw);
+                    (void)hipStreamDestroy(st);
+                    return;
+                }
                 RadTensor ts[14] = {};
                 ts[0] = T(da, RAD_BF16, { M, N });
                 ts[1] = T(db, RAD_BF16, { M, N });
@@ -38941,7 +38956,12 @@ static void test_ar_rmsnorm_had_quant_i8g_4rank(const Plugin& pl, const std::vec
                 if (post) ip.push_back(PF("post_eps", post_eps));
                 void* inst = nullptr;
                 int rc = row->init(ip.data(), (int)ip.size(), r, W, &inst);
-                if (rc != RAD_OK) { init_err.fetch_add(1); bar.wait(); return; }
+                if (rc != RAD_OK) {
+                    init_err.fetch_add(1);
+                    bar.wait();
+                    (void)hipStreamDestroy(st);
+                    return;
+                }
                 void *dx = 0, *dr = 0, *dw = 0, *dwp = 0, *dq = 0, *ds = 0, *dy = 0, *dgw = 0;
                 (void)hipMalloc(&dx, (size_t)(M * N * 2 + 16));
                 if (use_res) (void)hipMalloc(&dr, (size_t)(M * rp * 2));
@@ -38964,6 +38984,19 @@ static void test_ar_rmsnorm_had_quant_i8g_4rank(const Plugin& pl, const std::vec
                 long long ginit = 1;
                 (void)hipMemcpy(dgw, &ginit, 8, hipMemcpyHostToDevice);
                 bar.wait();
+                if (init_err.load()) {
+                    row->fini(inst);
+                    (void)hipFree(dx);
+                    if (dr) (void)hipFree(dr);
+                    (void)hipFree(dw);
+                    if (dwp) (void)hipFree(dwp);
+                    (void)hipFree(dq);
+                    (void)hipFree(ds);
+                    (void)hipFree(dy);
+                    (void)hipFree(dgw);
+                    (void)hipStreamDestroy(st);
+                    return;
+                }
 
                 RadTensor ts[7] = {};
                 ts[0] = T(dx, RAD_BF16, { M, N });

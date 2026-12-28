@@ -1205,7 +1205,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_4rank_kernel(
         peers.flags[p] = pa.flags[p];
         peers.rank[p] = pa.rank[p];
     }
-    __shared__ float lds[THR / kWave];
+    __shared__ float lds[2][THR / kWave];
     __shared__ unsigned int s_seq, s_slot;
     const int bk = (int)blockIdx.x, nb = (int)gridDim.x;
     const uint32_t tid = threadIdx.x;
@@ -1262,7 +1262,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_4rank_kernel(
                 const float v = bf2f(xr[i]);
                 ss_p += v * v;
             }
-            rs_post = rsqrtf(block_sum<THR / kWave>(ss_p, lds) / (float)n + post_eps);
+            rs_post = rsqrtf(block_sum<THR / kWave>(ss_p, lds[0]) / (float)n + post_eps);
         }
 
         float ss = 0.0f;
@@ -1282,7 +1282,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_4rank_kernel(
             }
             ss += v * v;
         }
-        const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)n + eps);
+        const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds[1]) / (float)n + eps);
         norm_quant_row<WF32, THR, true, SUB>(nr, w, y ? y + (size_t)row * y_ld : nullptr,
                                              q + (size_t)row * q_ld, s, (size_t)row * s_ld, n, nkb,
                                              rs, wadd);

@@ -3067,7 +3067,7 @@ extern "C" int r2d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream
     const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
                              j.M * (long long)j.r.n * 2 <= in->host_slot_bytes;
     const long early_x = use_host_mb ? 0L : early;
-    const int max_split_blocks = in->single_card ? 16 : 32;
+    const int max_split_blocks = std::min(in->single_card ? 16 : 32, in->max_blocks);
     const int e = r2d_ar_ihc_junction_4rank(
         use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
         use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],

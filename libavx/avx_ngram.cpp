@@ -720,6 +720,7 @@ struct ReadRing {
                    long long stride, uint8_t* bounce) {
         const long long A = tf.align();
         const int tfd = tf.fd();
+        if (fd < 0 && !ring_sync_mode()) return RAD_E_IO;
         if (ring_sync_mode()) {
             for (unsigned i = 0; i < count; ++i) {
                 const long long a   = (long long)r[i].key & ~(A - 1);
@@ -780,6 +781,7 @@ struct ReadRing {
                 (void)::posix_fadvise(tfd, (off_t)page_offs[i], 4096, POSIX_FADV_WILLNEED);
             return;
         }
+        if (fd < 0) return;
         size_t pos = 0;
         while (pos < count) {
             const unsigned batch =
@@ -794,7 +796,7 @@ struct ReadRing {
                 s->off            = (uint64_t)page_offs[pos + i];
                 s->len            = 4096;
                 s->fadvise_advice = POSIX_FADV_WILLNEED;
-                s->user_data      = 0;
+                s->user_data      = ~0ULL;
                 sq_array[idx]     = idx;
                 ++tail;
             }
@@ -803,7 +805,11 @@ struct ReadRing {
             while (got < batch) {
                 const long rc = syscall(__NR_io_uring_enter, fd, to_submit, batch - got,
                                         IORING_ENTER_GETEVENTS, nullptr, (size_t)0);
-                if (rc < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) return;
+                if (rc < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
+                    shut();
+                    (void)init();
+                    return;
+                }
                 if (rc > 0) to_submit -= (unsigned)rc < to_submit ? (unsigned)rc : to_submit;
                 unsigned h = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
                 const unsigned tl = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);

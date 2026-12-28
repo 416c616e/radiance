@@ -138,8 +138,8 @@ struct EngramWire {
         const int64_t ah_rows = (multi ? K : 1) * kAheadChunks * T;
         ids = decl_b(b, nm.f("eg.ids"), RAD_I32, { id_rows, H },
                      multi ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
-        ahead = decl_b(b, nm.f("eg.ids_ahead"), RAD_I32, { ah_rows, H }, RAD_BUF_TRANSIENT,
-                       RAD_DOMAIN_HOST);
+        ahead = decl_b(b, nm.f("eg.ids_ahead"), RAD_I32, { ah_rows, H },
+                       multi ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
         if (multi) {
             pad_id = decl_b(b, nm.f("eg.pad_id"), RAD_I32, { 1 }, RAD_BUF_PERSIST,
                             RAD_DOMAIN_HOST);

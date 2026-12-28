@@ -4353,9 +4353,9 @@ int ref_engram_gate_ihc_attn_shape(const RadParam* p, int n_p, int operand, RadO
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0),
                   rows = gi(p, n_p, "rows", 0), group = gi(p, n_p, "group", 0);
     if (M < 1 || n < 1 || hc < 1 || (rows != hc && rows != 2 * hc)) return RAD_E_UNSUPPORTED;
-    if (group != 0 && (group != 128 || (n % 128) != 0)) return RAD_E_UNSUPPORTED;
+    if (group != 0 && ((group != 128 && group != 256) || (n % group) != 0)) return RAD_E_UNSUPPORTED;
     const bool post = rows == 2 * hc;
-    const bool codes = group == 128;
+    const bool codes = (group == 128 || group == 256);
     Opd o;
     o.t(D, { M, hc * n });                            /* key */
     o.t(D, { M, n });                                 /* val */
@@ -4374,7 +4374,7 @@ int ref_engram_gate_ihc_attn_shape(const RadParam* p, int n_p, int operand, RadO
     o.t(D, { M, n });                                 /* x */
     if (codes) {
         o.t((uint32_t)RAD_I8, { M, n });              /* xq */
-        o.t(F, { M, n / 128 });                       /* xs */
+        o.t(F, { M, n / group });                       /* xs */
     } else {
         o.skip();
         o.skip();

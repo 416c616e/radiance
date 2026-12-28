@@ -1103,7 +1103,7 @@ struct Dfly {
                                 RAD_INT("n_vocab", s.n_vocab), RAD_STR("dtype", "bf16") },
                               { token }, { prev }, { pe });
             st.op_en = decl_rmsnorm(b, S, E, s.eps, c_enorm, pe, ccat);
-            if (calib_dir() == nullptr && qplans(c_d) &&
+            if (!taps_on() && calib_dir() == nullptr && qplans(c_d) &&
                 c_d.lin.form.rot &&
                 (c_d.lin.g8 == RAD_SCALE_GROUP || c_d.lin.g8 == 256) &&
                 lc_cw % c_d.lin.g8 == 0 && rad_op_declared(b, "gate_had_quant_i8g")) {

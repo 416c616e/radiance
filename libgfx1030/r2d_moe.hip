@@ -661,8 +661,8 @@ void gather_inv_had_quant_kernel(
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 5));
-    const uint32_t g    = blockIdx.x;
-    const uint32_t t    = blockIdx.y;
+    const uint32_t t    = blockIdx.x;
+    const uint32_t g    = blockIdx.y;
     const uint32_t c0   = g * GROUP + wave * 128u + lane * 4u;
 
     float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -816,7 +816,8 @@ extern "C" int r2d_rad_moe_gather_inv_had_quant_i8g(const RadArgs* a, RadStream 
     R2dChainScope r2d_chs_(r2d_chain_small(a, 1024));
     const bool chain = r2d_chain_flag();
     const bool f32w  = (ew->dtype == RAD_F32);
-    const dim3 grid((unsigned)(n / grp), (unsigned)M);
+    if ((n / grp) > 65535) return R2D_NO(RAD_E_SHAPE);
+    const dim3 grid((unsigned)M, (unsigned)(n / grp));
     const dim3 block((unsigned)((grp / 128) * 32));
     int rc = RAD_OK;
 #define R2D_GQ_EMIT(F32_, G_, CH_)                                                                \

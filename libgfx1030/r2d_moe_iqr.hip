@@ -59,6 +59,7 @@
 #include "r2d_q8.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -2204,13 +2205,15 @@ struct MoeIqrGatedCtrBlock {
     unsigned int* base = nullptr;
     int next = 0;
     int live = 0;
+    MoeIqrGatedCtrBlock* next_blk = nullptr;
 };
 struct MoeIqrGatedInst {
     int dev = 0;
+    MoeIqrGatedCtrBlock* blk = nullptr;
     unsigned int* ctr = nullptr;
 };
 std::mutex g_mig_mu;
-std::map<int, MoeIqrGatedCtrBlock> g_mig_blocks;
+std::map<int, MoeIqrGatedCtrBlock*> g_mig_blocks;
 
 /* Grid: dim3(fc_max / 16, T), block: dim3(KW * 2 * 32).
  * Waves 0..KW-1 compute gate tile `tin`; waves KW..2*KW-1 compute up tile `fc/16 + tin`.
@@ -2383,7 +2386,8 @@ int moe_iqr_gated_launch(const RadArgs* a, RadStream stream, int ncls) {
     const long long top_k    = r2d_geti_or(a, "top_k", 0);
     const long long a_group  = r2d_geti_or(a, "a_group", kBlock);
     const float limit        = (float)r2d_getf(a, "limit", 0.0);
-    if (parts != 2 || n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || limit < 0.0f)
+    if (parts != 2 || n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 ||
+        !std::isfinite(limit) || limit < 0.0f)
         return R2D_NO(RAD_E_SHAPE);
     if (r2d_geti_or(a, "group", kBlock) != (long long)kBlock) return R2D_NO(RAD_E_SHAPE);
     if (a_group != (long long)kBlock && a_group != 2 * (long long)kBlock)
@@ -2431,15 +2435,19 @@ int moe_iqr_gated_launch(const RadArgs* a, RadStream stream, int ncls) {
     const long long s_ld = r2d_rows_pitch(Sout, fc_max / 128, &Ts);
     const long long a_ld = r2d_rows_pitch(Aq, K, &M);
     const long long as_ld = r2d_rows_pitch(As, K / a_group, &Ms);
+    const char* ord = r2d_gets(a, "a_order");
+    if (ord && std::strcmp(ord, "token") != 0 && std::strcmp(ord, "sorted") != 0)
+        return R2D_NO(RAD_E_UNSUPPORTED);
+    const bool a_sorted = ord && !std::strcmp(ord, "sorted");
     const long long max_m = (ncls == 2) ? 8LL : 1LL;
-    if (q_ld < 0 || s_ld < 0 || a_ld < 0 || as_ld < 0 || T <= 0 || Ts < T || M < 1 || M > max_m || Ms < M)
+    if (q_ld < 0 || s_ld < 0 || a_ld < 0 || as_ld < 0 || T <= 0 || Ts < T || M < 1 || Ms < M)
         return R2D_NO(RAD_E_SHAPE);
-    if (T > M * top_k || T * (fc_max / 128) > kMoeGatedCtrStride)
+    if (a_sorted ? (M < T) : (M > max_m || T > M * top_k))
+        return R2D_NO(RAD_E_SHAPE);
+    if (T * (fc_max / 128) > kMoeGatedCtrStride)
         return R2D_NO(RAD_E_SHAPE);
     if (!a->scratch || a->scratch_bytes < T * fc_max * (long long)sizeof(uint16_t))
         return R2D_NO(RAD_E_SCRATCH);
-    const char* ord = r2d_gets(a, "a_order");
-    const bool a_sorted = ord && !std::strcmp(ord, "sorted");
     const uint32_t inv_k = top_k == 1 ? 0u : (uint32_t)(((uint64_t)1 << 32) / (uint64_t)top_k + 1u);
     const uint32_t mode = (a_sorted ? 1u : 0u) | (a_group == 2 * (long long)kBlock ? 8u : 0u);
     const bool chain = r2d_geti_or(a, "chain", 0) != 0;
@@ -2486,8 +2494,8 @@ extern "C" int r2d_rad_moe_gemm_iqr_mod4_gated_init(const RadParam*, int, int, i
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return R2D_NO(RAD_E_DEVICE);
     std::lock_guard<std::mutex> lk(g_mig_mu);
-    MoeIqrGatedCtrBlock& blk = g_mig_blocks[dev];
-    if (!blk.base) {
+    MoeIqrGatedCtrBlock*& head = g_mig_blocks[dev];
+    if (!head || head->next >= kMoeGatedCtrSlots) {
         const size_t bytes = (size_t)kMoeGatedCtrSlots * kMoeGatedCtrStride * sizeof(unsigned int);
         void* p = nullptr;
         if (hipMalloc(&p, bytes) != hipSuccess) return R2D_NO(RAD_E_NOMEM);
@@ -2495,15 +2503,17 @@ extern "C" int r2d_rad_moe_gemm_iqr_mod4_gated_init(const RadParam*, int, int, i
             (void)hipFree(p);
             return R2D_NO(RAD_E_DEVICE);
         }
-        blk.base = (unsigned int*)p;
-        blk.next = 0;
+        MoeIqrGatedCtrBlock* nb = new MoeIqrGatedCtrBlock;
+        nb->base = (unsigned int*)p;
+        nb->next_blk = head;
+        head = nb;
     }
-    if (blk.next >= kMoeGatedCtrSlots) return R2D_NO(RAD_E_FULL);
     MoeIqrGatedInst* in = new MoeIqrGatedInst;
     in->dev = dev;
-    in->ctr = blk.base + (size_t)blk.next * kMoeGatedCtrStride;
-    ++blk.next;
-    ++blk.live;
+    in->blk = head;
+    in->ctr = head->base + (size_t)head->next * kMoeGatedCtrStride;
+    ++head->next;
+    ++head->live;
     *out = in;
     return RAD_OK;
 }
@@ -2512,14 +2522,21 @@ extern "C" void r2d_rad_moe_gemm_iqr_mod4_gated_fini(void* inst) {
     MoeIqrGatedInst* in = (MoeIqrGatedInst*)inst;
     if (!in) return;
     std::lock_guard<std::mutex> lk(g_mig_mu);
-    auto it = g_mig_blocks.find(in->dev);
-    if (it != g_mig_blocks.end() && it->second.live > 0 && --it->second.live == 0) {
+    MoeIqrGatedCtrBlock* blk = in->blk;
+    if (blk && blk->live > 0 && --blk->live == 0) {
         int prev = 0;
         const bool moved = hipGetDevice(&prev) == hipSuccess && prev != in->dev &&
                            hipSetDevice(in->dev) == hipSuccess;
-        (void)hipFree(it->second.base);
+        (void)hipFree(blk->base);
         if (moved) (void)hipSetDevice(prev);
-        g_mig_blocks.erase(it);
+        auto it = g_mig_blocks.find(in->dev);
+        if (it != g_mig_blocks.end()) {
+            MoeIqrGatedCtrBlock** pp = &it->second;
+            while (*pp && *pp != blk) pp = &(*pp)->next_blk;
+            if (*pp == blk) *pp = blk->next_blk;
+            if (!it->second) g_mig_blocks.erase(it);
+        }
+        delete blk;
     }
     delete in;
 }

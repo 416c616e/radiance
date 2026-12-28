@@ -1988,6 +1988,7 @@ __global__ __launch_bounds__(kThreads) void logits_gemm_cols_kernel(
 static int logits_gemm_bf16_dispatch(const uint16_t* a, const uint16_t* w, float* c,
                                      int M, int K, int N, int a_ld, int c_ld,
                                      bool chain, RadStream stream) {
+    if (K % (int)kLgVec) return R2D_NO(RAD_E_SHAPE);
     /* Keep K == 4096 on logits_gemm_kernel so logits_gemm_bf16_cols stays byte-identical to
      * logits_gemm_bf16 (asserted by r2d_selftest --case logits_gemm_bf16_cols). */
     const bool fast = K >= 256 && (K % 256) == 0 && K != 4096 && (a_ld % 8) == 0 &&
