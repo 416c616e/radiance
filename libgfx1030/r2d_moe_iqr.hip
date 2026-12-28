@@ -2198,7 +2198,7 @@ extern "C" int64_t r2d_rad_moe_gemm_iqr_scratch(const RadArgs* a) { return moe_i
 namespace {
 
 constexpr int kMoeGatedCtrSlots  = 256;
-constexpr int kMoeGatedCtrStride = 2048;
+constexpr int kMoeGatedCtrStride = 4096;
 
 struct MoeIqrGatedCtrBlock {
     unsigned int* base = nullptr;
@@ -2431,7 +2431,7 @@ int moe_iqr_gated_launch(const RadArgs* a, RadStream stream, int ncls) {
     const long long s_ld = r2d_rows_pitch(Sout, fc_max / 128, &Ts);
     const long long a_ld = r2d_rows_pitch(Aq, K, &M);
     const long long as_ld = r2d_rows_pitch(As, K / a_group, &Ms);
-    const long long max_m = (ncls == 2 && n_expert >= 256) ? 8LL : 1LL;
+    const long long max_m = (ncls == 2) ? 8LL : 1LL;
     if (q_ld < 0 || s_ld < 0 || a_ld < 0 || as_ld < 0 || T <= 0 || Ts < T || M < 1 || M > max_m || Ms < M)
         return R2D_NO(RAD_E_SHAPE);
     if (T > M * top_k || T * (fc_max / 128) > kMoeGatedCtrStride)

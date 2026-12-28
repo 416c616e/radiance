@@ -350,8 +350,8 @@ struct Dfly {
          * (mla_row_norm_rope_store), and the residual add with the norm after it (add_rmsnorm). */
         rad_op op_attn_norm_q = 0, op_qa_norm_q = 0, op_ffn_norm_q = 0, op_row_q = 0,
                op_expand_q = 0, op_gated = 0, op_final_add = 0;
-        /* fused exact AR + residual add + next rmsnorm_had_quant_i8g (world == 2). */
-        rad_op op_ar_ffn_norm_q = 0, op_ar_next_norm_q = 0;
+        /* fused exact AR + [optional post-norm +] residual add + next rmsnorm_had_quant_i8g. */
+        rad_op op_ar_ffn_norm_q = 0, op_ar_post_ffn_norm_q = 0, op_ar_next_norm_q = 0;
         bool ra = false;   /* whether q_a writes `qa_raw` (the fused q residual norm reads it) */
         rad_op op_tap_tab = 0;
         Tap t_in{}, t_qres{}, t_row{}, t_gate{}, t_oproj{}, t_out{}, t_mid{}, t_ffn_in{}, t_mlp{},
@@ -962,6 +962,16 @@ struct Dfly {
                                               RAD_INT("wire", 0) },
                                             { d.ffn_norm }, { o, x },
                                             { o, x, d.p_gu.lin.q8, d.p_gu.lin.s8, xn });
+            } else if (d.post && s.world == 4 && !taps_on() && calib_dir() == nullptr &&
+                       d.op_ffn_norm_q && rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")) {
+                d.op_ar_post_ffn_norm_q = mk_opt(b, "ar_rmsnorm_post_had_quant_i8g",
+                                                 { RAD_RANGE("M", 1, Md), RAD_INT("n", E),
+                                                   RAD_F64("eps", s.eps), RAD_F64("post_eps", s.eps),
+                                                   RAD_INT("group", d.p_gu.lin.g8),
+                                                   RAD_INT("world_size", s.world),
+                                                   RAD_STR("dtype", "bf16"), RAD_INT("wire", 0) },
+                                                 { d.ffn_norm, d.post_norm }, { o, x },
+                                                 { o, x, d.p_gu.lin.q8, d.p_gu.lin.s8, xn });
             }
             d.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, Md), RAD_INT("n", F), RAD_STR("dtype", "bf16") },
                            {}, { ffgu }, { ffo });
@@ -1433,7 +1443,12 @@ struct Dfly {
                 RAD_ISSUE_N(c, d.op_gmul, M, brows(ao, M), brows(gt, M), brows(ag, M));
             }
             run(c, d.p_out, ag, o, M, xq);
-            if (d.op_ar_ffn_norm_q) {
+            if (d.op_ar_post_ffn_norm_q) {
+                RAD_ISSUE_N(c, d.op_ar_post_ffn_norm_q, M, brows(o, M), brows(x, M),
+                            RAD_W(d.ffn_norm), brows(d.p_gu.lin.q8, M), brows(d.p_gu.lin.s8, M),
+                            brows(xn, M), RAD_W(d.post_norm));
+                if (kb->stream) kv_stage_next(c, kvg, d.kvl);
+            } else if (d.op_ar_ffn_norm_q) {
                 RAD_ISSUE_N(c, d.op_ar_ffn_norm_q, M, brows(o, M), brows(x, M), RAD_W(d.ffn_norm),
                             brows(d.p_gu.lin.q8, M), brows(d.p_gu.lin.s8, M), brows(xn, M));
                 if (kb->stream) kv_stage_next(c, kvg, d.kvl);

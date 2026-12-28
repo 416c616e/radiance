@@ -223,66 +223,64 @@ __global__ void __launch_bounds__(128) logits_k128_i8_kernel(
     const int k8 = lane & 7;
     const int k0 = k8 << 4;
     const int n_base = ((int)blockIdx.x * 4 + wave) * (4 * RN) + sub * RN;
-    if (n_base >= N) {
-        if constexpr (CH::on) r2d_chain_done();
-        return;
-    }
-    const int m0 = (int)blockIdx.y * MT;
-    const int mt = min(MT, M - m0);
+    if (n_base < N) {
+        const int m0 = (int)blockIdx.y * MT;
+        const int mt = min(MT, M - m0);
 
-    typedef uint32_t lm_u32x4 __attribute__((ext_vector_type(4)));
-    typedef __attribute__((ext_vector_type(2))) _Float16 lm_f16x2;
+        typedef uint32_t lm_u32x4 __attribute__((ext_vector_type(4)));
+        typedef __attribute__((ext_vector_type(2))) _Float16 lm_f16x2;
 
-    uint32_t xh[MT][8];
-#pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        const int rm = m < mt ? (m0 + m) : (M - 1);
-        const uint16_t* xr = x + (long)rm * a_ld + k0;
-        const uint4 xv0 = *(const uint4*)xr;
-        const uint4 xv1 = *(const uint4*)(xr + 8);
-        const uint32_t xw[8] = { xv0.x, xv0.y, xv0.z, xv0.w, xv1.x, xv1.y, xv1.z, xv1.w };
-#pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            xh[m][e] = __builtin_bit_cast(uint32_t,
-                (lm_f16x2)__builtin_amdgcn_cvt_pkrtz(
-                    __uint_as_float(xw[e] << 16), __uint_as_float(xw[e] & 0xffff0000u)));
-        }
-    }
-
-#pragma unroll
-    for (int r = 0; r < RN; ++r) {
-        const int n = n_base + r;
-        if (n >= N) break;
-        const uint8_t* wr = w + (long)n * stride;
-        const float wsc = bf16_to_f32(*(const uint16_t*)(wr + 128));
-        const lm_u32x4 wb = __builtin_nontemporal_load((const lm_u32x4*)(wr + k0));
-        uint32_t wh[8];
-#pragma unroll
-        for (int d = 0; d < 4; ++d) {
-            const uint32_t v = wb[d];
-            const float f0 = (float)(int8_t)(v);
-            const float f1 = (float)(int8_t)(v >> 8);
-            const float f2 = (float)(int8_t)(v >> 16);
-            const float f3 = (float)(int8_t)(v >> 24);
-            wh[2 * d + 0] = __builtin_bit_cast(uint32_t, (lm_f16x2)__builtin_amdgcn_cvt_pkrtz(f0, f1));
-            wh[2 * d + 1] = __builtin_bit_cast(uint32_t, (lm_f16x2)__builtin_amdgcn_cvt_pkrtz(f2, f3));
-        }
+        uint32_t xh[MT][8];
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
-            if (m >= mt) break;
-            float part = 0.0f;
+            const int rm = m < mt ? (m0 + m) : (M - 1);
+            const uint16_t* xr = x + (long)rm * a_ld + k0;
+            const uint4 xv0 = *(const uint4*)xr;
+            const uint4 xv1 = *(const uint4*)(xr + 8);
+            const uint32_t xw[8] = { xv0.x, xv0.y, xv0.z, xv0.w, xv1.x, xv1.y, xv1.z, xv1.w };
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                part = __builtin_amdgcn_fdot2(
-                    __builtin_bit_cast(lm_f16x2, xh[m][e]),
-                    __builtin_bit_cast(lm_f16x2, wh[e]),
-                    part, false);
+                xh[m][e] = __builtin_bit_cast(uint32_t,
+                    (lm_f16x2)__builtin_amdgcn_cvt_pkrtz(
+                        __uint_as_float(xw[e] << 16), __uint_as_float(xw[e] & 0xffff0000u)));
             }
-            float acc = fmaf(wsc, part, 0.0f);
-            acc += r2d_xor_lane<4>(acc);
-            acc += r2d_xor_lane<2>(acc);
-            acc += r2d_xor_lane<1>(acc);
-            if (k8 == 0) y[(long)(m0 + m) * c_ld + n] = acc;
+        }
+
+#pragma unroll
+        for (int r = 0; r < RN; ++r) {
+            const int n = n_base + r;
+            if (n >= N) break;
+            const uint8_t* wr = w + (long)n * stride;
+            const float wsc = bf16_to_f32(*(const uint16_t*)(wr + 128));
+            const lm_u32x4 wb = __builtin_nontemporal_load((const lm_u32x4*)(wr + k0));
+            uint32_t wh[8];
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                const uint32_t v = wb[d];
+                const float f0 = (float)(int8_t)(v);
+                const float f1 = (float)(int8_t)(v >> 8);
+                const float f2 = (float)(int8_t)(v >> 16);
+                const float f3 = (float)(int8_t)(v >> 24);
+                wh[2 * d + 0] = __builtin_bit_cast(uint32_t, (lm_f16x2)__builtin_amdgcn_cvt_pkrtz(f0, f1));
+                wh[2 * d + 1] = __builtin_bit_cast(uint32_t, (lm_f16x2)__builtin_amdgcn_cvt_pkrtz(f2, f3));
+            }
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m >= mt) break;
+                float part = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    part = __builtin_amdgcn_fdot2(
+                        __builtin_bit_cast(lm_f16x2, xh[m][e]),
+                        __builtin_bit_cast(lm_f16x2, wh[e]),
+                        part, false);
+                }
+                float acc = fmaf(wsc, part, 0.0f);
+                acc += r2d_xor_lane<4>(acc);
+                acc += r2d_xor_lane<2>(acc);
+                acc += r2d_xor_lane<1>(acc);
+                if (k8 == 0) y[(long)(m0 + m) * c_ld + n] = acc;
+            }
         }
     }
     if constexpr (CH::on) r2d_chain_done();

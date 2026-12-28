@@ -1714,6 +1714,8 @@ static const RadConstraint cRmsNormPostI8g[] = {
     C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
 };
 extern "C" int r2d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
+extern "C" int r2d_rad_ar_rmsnorm_post_had_quant_i8g_4rank(const RadArgs*, RadStream);
+extern "C" int r2d_shape_ar_rmsnorm_post_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
 
 static const RadConstraint cArRmsNormHadQuantI8g[] = {
     C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
@@ -1721,6 +1723,11 @@ static const RadConstraint cArRmsNormHadQuantI8g[] = {
     C_P2P,
 };
 static const RadConstraint cArRmsNormHadQuantI8g4Rank[] = {
+    C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 4), C_EQ("wire", 0),
+    C_P2P,
+};
+static const RadConstraint cArRmsNormPostHadQuantI8g4Rank[] = {
     C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
     C_EQ("world_size", 4), C_EQ("wire", 0),
     C_P2P,
@@ -6849,6 +6856,17 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_rmsnorm_had_quant_i8g_4rank, nullptr,
   nullptr, nullptr, r2d_shape_ar_rmsnorm_had_quant_i8g },
 
+{ "ar_rmsnorm_post_had_quant_i8g_4rank", "ar_rmsnorm_post_had_quant_i8g", "quant",
+  "the four-rank exact all-reduce and branch post-norm (post_eps), residual add, next pre-norm "
+  "(eps), 128-wide Hadamard and per-(row, 128) int8 quantisation in one chained kernel (DFly2.1 TP4)",
+  "exactly 4 ranks, wire 0 (exact); n a multiple of 128 and group 128; x unpitched; sp 0",
+  "bf16 in, int8 out with f32 scale per (row, 128) and optional bf16 unrotated norm out; "
+  "byte-identical to all_reduce(exact, 4rank) -> rmsnorm(w_post, post_eps) -> add -> rmsnorm_had_quant_i8g",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArRmsNormPostHadQuantI8g4Rank), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_rmsnorm_post_had_quant_i8g_4rank, nullptr,
+  nullptr, nullptr, r2d_shape_ar_rmsnorm_post_had_quant_i8g },
+
 { "ar_rmsnorm_had_quant_iq8r", "ar_rmsnorm_had_quant_i8g", "quant",
   "ar_rmsnorm_had_quant_i8g at IQ8R's group: each 128-wide half of a 256-column group rotated on "
   "its own, one int8 scale for the pair",
@@ -7919,14 +7937,14 @@ extern "C" int rad_kernel_chain(int i) {
         "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
         "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16",
         "engram_gate_bf16", "engram_gate_ihc_attn_bf16",
-        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "gemm_bf16_nt_bias_tiled"
+        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_post_had_quant_i8g_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "gemm_bf16_nt_bias_tiled"
     };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;
     static const char* const kChainedHostTwins[] = {
         "ar_mhc_post_3rank_host", "ar_hc_write_host", "ar_gather_hc_write_host",
         "ar_hc_write_3rank_host", "ar_gather_hc_write_3rank_host",
-        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host", "ar_rmsnorm_ihc_junction_4rank_host", "ar_rmsnorm_had_quant_i8g_4rank_host",
+        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host", "ar_rmsnorm_ihc_junction_4rank_host", "ar_rmsnorm_had_quant_i8g_4rank_host", "ar_rmsnorm_post_had_quant_i8g_4rank_host",
     };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;
@@ -7989,6 +8007,7 @@ extern "C" int rad_kernel_collective(int i) {
         r2d_rad_ar_rmsnorm_quant_i8_4rank,
         r2d_rad_ar_rmsnorm_ihc_junction_4rank,
         r2d_rad_ar_rmsnorm_had_quant_i8g_4rank,
+        r2d_rad_ar_rmsnorm_post_had_quant_i8g_4rank,
         r2d_rad_ar_mhc_post_collapse_rmsnorm, r2d_rad_ar_mhc_post_4rank,
         r2d_rad_hc_wread_ar,
         r2d_rad_hc_gwread_ar,

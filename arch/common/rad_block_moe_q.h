@@ -2244,32 +2244,42 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const Cohort& co = cohorts[0];
         const char* const dtype = edtype_of(co, 0);
         if (dtype && !std::strcmp(dtype, "i8a8h")) {
-            const int64_t m_hi = (ncls == 2 && co.len >= 256) ? (c.rows < 8 ? c.rows : 8) : 1;
-            const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
-            std::vector<RadParam> pg = {
-                RAD_RANGE("M", 1, m_hi),
-                RAD_INT("N", gu * wq[0]), RAD_INT("K", g.n_embd),
-                RAD_INT("n_expert", co.len), RAD_INT("top_k", c.top_k),
-                RAD_INT("group", RAD_SCALE_GROUP),
-                RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
-            };
+            int64_t fc_max = wq[0] > wq[1] ? wq[0] : wq[1];
             if (ncls == 4) {
-                pg.push_back(RAD_INT("N_1", gu * wq[1])); pg.push_back(RAD_INT("K_1", g.n_embd));
-                pg.push_back(RAD_INT("N_2", gu * wq[2])); pg.push_back(RAD_INT("K_2", g.n_embd));
-                pg.push_back(RAD_INT("N_3", gu * wq[3])); pg.push_back(RAD_INT("K_3", g.n_embd));
-            } else {
-                pg.push_back(RAD_INT("N_odd", gu * wq[1])); pg.push_back(RAD_INT("K_odd", g.n_embd));
+                if (wq[2] > fc_max) fc_max = wq[2];
+                if (wq[3] > fc_max) fc_max = wq[3];
             }
-            pg.push_back(RAD_INT("parts", gu));
-            pg.push_back(RAD_INT("a_group", gin_g));
-            if (c.swiglu_limit > 0.0) pg.push_back(RAD_F64("limit", c.swiglu_limit));
-            const char* const op_name =
-                ncls == 4 ? "moe_gemm_q_mod4_gated" : "moe_gemm_q_iqr_gated";
-            rad_op hg = decl_q(op_name, pg.data(), (int)pg.size(), tab, true);
-            if (hg) {
-                op_gu_gated_m1 = rw(b, hg, {gin_q, gin_s, w.sorted, w.eoff},
-                                    {down_eff.cq(), down_eff.cs()});
-                gu_gated_m1_rows = m_hi;
+            const int64_t g_per_tok = c.top_k * (fc_max / 128);
+            const int64_t m_ctr = g_per_tok > 0 ? (4096 / g_per_tok) : 0;
+            int64_t m_hi = (ncls == 2 && co.len >= 256) ? (c.rows < 8 ? c.rows : 8) : 1;
+            if (m_hi > m_ctr) m_hi = m_ctr;
+            if (m_hi >= 1) {
+                const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
+                std::vector<RadParam> pg = {
+                    RAD_RANGE("M", 1, m_hi),
+                    RAD_INT("N", gu * wq[0]), RAD_INT("K", g.n_embd),
+                    RAD_INT("n_expert", co.len), RAD_INT("top_k", c.top_k),
+                    RAD_INT("group", RAD_SCALE_GROUP),
+                    RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
+                };
+                if (ncls == 4) {
+                    pg.push_back(RAD_INT("N_1", gu * wq[1])); pg.push_back(RAD_INT("K_1", g.n_embd));
+                    pg.push_back(RAD_INT("N_2", gu * wq[2])); pg.push_back(RAD_INT("K_2", g.n_embd));
+                    pg.push_back(RAD_INT("N_3", gu * wq[3])); pg.push_back(RAD_INT("K_3", g.n_embd));
+                } else {
+                    pg.push_back(RAD_INT("N_odd", gu * wq[1])); pg.push_back(RAD_INT("K_odd", g.n_embd));
+                }
+                pg.push_back(RAD_INT("parts", gu));
+                pg.push_back(RAD_INT("a_group", gin_g));
+                if (c.swiglu_limit > 0.0) pg.push_back(RAD_F64("limit", c.swiglu_limit));
+                const char* const op_name =
+                    ncls == 4 ? "moe_gemm_q_mod4_gated" : "moe_gemm_q_iqr_gated";
+                rad_op hg = decl_q(op_name, pg.data(), (int)pg.size(), tab, true);
+                if (hg) {
+                    op_gu_gated_m1 = rw(b, hg, {gin_q, gin_s, w.sorted, w.eoff},
+                                        {down_eff.cq(), down_eff.cs()});
+                    gu_gated_m1_rows = m_hi;
+                }
             }
         }
     }

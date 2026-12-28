@@ -1132,6 +1132,24 @@ extern "C" int r2d_shape_ar_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, in
     R2D_PICK(l);
 }
 
+extern "C" int r2d_shape_ar_rmsnorm_post_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                       RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", R2D_FP8_BLOCK);
+    if (g != R2D_FP8_BLOCK && g != R2D_I8_GROUP_WIDE) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M, n),      /* inout: the message and the input */
+        opd((uint32_t)RAD_BF16, M, n),      /* inout: residual stream */
+        opd((uint32_t)RAD_F32,  n),         /* pre-norm weight (f32 or bf16) */
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
+        opd((uint32_t)RAD_BF16, M, n),      /* optional unrotated bf16 norm out */
+        opd((uint32_t)RAD_F32,  n),         /* post-norm weight (f32 or bf16) */
+    };
+    R2D_PICK(l);
+}
+
 /* ==========================================================================================
  * GEMM, dequant and the row top-R (shims in the r2d_gemm_*.hip units, r2d_dequant_w4_bf16.hip and
  * r2d_rowtopk_bf16.hip).
