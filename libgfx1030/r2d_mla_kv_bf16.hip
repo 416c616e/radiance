@@ -645,6 +645,121 @@ __global__ __launch_bounds__(kQThreads) void kv_expand_gate_quant(
     if constexpr (CH::on) r2d_chain_done();
 }
 
+/* Fast low-LDS streaming GEMV for mla_expand_gate_had_quant_i8g (M <= 16, group=128 or 256):
+ * 16 waves/block (512 threads = 1 WGP / 2 CUs). Each wave computes QG/16 output columns (8 for
+ * QG=128, 16 for QG=256) using the exact BF16->FP32 FMA order of kv_expand_gemv_kernel, holds
+ * RT (1..4) rows of K=512 x in registers across all columns, double-buffers kv_b with col 0
+ * prefetched before r2d_chain_wait_vec(), stages [RT][QG] gated bf16 in <=2 KiB LDS, then
+ * runs in-register r2d_fwht_wave<128> + symmetric i8 quant (one wave per row).
+ * Zero ds_bpermute_b32, zero flat_load, PRIV=0, bit-identical to kv_expand_gemv + had_quant_i8g. */
+template <int RT, int QG, typename CH>
+__global__ __launch_bounds__(512) void kv_expand_gate_quant_gemv_kernel(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const uint16_t* __restrict__ g,
+    signed char* __restrict__ q, float* __restrict__ sc, uint16_t* __restrict__ y, KvQuantMeta m) {
+    typedef __attribute__((address_space(1))) const r2d_u32x4* g_u4;
+    typedef __bf16 kv_bf162 __attribute__((ext_vector_type(2)));
+    constexpr int kColsPerWave = QG / 16; /* 8 for QG=128, 16 for QG=256 */
+
+    const int tid  = (int)threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int head = (int)blockIdx.y;
+    const int r0   = (int)blockIdx.z * RT;
+    const int col0 = (int)blockIdx.x * QG;
+    const int o_base = col0 + wave * kColsPerWave;
+
+    const uint16_t* const wh = w + ((long)head * kRows + kKd + o_base) * m.wp;
+    /* Prefetch column 0 of static kv_b before r2d_chain_wait_vec(). */
+    r2d_u32x4 w0 = *(g_u4)(wh + lane * 8);
+    r2d_u32x4 w1 = *(g_u4)(wh + 256 + lane * 8);
+
+    if constexpr (CH::on) r2d_chain_wait_vec();
+
+    const uint16_t* const xh = x + (long)head * kLatent;
+    r2d_u32x4 x0[RT], x1[RT];
+#pragma unroll
+    for (int i = 0; i < RT; ++i) {
+        const int tg = (r0 + i < m.rows) ? (r0 + i) : (m.rows - 1);
+        const uint16_t* const xr = xh + (long)tg * m.xr;
+        x0[i] = *(g_u4)(xr + lane * 8);
+        x1[i] = *(g_u4)(xr + 256 + lane * 8);
+    }
+
+    __shared__ uint16_t s_ag[RT][QG];
+
+#pragma unroll 1
+    for (int j = 0; j < kColsPerWave; ++j) {
+        r2d_u32x4 nw0, nw1;
+        if (j + 1 < kColsPerWave) {
+            const uint16_t* const wn = wh + (long)(j + 1) * m.wp;
+            nw0 = *(g_u4)(wn + lane * 8);
+            nw1 = *(g_u4)(wn + 256 + lane * 8);
+        }
+        const kv_bf162* const wp0 = (const kv_bf162*)&w0;
+        const kv_bf162* const wp1 = (const kv_bf162*)&w1;
+        const int col_local = wave * kColsPerWave + j;
+        const int o = col0 + col_local;
+#pragma unroll
+        for (int i = 0; i < RT; ++i) {
+            const kv_bf162* const xp0 = (const kv_bf162*)&x0[i];
+            const kv_bf162* const xp1 = (const kv_bf162*)&x1[i];
+            float a = 0.0f;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) a = r2d_fdot2_f32_bf16(xp0[p], wp0[p], a);
+#pragma unroll
+            for (int p = 0; p < 4; ++p) a = r2d_fdot2_f32_bf16(xp1[p], wp1[p], a);
+            const float v = r2d_wave_sum(a);
+            if (lane == 0 && r0 + i < m.rows) {
+                const long t = r0 + i;
+                uint16_t ob = f32_to_bf16(v);
+                const uint16_t gv = g[t * m.gr + (long)head * kVd + o];
+                ob = f32_to_bf16(bf16_to_f32(ob) * kvp_sigmoid(bf16_to_f32(gv)));
+                s_ag[i][col_local] = ob;
+                if (y) y[t * m.yr + (long)head * kVd + o] = ob;
+            }
+        }
+        if (j + 1 < kColsPerWave) { w0 = nw0; w1 = nw1; }
+    }
+    __syncthreads();
+
+    if (wave < RT) {
+        const long t = r0 + wave;
+        if (t < m.rows) {
+            if constexpr (QG == 128) {
+                float v[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) v[j] = bf16_to_f32(s_ag[wave][lane * 4 + j]);
+                r2d_fwht_wave<128>(v, lane);
+                float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+                mx = r2d_wave_max(mx);
+                const float s = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+                if (lane == 0) sc[t * m.sr + head * 2 + blockIdx.x] = s;
+                *(uint32_t*)(q + t * m.qr + (long)head * kVd + (long)blockIdx.x * 128 + lane * 4) =
+                    q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / s);
+            } else {
+                float v0[4], v1[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    v0[j] = bf16_to_f32(s_ag[wave][lane * 4 + j]);
+                    v1[j] = bf16_to_f32(s_ag[wave][128 + lane * 4 + j]);
+                }
+                r2d_fwht_wave<128>(v0, lane);
+                r2d_fwht_wave<128>(v1, lane);
+                float mx0 = fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3])));
+                float mx1 = fmaxf(fmaxf(fabsf(v1[0]), fabsf(v1[1])), fmaxf(fabsf(v1[2]), fabsf(v1[3])));
+                float mx = r2d_wave_max(fmaxf(mx0, mx1));
+                const float s = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+                if (lane == 0) sc[t * m.sr + head] = s;
+                const float inv_s = 1.0f / s;
+                signed char* const base = q + t * m.qr + (long)head * kVd;
+                *(uint32_t*)(base + lane * 4) = q8_pack4<true>(v0[0], v0[1], v0[2], v0[3], inv_s);
+                *(uint32_t*)(base + 128 + lane * 4) = q8_pack4<true>(v1[0], v1[1], v1[2], v1[3], inv_s);
+            }
+        }
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
 /* The launch: grid (column blocks, heads, token groups of 16 MB). */
 template <bool ABSORB, int MB, int NC, bool VEC, bool GATE, bool ROT, typename CH, int NW = 4>
 int kvp_emit(RadStream s, unsigned heads, const uint16_t* x, const uint16_t* w, const uint16_t* g,
@@ -1267,6 +1382,26 @@ extern "C" int r2d_rad_mla_expand_gate_had_quant_i8g(const RadArgs* a, RadStream
     /* At prefill heights (M > 64), MB=4 shares kv_b across 64 tokens per block (4x less
      * weight HBM traffic) while reusing the same 36 KiB LDS across token tiles. */
     const unsigned gx = (unsigned)(kVd / grp);
+    const bool ch = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    if (M <= 16) {
+        const int rt = M <= 4 ? 1 : M <= 8 ? 2 : 4;
+        const unsigned zt_g = (unsigned)((M + rt - 1) / rt);
+        const dim3 grid_g(gx, (unsigned)h, zt_g);
+#define KVQG_EMIT(RT_, QG_)                                                                        \
+    (ch ? R2D_EMIT(s, (kv_expand_gate_quant_gemv_kernel<RT_, QG_, r4dchain>), grid_g, dim3(512),   \
+                   0, xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m)                  \
+        : R2D_EMIT(s, (kv_expand_gate_quant_gemv_kernel<RT_, QG_, R2dUnchained>), grid_g,          \
+                   dim3(512), 0, xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m))
+        if (grp == 256) {
+            if (rt == 1) return KVQG_EMIT(1, 256);
+            if (rt == 2) return KVQG_EMIT(2, 256);
+            return KVQG_EMIT(4, 256);
+        }
+        if (rt == 1) return KVQG_EMIT(1, 128);
+        if (rt == 2) return KVQG_EMIT(2, 128);
+        return KVQG_EMIT(4, 128);
+#undef KVQG_EMIT
+    }
     if (M > 64) {
         const unsigned zt4 = (unsigned)((M + 63) / 64);
         const dim3 grid4(gx, r2d_cliff_rows((unsigned)h, gx * zt4, (unsigned)(kQThreads / 32)), zt4);
@@ -1278,7 +1413,6 @@ extern "C" int r2d_rad_mla_expand_gate_had_quant_i8g(const RadArgs* a, RadStream
     }
     const unsigned zt = (unsigned)((M + 15) / 16);
     const dim3 grid(gx, r2d_cliff_rows((unsigned)h, gx * zt, (unsigned)(kQThreads / 32)), zt);
-    const bool ch = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
     if (grp == 256) {
         return ch ? R2D_EMIT(s, (kv_expand_gate_quant<1, r4dchain, 256>), grid, dim3(kQThreads), 0,
                              xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m)
