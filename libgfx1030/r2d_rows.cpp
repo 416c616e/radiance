@@ -1453,6 +1453,11 @@ static const RadConstraint cMoeGemmIqrGatedM1[] = {
     C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
     C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
 };
+static const RadConstraint cMoeGemmIqrGated[] = {
+    C_GE("M", 1), C_LE("M", 8), C_DIV("N", 256), C_DIV("K", 128), C_EQ("parts", 2),
+    C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
+    C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
+};
 /* The int8 experts (moe_gemm_i8a8): libr4d's band, the activation's scale per 128 or per 256 of
  * K (an IQ8R-quantised activation). */
 static const RadConstraint cMoeGemmI8[] = {
@@ -6229,11 +6234,11 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_unrelayout_moe_iqr_mod4 },
 
 { "moe_gemm_iqr_gated", "moe_gemm_q_iqr_gated", "moe",
-  "M=1 fused routed gate_up (IQR computed trellis, 2 classes) + optional clamped SiLU*up + FWHT-128 + per-128 int8 quant",
-  "M=1, parts=2, fc_max % 128 == 0, at most 512 experts, computed trellis kRowF32",
+  "M<=8 fused routed gate_up (IQR computed trellis, 2 classes) + optional clamped SiLU*up + FWHT-128 + per-128 int8 quant",
+  "M<=8 (M<=8 when n_expert>=256, else M=1), parts=2, fc_max % 128 == 0, at most 512 experts, computed trellis kRowF32",
   "as moe_gemm_iqr, writing rotated int8 codes and per-128 f32 scales directly",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cMoeGemmIqrGatedM1), NOTUNE,
+  ROW(cMoeGemmIqrGated), NOTUNE,
   r2d_rad_moe_gemm_iqr_mod4_gated_init, r2d_rad_moe_gemm_iqr_mod4_gated_fini,
   r2d_rad_moe_gemm_iqr_gated, r2d_rad_moe_gemm_iqr_gated_scratch,
   r2d_rad_layout_moe_iqr, r2d_rad_relayout_moe_iqr, nullptr,

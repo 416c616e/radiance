@@ -2128,7 +2128,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         g.gx = (uint32_t)T;
         g.dot_only = (T <= 16LL * top_k);
         g.low_t = (T <= 8LL * top_k);
-        g.m1_fast = (T <= top_k);
+        g.m1_fast = (T <= top_k) || (n_expert >= 256 && T <= 8LL * top_k);
         /* The band's one launch has a chained form; the run map's two launches stay plain. */
         g.chain = r2d_geti_or(a, "chain", 0) != 0;
     } else {
@@ -2198,7 +2198,7 @@ extern "C" int64_t r2d_rad_moe_gemm_iqr_scratch(const RadArgs* a) { return moe_i
 namespace {
 
 constexpr int kMoeGatedCtrSlots  = 256;
-constexpr int kMoeGatedCtrStride = 256;
+constexpr int kMoeGatedCtrStride = 2048;
 
 struct MoeIqrGatedCtrBlock {
     unsigned int* base = nullptr;
@@ -2431,9 +2431,10 @@ int moe_iqr_gated_launch(const RadArgs* a, RadStream stream, int ncls) {
     const long long s_ld = r2d_rows_pitch(Sout, fc_max / 128, &Ts);
     const long long a_ld = r2d_rows_pitch(Aq, K, &M);
     const long long as_ld = r2d_rows_pitch(As, K / a_group, &Ms);
-    if (q_ld < 0 || s_ld < 0 || a_ld < 0 || as_ld < 0 || T <= 0 || Ts < T || M != 1 || Ms < M)
+    const long long max_m = (ncls == 2 && n_expert >= 256) ? 8LL : 1LL;
+    if (q_ld < 0 || s_ld < 0 || a_ld < 0 || as_ld < 0 || T <= 0 || Ts < T || M < 1 || M > max_m || Ms < M)
         return R2D_NO(RAD_E_SHAPE);
-    if (T > top_k || T * (fc_max / 128) > kMoeGatedCtrStride)
+    if (T > M * top_k || T * (fc_max / 128) > kMoeGatedCtrStride)
         return R2D_NO(RAD_E_SHAPE);
     if (!a->scratch || a->scratch_bytes < T * fc_max * (long long)sizeof(uint16_t))
         return R2D_NO(RAD_E_SCRATCH);
@@ -2527,7 +2528,7 @@ extern "C" int64_t r2d_rad_moe_gemm_iqr_mod4_gated_scratch(const RadArgs* a) {
     const long long parts = r2d_geti_or(a, "parts", 2);
     const long long top_k = r2d_geti_or(a, "top_k", 0);
     const long long M     = r2d_geti_or(a, "M", 0);
-    if (parts != 2 || top_k <= 0 || M != 1) return 0;
+    if (parts != 2 || top_k <= 0 || M < 1 || M > 8) return 0;
     long long N = r2d_geti_or(a, "N", 0);
     for (const char* k : { "N_odd", "N_1", "N_2", "N_3" }) {
         const long long v = r2d_geti_or(a, k, N);

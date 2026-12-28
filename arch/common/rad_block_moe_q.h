@@ -545,6 +545,7 @@ struct MoeQ {
      * no quantiser for it. Set before declare. */
     bool   hr_in = false;
     rad_op op_gu = 0, op_gu_gated = 0, op_gu_gated_m1 = 0, op_gu_relu2_fp8 = 0, op_dn = 0, op_gather = 0, op_gather_quant = 0;
+    int64_t gu_gated_m1_rows = 1;
     static constexpr int kDnStrips = 2;
     static constexpr int64_t kDnStripW = 1280;
     rad_op op_scatter_strip = 0;
@@ -2243,9 +2244,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const Cohort& co = cohorts[0];
         const char* const dtype = edtype_of(co, 0);
         if (dtype && !std::strcmp(dtype, "i8a8h")) {
+            const int64_t m_hi = (ncls == 2 && co.len >= 256) ? (c.rows < 8 ? c.rows : 8) : 1;
             const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
             std::vector<RadParam> pg = {
-                RAD_RANGE("M", 1, 1),
+                RAD_RANGE("M", 1, m_hi),
                 RAD_INT("N", gu * wq[0]), RAD_INT("K", g.n_embd),
                 RAD_INT("n_expert", co.len), RAD_INT("top_k", c.top_k),
                 RAD_INT("group", RAD_SCALE_GROUP),
@@ -2264,8 +2266,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const char* const op_name =
                 ncls == 4 ? "moe_gemm_q_mod4_gated" : "moe_gemm_q_iqr_gated";
             rad_op hg = decl_q(op_name, pg.data(), (int)pg.size(), tab, true);
-            if (hg) op_gu_gated_m1 = rw(b, hg, {gin_q, gin_s, w.sorted, w.eoff},
-                                        {down_eff.cq(), down_eff.cs()});
+            if (hg) {
+                op_gu_gated_m1 = rw(b, hg, {gin_q, gin_s, w.sorted, w.eoff},
+                                    {down_eff.cq(), down_eff.cs()});
+                gu_gated_m1_rows = m_hi;
+            }
         }
     }
     /* Fused routed MXFP4 w1 + clamped relu^2 + per-32 UE8M0 FP8 quantisation (moe_gemm_q_relu2_fp8)
@@ -3510,7 +3515,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         }
     };
     const bool use_gu_gated = op_gu_gated && !ct_posted && !split_on && !op_gu_bias;
-    const bool use_gu_gated_m1 = !use_gu_gated && op_gu_gated_m1 && rows == 1 && !ct_posted &&
+    const bool use_gu_gated_m1 = !use_gu_gated && op_gu_gated_m1 &&
+                                 rows >= 1 && rows <= gu_gated_m1_rows && !ct_posted &&
                                  !split_on && !op_gu_bias;
     const bool use_gu_relu2_fp8 = !use_gu_gated && !use_gu_gated_m1 && op_gu_relu2_fp8 &&
                                   !ct_posted && !split_on && !op_gu_bias;
