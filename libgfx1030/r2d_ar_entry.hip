@@ -1504,7 +1504,7 @@ extern "C" int r2d_rad_ar_oneshot_8rank_exact(const RadArgs* a, RadStream s) {
                                    in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                    c.inp, c.out, c.numel, in->dtype, in->rank,
                                    (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                   c.pub));
+                                   c.pub, r2d_geti_or(a, "chain", 0)));
     return RAD_OK;
 }
 
@@ -1644,7 +1644,8 @@ extern "C" int r2d_rad_ar_twoshot_8rank_exact(const RadArgs* a, RadStream s) {
                                    in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                    c.inp, c.out, c.numel, in->dtype, in->rank,
                                    (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                   c.pub, weights, (long)pieces, (long)timeline, (long)form));
+                                   c.pub, weights, (long)pieces, (long)timeline, (long)form,
+                                   ar_chain(a, c.numel)));
     return RAD_OK;
 }
 

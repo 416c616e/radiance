@@ -17219,6 +17219,56 @@ TEST(qwen4exp_flashnext_tp8_protected_experts_lint_clean_across_all_ranks) {
     }
 }
 
+TEST(qwen4exp_flashnext_tp8_reserves_wgp_headroom_in_decode_prefetches) {
+    auto pf_blocks = [](const RadBuilder& b, rad_op op) -> long long {
+        const RecOp* ro = b.op_of(op);
+        if (!ro) return -1;
+        CHECK_EQ(ro->op, std::string("prefetch"));
+        for (const RecParam& p : ro->p) {
+            if (p.key == "blocks") return p.ival;
+        }
+        return -1;
+    };
+
+    RadModelMeta fn = qwen4exp_meta();
+    const RadEncoding r8 = fwht_enc(RAD_I8);
+    auto check_world = [&](int world, long long want_triple, long long want_router_v) {
+        RadBuilder graph;
+        graph.kv_block = 4;
+        graph.encs = {
+            { "ffn_gate_up_exps", r8 },
+            { "ffn_down_exps", r8 },
+        };
+        add_q4_trunk_encs(graph, r8);
+        RadBuildCtx build = qwen4exp_ctx(0, world, 4096, 32, 11, 262144);
+        build.max_mixed_tok = 2048;
+        build.tp_wire_lossy = 0;
+        build.kv_dtype = RAD_I8;
+        build.weight_prefetch_off = 0;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&graph, &fn, &build), RAD_OK);
+
+        const auto& gm = qwen4exp_fp8::g_model[rad_build_slot(&build)];
+        REQUIRE(gm.layers.size() >= 2);
+        const auto& l0 = gm.layers[0];
+        const auto& l1 = gm.layers[1];
+        CHECK_EQ(pf_blocks(graph, l1.op_pf_in), want_triple);
+        CHECK_EQ(pf_blocks(graph, l0.op_pf_router), want_triple);
+        CHECK_EQ(pf_blocks(graph, l0.op_pf_router_v), want_router_v);
+        CHECK_EQ(pf_blocks(graph, l1.hc_mix.op_pf_down), want_triple);
+        CHECK_EQ(pf_blocks(graph, l1.hc_mix.op_pf_up), want_triple);
+        CHECK_EQ(pf_blocks(graph, l0.hc_ffn.op_pf_down), want_triple);
+        CHECK_EQ(pf_blocks(graph, l0.hc_ffn.op_pf_up), want_triple);
+        if (world >= 8) {
+            CHECK(3 * pf_blocks(graph, l0.op_pf_router) <= 32);
+            CHECK(pf_blocks(graph, l0.hc_ffn.op_pf_down) +
+                  pf_blocks(graph, l0.op_pf_router_v) <= 32);
+        }
+    };
+
+    check_world(4, 11, 22);
+    check_world(8, 10, 21);
+}
+
 /* Where gated_had_quant_fp8 is not served, a four-bit routed down projection's input is made by
  * silu_mul into the bf16 plane and had_quant_act_fp8 from it, into the rotated codes the fused op
  * writes. */

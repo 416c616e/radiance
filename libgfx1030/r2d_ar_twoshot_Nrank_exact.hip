@@ -883,7 +883,7 @@ void r2d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long out, long n_elem, long dtype, long rank, long stream,
                                 long nblocks, long nthreads, long drain, long acq, long pub,
                                 const int* shard_weights, long pieces, long timeline,
-                                long form) {
+                                long form, long chain) {
   const long ps[7] = {peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3,
                       peer_scratch4, peer_scratch5, peer_scratch6};
   const long pf[7] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3,
@@ -891,5 +891,5 @@ void r2d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
   /* No link gate at eight ranks: the row answers 1, the engine releases by barrier. */
   ar_twoshot_launch<8>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
                        dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L,
-                       shard_weights, pieces, timeline, form);
+                       shard_weights, pieces, timeline, form, chain != 0);
 }

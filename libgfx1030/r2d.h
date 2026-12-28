@@ -374,7 +374,8 @@ void r2d_ar_oneshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long peer_flags5, long peer_flags6, long my_scratch,
                                 long my_flags, long seq_ctrs, long slot_stride16, long inp,
                                 long out, long n_elem, long dtype, long rank, long stream,
-                                long nblocks, long nthreads, long drain, long acq, long pub);
+                                long nblocks, long nthreads, long drain, long acq, long pub,
+                                long chain = 0);
 // r2d_ar_hc_write at three ranks: the 3-rank exact one-shot of `y` [M][n] bf16, in place, with
 // hc_write as its epilogue, byte-identical to that all-reduce then hc_write. Buffers, peer order,
 // flag values and slots match r2d_ar_oneshot_3rank_exact, so the two (and the two-shots) may share
@@ -539,7 +540,7 @@ void r2d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long out, long n_elem, long dtype, long rank, long stream,
                                 long nblocks, long nthreads, long drain, long acq, long pub,
                                 const int* shard_weights, long pieces, long timeline,
-                                long form);
+                                long form, long chain = 0);
 // `form` is R2D_AR8_FORM_* (r2d_ar_shards.h), the same on every rank: lockstep, ring or split,
 // all with the same bits. `timeline`, a diagnostic, is 0 or a device buffer of
 // nblocks * R2D_AR_TL_WORDS int64 that every block fills with wall-clock stamps (r2d_ar_wide.h):

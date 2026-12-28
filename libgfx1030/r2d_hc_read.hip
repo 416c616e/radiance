@@ -34,6 +34,7 @@ extern "C" void r2d_rad_ar_fini(void*);
 #include "r2d_wmma.h"
 #include <hip/hip_bf16.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cmath>
 #include <cstdlib>
@@ -1574,6 +1575,22 @@ static inline bool hc_wcache_enabled() {
     return !(e && e[0] == '0');
 }
 
+static inline size_t hc_wcache_headroom_bytes() {
+    static const size_t bytes = []() -> size_t {
+        const char* e = std::getenv("RADIANCE_HC_W_CACHE_HEADROOM_MIB");
+        if (e && *e) {
+            char* end = nullptr;
+            unsigned long long mib = std::strtoull(e, &end, 10);
+            if (end && end != e && *end == '\0' && mib <= (1ull << 20))
+                return (size_t)mib << 20;
+        }
+        return 128ull << 20;
+    }();
+    return bytes;
+}
+
+static std::atomic<uint64_t> g_hc_wcache_warned_mask{0};
+
 /* Static-weight lifetime invariant: HcWCacheKey keys only on raw {up, down, HN, lr} pointers
  * without a content/generation token. Entries live until r2d_rad_hc_read_fini, so weight buffers
  * must remain immutable and un-reallocated for the op instance lifetime (or set RADIANCE_HC_W_CACHE=0). */
@@ -1611,6 +1628,7 @@ struct HcWCacheEntry {
 struct HcWCacheInst {
     std::mutex mu;
     int rank = -1;
+    bool starved = false;
     void* ar_inst = nullptr;
     std::unordered_map<HcWCacheKey, HcWCacheEntry, HcWCacheHash> map;
 };
@@ -4256,7 +4274,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                                 dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
                                 (int)HN, (int)lr, pd, nup_blk, it->second.done_flag);
                     }
-                } else {
+                } else if (!cache_inst->starved) {
                     size_t woff = 0;
                     const size_t o_wup_q = woff; woff = up256(woff + (size_t)HN * lr);
                     const size_t o_wup_s = woff; woff = up256(woff + (size_t)HN * 4);
@@ -4264,11 +4282,12 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                     const size_t o_wdn_s = woff; woff = up256(woff + (size_t)(HN >> 7) * lr * 4);
                     const size_t o_done  = woff; woff = up256(woff + 2 * sizeof(uint32_t));
                     const size_t alloc_bytes = woff;
+                    const size_t headroom = hc_wcache_headroom_bytes();
                     int cur_dev = 0;
                     if (hipGetDevice(&cur_dev) == hipSuccess) {
                         size_t free_b = 0, tot_b = 0;
                         if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
-                            free_b >= alloc_bytes + (256ull << 20)) {
+                            free_b >= alloc_bytes + headroom) {
                             uint8_t* ptr = nullptr;
                             if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
                                 int8_t* wup_q = (int8_t*)(ptr + o_wup_q);
@@ -4309,13 +4328,20 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                                     (void)hipFree(ptr);
                                     return R2D_NO(RAD_E_DEVICE);
                                 }
+                            } else {
+                                cache_inst->starved = true;
                             }
                         } else {
-                            static bool warned = false;
-                            if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
+                            cache_inst->starved = true;
+                            const bool should_warn = (cur_dev >= 0 && cur_dev < 64)
+                                ? ((g_hc_wcache_warned_mask.fetch_or(1ull << (unsigned)cur_dev,
+                                                                     std::memory_order_relaxed) &
+                                    (1ull << (unsigned)cur_dev)) == 0)
+                                : true;
+                            if (should_warn)
                                 std::fprintf(stderr, "r2d_hc_read: HcWCache headroom guard on dev %d (free=%.1f MiB, need=%.1f MiB); using scratch decode\n",
                                              cur_dev, (double)free_b / (1024*1024),
-                                             (double)(alloc_bytes + (256ull << 20)) / (1024*1024));
+                                             (double)(alloc_bytes + headroom) / (1024*1024));
                         }
                     }
                 }
