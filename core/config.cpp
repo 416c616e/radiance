@@ -1087,7 +1087,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "step (default) | piece -- the routed (MoE) block's pass of a\n"
                 "                                    spanned step: a pass an interval, or one pass over the\n"
                 "                                    whole step where the model runs such a step serially\n"
-                "                                    (Flash-Next at one or two ranks). Each expert's weight is\n"
+                "                                    (Flash-Next at one, two or three ranks). Each expert's weight is\n"
                 "                                    then read once for all the step's rows; the arena grows by\n"
                 "                                    the expert planes' extra rows and the output differs from\n"
                 "                                    piece passes at tie level. Needs --prefill-span above 1",
