@@ -238,7 +238,15 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
              * wres_write (u2 == 2) at every world size. */
             CHECK_EQ(u2, 2);
             /* The dense FFN is TP-sharded across ranks when divisible by the quant group. */
-            const int up = buf_named(b, "blk.0.mistrallarge5_dense.up");
+            int up = 0;
+            for (size_t bi = 0; bi < b.bufs.size(); ++bi) {
+                const std::string& bn = b.bufs[bi].name;
+                const std::string suf = "mistrallarge5_dense.up";
+                if (bn.size() >= suf.size() && bn.compare(bn.size() - suf.size(), suf.size(), suf) == 0) {
+                    up = (int)bi + 1;
+                    break;
+                }
+            }
             REQUIRE(up != 0);
             CHECK_EQ(b.bufs[(size_t)up - 1].d.shape[1], (int64_t)12288 / world);
             /* All-reduces at world > 1: embedding + 2 per MoE (latent + shared), plus GDP + SDSA +
