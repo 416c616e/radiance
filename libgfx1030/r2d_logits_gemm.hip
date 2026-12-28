@@ -205,6 +205,89 @@ __device__ __forceinline__ void logits_kernel_body(const uint16_t* __restrict__ 
     }
 }
 
+/* Fast K == 128 int8 head matvec (DFly2.1 logit-correction head: N=30208, K=128):
+ * The general logits_kernel runs 1 wave/row (nchunks = K/16 = 8), leaving 24/32 lanes idle!
+ * Here each wave splits into 4 subwaves of 8 lanes (sub = lane >> 3, k8 = lane & 7). Each lane
+ * loads its 16 bf16 elements of X[m] ONCE into f16x2 registers and reuses them across RN vocab
+ * rows (100% active lanes, 4*RN rows/wave, 3-step xor<4,2,1> reduction — bit-identical to
+ * logits_kernel_body<true, MT, 0>). */
+template <int MT, int RN, class CH = R2dUnchained>
+__global__ void __launch_bounds__(128) logits_k128_i8_kernel(
+    const uint16_t* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,
+    int M, int N, long stride, long a_ld, long c_ld) {
+    if constexpr (CH::on) r2d_chain_wait();
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int sub = lane >> 3;
+    const int k8 = lane & 7;
+    const int k0 = k8 << 4;
+    const int n_base = ((int)blockIdx.x * 4 + wave) * (4 * RN) + sub * RN;
+    if (n_base >= N) {
+        if constexpr (CH::on) r2d_chain_done();
+        return;
+    }
+    const int m0 = (int)blockIdx.y * MT;
+    const int mt = min(MT, M - m0);
+
+    typedef uint32_t lm_u32x4 __attribute__((ext_vector_type(4)));
+    typedef __attribute__((ext_vector_type(2))) _Float16 lm_f16x2;
+
+    uint32_t xh[MT][8];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const int rm = m < mt ? (m0 + m) : (M - 1);
+        const uint16_t* xr = x + (long)rm * a_ld + k0;
+        const uint4 xv0 = *(const uint4*)xr;
+        const uint4 xv1 = *(const uint4*)(xr + 8);
+        const uint32_t xw[8] = { xv0.x, xv0.y, xv0.z, xv0.w, xv1.x, xv1.y, xv1.z, xv1.w };
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            xh[m][e] = __builtin_bit_cast(uint32_t,
+                (lm_f16x2)__builtin_amdgcn_cvt_pkrtz(
+                    __uint_as_float(xw[e] << 16), __uint_as_float(xw[e] & 0xffff0000u)));
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < RN; ++r) {
+        const int n = n_base + r;
+        if (n >= N) break;
+        const uint8_t* wr = w + (long)n * stride;
+        const float wsc = bf16_to_f32(*(const uint16_t*)(wr + 128));
+        const lm_u32x4 wb = __builtin_nontemporal_load((const lm_u32x4*)(wr + k0));
+        uint32_t wh[8];
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            const uint32_t v = wb[d];
+            const float f0 = (float)(int8_t)(v);
+            const float f1 = (float)(int8_t)(v >> 8);
+            const float f2 = (float)(int8_t)(v >> 16);
+            const float f3 = (float)(int8_t)(v >> 24);
+            wh[2 * d + 0] = __builtin_bit_cast(uint32_t, (lm_f16x2)__builtin_amdgcn_cvt_pkrtz(f0, f1));
+            wh[2 * d + 1] = __builtin_bit_cast(uint32_t, (lm_f16x2)__builtin_amdgcn_cvt_pkrtz(f2, f3));
+        }
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m >= mt) break;
+            float part = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                part = __builtin_amdgcn_fdot2(
+                    __builtin_bit_cast(lm_f16x2, xh[m][e]),
+                    __builtin_bit_cast(lm_f16x2, wh[e]),
+                    part, false);
+            }
+            float acc = fmaf(wsc, part, 0.0f);
+            acc += r2d_xor_lane<4>(acc);
+            acc += r2d_xor_lane<2>(acc);
+            acc += r2d_xor_lane<1>(acc);
+            if (k8 == 0) y[(long)(m0 + m) * c_ld + n] = acc;
+        }
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
 template <bool I8, int MT, uint32_t TB = 0, class CH = R2dUnchained>
 __global__ void __launch_bounds__(128) logits_kernel(const uint16_t* __restrict__ x,
                                                      const uint8_t* __restrict__ w,
@@ -486,6 +569,25 @@ __global__ void __launch_bounds__(32 * R2D_LG_W * MH) logits_wmma_kernel(const u
 template <bool I8, uint32_t TB = 0>
 void logits_launch(const uint16_t* xp, const uint8_t* wp, float* yp, int M, int N, long K,
                    long stride, long a_ld, long c_ld, hipStream_t st, bool chain = false) {
+    if constexpr (I8 && TB == 0) {
+        if (K == 128 && M <= 8 && (a_ld % 8 == 0) && (stride % 16 == 0) &&
+            (((uintptr_t)xp & 15) == 0) && (((uintptr_t)wp & 15) == 0)) {
+            if (M == 1) {
+                const dim3 grid((unsigned)((N + 63) / 64), 1);
+                if (chain) logits_k128_i8_kernel<1, 4, r4dchain><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, stride, a_ld, c_ld);
+                else       logits_k128_i8_kernel<1, 4><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, stride, a_ld, c_ld);
+            } else if (M <= 4) {
+                const dim3 grid((unsigned)((N + 31) / 32), 1);
+                if (chain) logits_k128_i8_kernel<4, 2, r4dchain><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, stride, a_ld, c_ld);
+                else       logits_k128_i8_kernel<4, 2><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, stride, a_ld, c_ld);
+            } else {
+                const dim3 grid((unsigned)((N + 31) / 32), 1);
+                if (chain) logits_k128_i8_kernel<8, 2, r4dchain><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, stride, a_ld, c_ld);
+                else       logits_k128_i8_kernel<8, 2><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, stride, a_ld, c_ld);
+            }
+            return;
+        }
+    }
     constexpr int MIN_M = 7;
     if (M < MIN_M || (a_ld % 8) || (stride % 16) || ((uintptr_t)xp & 15) || ((uintptr_t)wp & 15)) {
         if (M == 1) {

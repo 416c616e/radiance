@@ -361,7 +361,7 @@ struct Dfly {
     struct Step {
         rad_buf rowk = 0;   /* the chain's one row-index plane (Dfly::rowk); round k fills rows k */
         rad_op op_rowk = 0, op_pe = 0, op_en = 0,
-               op_silu = 0, op_add = 0, op_head = 0, op_lcast = 0, op_topk = 0,
+               op_silu = 0, op_gate_q = 0, op_add = 0, op_head = 0, op_lcast = 0, op_topk = 0,
                op_ctopk = 0, op_tok = 0, op_prev = 0, op_gcp = 0, op_ucp = 0,
                op_slot_scale = 0, op_lc_out = 0, op_lc_add = 0;
         rad_op op_rowk_lo = 0;   /* rowk at the short block's stride (rounds < block_lo - 1) */
@@ -1093,10 +1093,24 @@ struct Dfly {
                                 RAD_INT("n_vocab", s.n_vocab), RAD_STR("dtype", "bf16") },
                               { token }, { prev }, { pe });
             st.op_en = decl_rmsnorm(b, S, E, s.eps, c_enorm, pe, ccat);
-            st.op_gcp = decl_copy(b, S, lc_cw, RAD_BF16, cg, cgu);
-            st.op_ucp = decl_copy(b, S, lc_cw, RAD_BF16, cup, cgu);
-            st.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, S), RAD_INT("n", lc_cw), RAD_STR("dtype", "bf16") },
-                            {}, { cgu }, { cff });
+            if (calib_dir() == nullptr && qplans(c_d) &&
+                c_d.lin.form.rot &&
+                (c_d.lin.g8 == RAD_SCALE_GROUP || c_d.lin.g8 == 256) &&
+                lc_cw % c_d.lin.g8 == 0 && rad_op_declared(b, "gate_had_quant_i8g")) {
+                const rad_buf cd_q8 = c_d.q8 ? c_d.q8 : c_d.lin.q8;
+                const rad_buf cd_s8 = c_d.s8 ? c_d.s8 : c_d.lin.s8;
+                st.op_gate_q = mk_opt(b, "gate_had_quant_i8g",
+                                      { RAD_RANGE("M", 1, S), RAD_INT("n", lc_cw),
+                                        RAD_INT("group", c_d.lin.g8), RAD_STR("dtype", "bf16"),
+                                        RAD_STR("act", "silu") },
+                                      {}, { cg, cup }, { cd_q8, cd_s8 });
+            }
+            if (!st.op_gate_q) {
+                st.op_gcp = decl_copy(b, S, lc_cw, RAD_BF16, cg, cgu);
+                st.op_ucp = decl_copy(b, S, lc_cw, RAD_BF16, cup, cgu);
+                st.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, S), RAD_INT("n", lc_cw), RAD_STR("dtype", "bf16") },
+                                {}, { cgu }, { cff });
+            }
             if (logit_corr) {
                 if (c_slot_scale)
                     st.op_slot_scale = mk(b, "mul_weight",
@@ -1187,10 +1201,10 @@ struct Dfly {
             }
             HY4_NEED(k == 0 || st.op_pe, "embed_lookup");
             HY4_NEED(st.op_en, "rmsnorm");
-            HY4_NEED(c_g.ok() && c_u.ok() && c_d.ok() && st.op_silu && (logit_corr || st.op_add),
+            HY4_NEED(c_g.ok() && c_u.ok() && c_d.ok() && (st.op_gate_q || st.op_silu) && (logit_corr || st.op_add),
                      "gemm_nt / silu_mul / add");
             HY4_NEED(logit_corr || st.op_head, "logits_gemm");
-            HY4_NEED((coupled || (st.op_tok && st.op_prev)) && st.op_gcp && st.op_ucp, "cast");
+            HY4_NEED((coupled || (st.op_tok && st.op_prev)) && (st.op_gate_q || (st.op_gcp && st.op_ucp)), "cast");
             HY4_NEED(st.op_ctopk || (st.op_lcast && st.op_topk), "cast and row_topk (bf16)");
         }
         RAD_ARCH_TRY(t_tokens.declare(b, nm, S, "dfly.tokens", -1, RAD_I32, depth, tokens));
@@ -1506,11 +1520,19 @@ struct Dfly {
             RAD_ISSUE_N(c, st.op_en, n, brows(pe, n), RAD_W(c_enorm), bcol_at(ccat, r0, 2 * E, E, E, n));
             corr(c_g, r0, cg, false);
             corr(c_u, r0, cup, up_fed);
-            const int64_t lc_cw = logit_corr ? ((lc_ff > 0 ? lc_ff : E) / s.world) : Ew;
-            RAD_ISSUE_N(c, st.op_gcp, n, brows(cg, n), bcol(cgu, 0, lc_cw, n));
-            RAD_ISSUE_N(c, st.op_ucp, n, brows(cup, n), bcol(cgu, lc_cw, lc_cw, n));
-            RAD_ISSUE_N(c, st.op_silu, n, brows(cgu, n), brows(cff, n));
-            run(c, c_d, cff, cd, n, false);
+            if (st.op_gate_q) {
+                const rad_buf cd_q8 = c_d.q8 ? c_d.q8 : c_d.lin.q8;
+                const rad_buf cd_s8 = c_d.s8 ? c_d.s8 : c_d.lin.s8;
+                RAD_ISSUE_N(c, st.op_gate_q, n, brows(cg, n), brows(cup, n),
+                            brows(cd_q8, n), brows(cd_s8, n));
+                run(c, c_d, cff, cd, n, true);
+            } else {
+                const int64_t lc_cw = logit_corr ? ((lc_ff > 0 ? lc_ff : E) / s.world) : Ew;
+                RAD_ISSUE_N(c, st.op_gcp, n, brows(cg, n), bcol(cgu, 0, lc_cw, n));
+                RAD_ISSUE_N(c, st.op_ucp, n, brows(cup, n), bcol(cgu, lc_cw, lc_cw, n));
+                RAD_ISSUE_N(c, st.op_silu, n, brows(cgu, n), brows(cff, n));
+                run(c, c_d, cff, cd, n, false);
+            }
             if (logit_corr) {
                 issue_all_reduce(c, op_ar_c, cd, n, lc_rank);
                 if (st.op_slot_scale) {
