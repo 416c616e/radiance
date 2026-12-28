@@ -1554,6 +1554,26 @@ extern "C" int r2d_shape_moe_gather_inv(const RadParam* p, int n_p, int operand,
     return r2d_shape_moe_gather(p, n_p, operand, out);
 }
 
+extern "C" int r2d_shape_moe_gather_inv_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                      RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    const int64_t k = pi(p, n_p, "top_k"), g = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || k <= 0 || (g != 128 && g != 256) || (n % g) != 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M * k, n),
+        opd(D, M, k),
+        opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+        opd(D, M, n),
+        opd(D, M),
+        opd(D, M, n),
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, n / g),
+    };
+    R2D_PICK(l);
+}
+
 /* row_topk -- exact per-row top-R of a wide bf16 matrix (shim in r2d_rowtopk_bf16.hip). R is at
  * most 32, stage 2's PT. */
 extern "C" int r2d_shape_row_topk(const RadParam* p, int n_p, int operand,

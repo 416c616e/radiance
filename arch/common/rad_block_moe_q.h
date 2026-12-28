@@ -380,6 +380,11 @@ struct MoeQ {
             void* arg = nullptr;
         };
         CalibExpHook calib_exp_hook{};
+        /* Optional fused gather + FWHT-128 + per-(128/256) int8 quantisation (moe_gather_inv_had_quant_i8g)
+         * when a downstream rotated int8 linear reads the gather's output directly. */
+        int64_t gather_quant_group = 0;
+        rad_buf gather_q8 = 0, gather_s8 = 0;
+        int     gather_quant_writes_x = 0;
     };
 
     /* Only the four planes with one row per (token, slot) are a pass tall; everything else has one
@@ -539,7 +544,7 @@ struct MoeQ {
     /* The caller's read writes the rotated pair (HyperConn::Config::rotate), so this block declares
      * no quantiser for it. Set before declare. */
     bool   hr_in = false;
-    rad_op op_gu = 0, op_gu_gated = 0, op_gu_gated_m1 = 0, op_gu_relu2_fp8 = 0, op_dn = 0, op_gather = 0;
+    rad_op op_gu = 0, op_gu_gated = 0, op_gu_gated_m1 = 0, op_gu_relu2_fp8 = 0, op_dn = 0, op_gather = 0, op_gather_quant = 0;
     static constexpr int kDnStrips = 2;
     static constexpr int64_t kDnStripW = 1280;
     rad_op op_scatter_strip = 0;
@@ -2595,6 +2600,24 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         rad_op_writes(b, op_gather, gwr, 1);
     }
     if (!op_gather) return RAD_E_INVAL;
+    if (gather_inv && !separate_fp32_combine && !gfold && !dn_strip_ok &&
+        c.gather_quant_group > 0 && c.gather_q8 && c.gather_s8 &&
+        (g.n_embd % c.gather_quant_group) == 0 &&
+        rad_op_declared(b, "moe_gather_inv_had_quant_i8g")) {
+        op_gather_quant = RAD_OP_OPT(b, "moe_gather_inv_had_quant_i8g",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                                RAD_INT("top_k", c.top_k),
+                                                RAD_INT("group", c.gather_quant_group),
+                                                RAD_STR("dtype", g.dtype),
+                                                RAD_STR("act", "none")),
+                                     RAD_NOWEIGHTS);
+        if (op_gather_quant) {
+            rad_buf grd_q[3] = { w.edn, w.ew, w.inv };
+            rad_buf gwr_q[3] = { c.gather_q8, c.gather_s8, w.h.x };
+            rad_op_reads (b, op_gather_quant, grd_q, 3);
+            rad_op_writes(b, op_gather_quant, gwr_q, c.gather_quant_writes_x ? 3 : 2);
+        }
+    }
 
     if (dn_strip_ok && !separate_fp32_combine &&
         rad_op_declared(b, "moe_scatter_inv") && rad_op_declared(b, "moe_gather_inv_strip")) {
@@ -3712,7 +3735,14 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* The gather last, since with the fold it reads the shared arm (`sout`, `sgate`); it writes
      * the block's delta into `h.x`. */
     if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6)) {
-        if (use_inv_full)
+        if (op_gather_quant && !use_inv_full && !op_combine)
+            RAD_ISSUE_N(c_, op_gather_quant, rows, brows(w.edn, rows * k),
+                        brow_slice(w.ew, r0, rows, k), brows(w.inv, rows * k),
+                        RAD_NONE, RAD_NONE,
+                        c.gather_quant_writes_x ? brow_slice(w.h.x, r0, rows, g.n_embd) : RAD_NONE,
+                        brow_slice(c.gather_q8, r0, rows, g.n_embd),
+                        brow_slice(c.gather_s8, r0, rows, g.n_embd / c.gather_quant_group));
+        else if (use_inv_full)
             RAD_ISSUE_N(c_, op_gather_inv_full, rows, brows(w.edn, rows * k),
                         brow_slice(w.ew, r0, rows, k), brows(w.inv_strip, rows * k),
                         gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,

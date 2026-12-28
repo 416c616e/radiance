@@ -1478,6 +1478,11 @@ static const RadConstraint cMoeGather[] = {
 static const RadConstraint cMoeGatherStrip[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_GE("col_n", 1), C_IN("dtype", "bf16"),
 };
+extern "C" int r2d_rad_moe_gather_inv_had_quant_i8g(const RadArgs*, RadStream);
+extern "C" int r2d_shape_moe_gather_inv_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+static const RadConstraint cMoeGatherQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_GE("top_k", 1), C_IN("group", "128 256"), C_IN("dtype", "bf16"),
+};
 
 /* R <= 32 is stage 2's PT (R2D_TOPK_PT2): a lane holds the whole answer, so no distribution of the
  * candidates over lanes can lose one. The merge and the rerank share the limit. */
@@ -6302,6 +6307,15 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_moe_gather_inv, nullptr, nullptr, nullptr,
   r2d_shape_moe_gather_inv },
 
+{ "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g", "moe",
+  "fused moe_gather_inv + FWHT-128 + per-(128/256) int8 quantisation (byte-identical to unfused pair)",
+  "any M, n divisible by group in {128, 256}, bf16 inputs",
+  "writes rotated i8 codes + f32 scales directly (optional bf16 y)",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMoeGatherQuantI8g), NOTUNE,
+  nullptr, nullptr, r2d_rad_moe_gather_inv_had_quant_i8g, nullptr, nullptr, nullptr,
+  r2d_shape_moe_gather_inv_had_quant_i8g },
+
 { "moe_gather_inv_strip_bf16", "moe_gather_inv_strip", "moe",
   "column-stripped moe_gather_inv for backends supporting col_off/col_n on moe_gemm_q_mod4 and moe_gather_inv",
   "any M and n; col_off/col_n specify the slice of columns gathered into Y",
@@ -7882,7 +7896,7 @@ extern "C" int rad_kernel_chain(int i) {
         "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
         "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16",
         "engram_gate_bf16", "engram_gate_ihc_attn_bf16",
-        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32"
+        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g"
     };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;
