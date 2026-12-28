@@ -239,7 +239,7 @@ extern "C" int r2d_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s
 #define R2D_RSS(OWN, NW)                                                                         \
     do {                                                                                          \
         if (inv) R2D_RSS_I(OWN, NW, true);                                                       \
-        R2D_RSS_I(OWN, NW, false);                                                               \
+        else     R2D_RSS_I(OWN, NW, false);                                                      \
     } while (0)
     int rc = RAD_OK;
     if (ne <= 9 * 32) {

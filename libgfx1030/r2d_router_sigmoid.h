@@ -57,14 +57,12 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
                                                  float* weights, long lp, long bp, long ip,
                                                  long wp, int r, int ne, int k, int norm,
                                                  float factor, int lane, int logit_bias = 0) {
-    float p[OWN];
     unsigned long long key[OWN];
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
         const int e = lane + 32 * i, s = e < ne ? e : 0;
         const float x = logits[(long)r * lp + s];
-        p[i] = 1.0f / (1.0f + expf(-x));
-        const float rank = (logit_bias ? x : p[i]) + bias[(long)s * bp];
+        const float rank = (logit_bias ? x : (1.0f / (1.0f + expf(-x)))) + bias[(long)s * bp];
         key[i] = e < ne ? router_rank_key(rank, e) : 0ull;
     }
     unsigned long long below = ~0ull, mine = 0;
@@ -80,12 +78,8 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
         below = best;
     }
     const int e = mine ? (int)~(uint32_t)mine : 0;
-    float chosen = 0;
-#pragma unroll
-    for (int i = 0; i < OWN; ++i) {
-        const float v = __shfl(p[i], e & 31, 32);
-        if ((e >> 5) == i) chosen = v;
-    }
+    const float chosen =
+        lane < k ? (1.0f / (1.0f + expf(-logits[(long)r * lp + e]))) : 0.0f;
     float total = 0;
     for (int j = 0; j < k; ++j)
         total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
