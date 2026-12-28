@@ -1035,6 +1035,61 @@ static const RadConstraint cGdnRecurrentUpdate[] = {
 /* q_len <= 16: the fold preloads a sequence's tokens into registers (CV=1 at T<=8, CV=2 at
  * T=9..16; selected dynamically in r2d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip). The
  * entry point checks the conv cache's depth against the same bound. */
+
+static const RadConstraint cGdpUpdate[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 1), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("mode", "prefill verify"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGdpChunk[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 2), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cRelu2Clamped[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cQuantActFp8G32[] = {
+    C_GE("M", 1), C_GE("n", 1), C_EQ("group", 32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cRelu2HadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cWres[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cWresHadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cWresHadQuantIq8r[] = {
+    C_GE("M", 1), C_DIV("n", 256), C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", 256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGdpGateNormHadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_EQ("head_dim", 64),
+    C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMqaSparseBf16[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
+    C_EQ("head_dim", 256), C_GE("block_size", 1), C_IN("dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cMqaSparseFp8ds[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
+    C_EQ("head_dim", 256), C_GE("block_size", 1), C_IN("dtype", "bf16"), C_IN("kv_dtype", "fp8_ds"),
+};
+static const RadConstraint cDsaQuantPow2[] = {
+    C_GE("M", 1), C_GE("n", 1), C_LE("n", 4096), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cKvStoreFp8ds[] = {
+    C_GE("M", 1), C_GE("head_dim", 128), C_LE("head_dim", 4096), C_DIV("head_dim", 128),
+    C_GE("block_size", 1),
+};
+static const RadConstraint cKvStoreStreamedFp8ds[] = {
+    C_GE("M", 1), C_GE("head_dim", 128), C_LE("head_dim", 4096), C_DIV("head_dim", 128),
+    C_GE("block_size", 1), C_IN("kv_dtype", "fp8_ds"),
+};
+
 static const RadConstraint cGdnConvRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4), C_GE("q_len", 1),
     C_LE("q_len", 16),
@@ -5995,6 +6050,93 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_scale_rows, nullptr, nullptr, nullptr,
   r2d_shape_scale_rows },
 
+
+
+{ "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse", "attn",
+  "sparse MQA over per-row token slots, distinct K and V", "head_dim=256, heads 1..64, bf16 kv",
+  "bf16 q, cache & out, i32 slots & length", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMqaSparseBf16), NOTUNE,
+  nullptr, nullptr, r2d_rad_mqa_attn_sparse_h256, r2d_rad_mqa_attn_sparse_h256_scratch, nullptr, nullptr, nullptr },
+{ "mqa_attn_sparse_h256_fp8ds", "mqa_attn_sparse", "attn",
+  "sparse MQA over kv_store_fp8ds 528-byte rows", "head_dim=256, heads 1..64, fp8_ds kv",
+  "bf16 q & out, u8 cache, i32 slots & length", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMqaSparseFp8ds), NOTUNE,
+  nullptr, nullptr, r2d_rad_mqa_attn_sparse_h256, r2d_rad_mqa_attn_sparse_h256_scratch, nullptr, nullptr, nullptr },
+{ "dsa_quant_pow2_e4m3", "dsa_quant", "attn",
+  "rows to E4M3 at one power-of-two f32 scale a row", "n 1..4096",
+  "bf16 x, fp8_e4m3 codes, f32 scale", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cDsaQuantPow2), NOTUNE,
+  nullptr, nullptr, r2d_rad_dsa_quant_pow2, nullptr, nullptr, nullptr, nullptr },
+{ "kv_store_fp8ds", "kv_store_fp8ds", "attn",
+  "one K/V head into FP8 row at pow2 scale per 128-wide group", "head_dim % 128 == 0, <= 4096",
+  "bf16/f16/f32 k & v, i32/i64 slot mapping, u8 cache", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cKvStoreFp8ds), NOTUNE,
+  nullptr, nullptr, r2d_rad_kv_store_fp8ds, nullptr, nullptr, nullptr, nullptr },
+{ "kv_store_streamed_fp8ds", "kv_store_streamed", "attn",
+  "streamed mirror/ring of per-128-group FP8 row", "head_dim % 128 == 0, fp8_ds",
+  "bf16/f16/f32 k & v, u8 mirror & ring", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cKvStoreStreamedFp8ds), NOTUNE,
+  nullptr, nullptr, r2d_rad_kv_store_streamed_fp8ds, nullptr, nullptr, nullptr, nullptr },
+{ "gdp_update_k128_bf16", "gdp_update", "gdn",
+  "gated DeltaProduct token update", "head_k=128, head_v=32..128, householder=1..4",
+  "bf16 q/k/v/a/b/out, f32 state", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGdpUpdate), NOTUNE,
+  nullptr, nullptr, r2d_rad_gdp_update, nullptr, nullptr, nullptr, nullptr },
+{ "gdp_chunk_k128_c64_bf16", "gdp_chunk", "gdn",
+  "gated DeltaProduct chunked WY prefill", "head_k=128, head_v=32..128, householder=2..4",
+  "bf16 q/k/v/a/b/out, f32 state", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGdpChunk), NOTUNE,
+  nullptr, nullptr, r2d_rad_gdp_chunk, r2d_rad_gdp_chunk_scratch, nullptr, nullptr, nullptr },
+{ "relu2_clamped_bf16", "relu2_clamped", "elem",
+  "clamped ReLU^2 on bf16 rows", "any M and n",
+  "bf16 in & out", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cRelu2Clamped), NOTUNE,
+  nullptr, nullptr, r2d_rad_relu2_clamped, nullptr, nullptr, nullptr, r2d_shape_unary },
+{ "relu2_clamped_quant_fp8_g32", "relu2_clamped_quant_fp8", "quant",
+  "fused clamped ReLU^2 + group-32 FP8 quant", "group=32",
+  "bf16 in, fp8 out, f32 scale", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cQuantActFp8G32), NOTUNE,
+  nullptr, nullptr, r2d_rad_relu2_clamped_quant_fp8, nullptr, nullptr, nullptr, r2d_shape_relu2_clamped_quant_fp8 },
+{ "relu2_clamped_had_quant_i8g", "relu2_clamped_had_quant_i8g", "quant",
+  "fused clamped ReLU^2 + FWHT128 + group-128 int8 quant", "n % 128 == 0, group=128",
+  "bf16 in, i8 codes, f32 scale", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cRelu2HadQuantI8g), NOTUNE,
+  nullptr, nullptr, r2d_rad_relu2_clamped_had_quant_i8g, nullptr, nullptr, nullptr, r2d_shape_relu2_clamped_had_quant_i8g },
+{ "wres_read_bf16", "wres_read", "norm",
+  "wide-residual read port", "streams 1..8",
+  "bf16 streams, f32/bf16 logits, bf16 out", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cWres), NOTUNE,
+  nullptr, nullptr, r2d_rad_wres_read, nullptr, nullptr, nullptr, r2d_shape_wres_read },
+{ "wres_read_had_quant_i8g", "wres_read_had_quant_i8g", "quant",
+  "fused wide-residual read + rmsnorm + FWHT128 + group-128 int8 quant", "n % 128 == 0, group=128",
+  "bf16 streams, i8 codes, f32 scale", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cWresHadQuantI8g), NOTUNE,
+  nullptr, nullptr, r2d_rad_wres_read_had_quant_i8g, nullptr, nullptr, nullptr, r2d_shape_wres_read_had_quant_i8g },
+{ "wres_read_had_quant_i8g_dual", "wres_read_had_quant_i8g_dual", "quant",
+  "dual-port fused wide-residual read + rmsnorm + FWHT128 + group-128 int8 quant", "n % 128 == 0, group=128",
+  "bf16 streams, 2x (i8 codes, f32 scale)", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cWresHadQuantI8g), NOTUNE,
+  nullptr, nullptr, r2d_rad_wres_read_had_quant_i8g_dual, nullptr, nullptr, nullptr, r2d_shape_wres_read_had_quant_i8g_dual },
+{ "wres_read_had_quant_iq8r", "wres_read_had_quant_i8g", "quant",
+  "fused wide-residual read + rmsnorm + FWHT128 + group-256 int8 quant", "n % 256 == 0, group=256",
+  "bf16 streams, i8 codes, f32 scale", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cWresHadQuantIq8r), NOTUNE,
+  nullptr, nullptr, r2d_rad_wres_read_had_quant_i8g, nullptr, nullptr, nullptr, r2d_shape_wres_read_had_quant_i8g },
+{ "wres_read_had_quant_iq8r_dual", "wres_read_had_quant_i8g_dual", "quant",
+  "dual-port fused wide-residual read + rmsnorm + FWHT128 + group-256 int8 quant", "n % 256 == 0, group=256",
+  "bf16 streams, 2x (i8 codes, f32 scale)", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cWresHadQuantIq8r), NOTUNE,
+  nullptr, nullptr, r2d_rad_wres_read_had_quant_i8g_dual, nullptr, nullptr, nullptr, r2d_shape_wres_read_had_quant_i8g_dual },
+{ "gdp_gate_norm_had_quant_i8g", "gdp_gate_norm_had_quant_i8g", "quant",
+  "fused GDP silu gate + head rmsnorm + gain + FWHT128 + group-128 int8 quant", "n % 128 == 0, head_dim=64, group=128",
+  "bf16 z & o, f32/bf16 gain, i8 codes, f32 scale", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGdpGateNormHadQuantI8g), NOTUNE,
+  nullptr, nullptr, r2d_rad_gdp_gate_norm_had_quant_i8g, nullptr, nullptr, nullptr, r2d_shape_gdp_gate_norm_had_quant_i8g },
+{ "wres_write_bf16", "wres_write", "norm",
+  "wide-residual write port", "streams 1..8",
+  "bf16 branch & streams, f32/bf16 logits", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cWres), NOTUNE,
+  nullptr, nullptr, r2d_rad_wres_write, nullptr, nullptr, nullptr, r2d_shape_wres_write },
 
 { "router_sigmoid_topk_f32", "router_sigmoid_topk", "moe",
   "sigmoid correction-bias routing", "single group, experts <=512, top_k<=32",

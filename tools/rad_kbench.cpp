@@ -2636,6 +2636,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv-cache-dtype") {
             const std::string v = next("--kv-cache-dtype");
             if (v == "i8")        kv_dtype = RAD_I8;
+            else if (v == "fp8") kv_dtype = RAD_F8E4M3;
             else if (v != "bf16") { std::fprintf(stderr, "rad-kbench: --kv-cache-dtype takes bf16 "
                                                          "or i8, not '%s'\n", v.c_str());
                                     return 2; }
