@@ -521,12 +521,13 @@ struct Engram {
         return RAD_OK;
     }
 
-    /* Runs before Layer 0 when w.multi is active: computes all K Engram layers' hash ids up front
-     * and (on decode with host/disk tables) hands layers 1..K-1 to libavx's async AheadReader so
-     * their NVMe reads overlap with Layers 0..30 instead of stalling the GPU at each Engram layer. */
-    bool prepare_early(RadCtx* c, const RadBatch* batch) const {
+    /* Runs before embed / Layer 0 when w.multi is active: computes all K Engram layers' hash ids
+     * (and writes pad_id for decode host prefetch) purely on GPU with zero host join. Call
+     * `prefetch_early` after queueing GPU work (e.g., Layer 0 front) so `host_join()` completes
+     * without idling the GPUs while AheadReader fetches blk.1..K-1 in parallel with Layers 0..30. */
+    bool prepare_ids(RadCtx* c, const RadBatch* batch) const {
         if (!w.multi || layer != hist_layer) return true;
-        const int64_t T = batch->n_tok, S = batch->n_seq, H = s.engram_heads;
+        const int64_t T = batch->n_tok, S = batch->n_seq;
         const RadKVGroupBatch* hb = kv_batch(batch, hist);
         const int32_t* sidx = hb ? hb->state_index : nullptr;
         const int64_t pitch = hb && hb->state_index_pitch > 0 ? hb->state_index_pitch : 1;
@@ -580,29 +581,37 @@ struct Engram {
                         brows(w.ids, w.K * T), brows(w.mask, T),
                         A > 0 ? brows(w.ahead, w.K * A) : RAD_NONE);
         }
-        /* On decode (P == 0) with disk/host tables, kick off non-blocking AheadReader prefetch for
-         * later Engram layers (idx > 0) immediately after engram_ids_multi finishes. */
         if (P == 0 && D > 0 && op_pad_id && w.all) {
-            bool any_pf = false;
-            for (const Engram* eg : *w.all)
+            for (const Engram* eg : *w.all) {
                 if (eg->idx > 0 && eg->op_prefetch &&
                     rad_op_domain(c, eg->op_gather) == RAD_DOMAIN_HOST) {
-                    any_pf = true;
+                    RAD_ISSUE_N(c, op_pad_id, 1, brows(w.pad_id, 1));
                     break;
-                }
-            if (any_pf) {
-                RAD_ISSUE_N(c, op_pad_id, 1, brows(w.pad_id, 1));
-                for (const Engram* eg : *w.all) {
-                    if (eg->idx <= 0 || !eg->op_prefetch ||
-                        rad_op_domain(c, eg->op_gather) != RAD_DOMAIN_HOST)
-                        continue;
-                    RAD_ISSUE_N(c, eg->op_prefetch, 1, brows(w.pad_id, 1), RAD_W(eg->table),
-                                eg->table_bf16 ? RAD_NONE : RAD_W(eg->table_scale),
-                                brows(w.pad_out, 1), brow_slice(w.ids, (int64_t)eg->idx * T, T, H));
                 }
             }
         }
         return true;
+    }
+
+    /* On decode (P == 0) with disk/host tables, hands later Engram layers (idx > 0: blk.11/21/31)
+     * to libavx's async AheadReader. Called after GPU work has already been queued behind
+     * `prepare_ids` so `host_join()` sees `engram_ids_multi` already finished (~0 us stall).
+     * Layer 0 (`idx == 0`, blk.1) is intentionally excluded because it arrives right after Layer 0
+     * (~400 us), where AheadReader claiming rows causes gather_ondemand to re-read in-flight rows. */
+    void prefetch_early(RadCtx* c, const RadBatch* batch) const {
+        if (!w.multi || layer != hist_layer || !op_pad_id || !w.all) return;
+        const int64_t T = batch->n_tok, S = batch->n_seq, H = s.engram_heads;
+        int64_t D = 0, DT = 0;
+        batch_split(batch, &D, &DT);
+        if (S != D || D <= 0) return;
+        for (const Engram* eg : *w.all) {
+            if (eg->idx <= 0 || !eg->op_prefetch ||
+                rad_op_domain(c, eg->op_gather) != RAD_DOMAIN_HOST)
+                continue;
+            RAD_ISSUE_N(c, eg->op_prefetch, 1, brows(w.pad_id, 1), RAD_W(eg->table),
+                        eg->table_bf16 ? RAD_NONE : RAD_W(eg->table_scale),
+                        brows(w.pad_out, 1), brow_slice(w.ids, (int64_t)eg->idx * T, T, H));
+        }
     }
 
     /* The step's ids, the decode half with num_accepted (its window read where the last verify

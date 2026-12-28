@@ -1342,6 +1342,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
     const StepPlan p = plan(m, batch);
+    /* Early multi-layer Engram hashing BEFORE embed so `engram_ids_multi` completes while the GPUs
+     * run embed + Layer 0 front; `prefetch_early` then triggers AheadReader for ALL Engram layers
+     * (blk.1 first, then blk.11/21/31) with ~0 us host_join stall and zero GPU idle bubble. */
+    const Engram* eg_lead = nullptr;
+    for (const Engram& eg : m.engrams) {
+        if (eg.w.multi && eg.layer == eg.hist_layer) {
+            eg_lead = &eg;
+            if (!eg.prepare_ids(c, batch)) return;
+            break;
+        }
+    }
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.x0, T));
     if (nmm > 0) {
         /* Rank 0 holds the rows, the others zeros: the exact sum gives every rank the rows. */
@@ -1367,13 +1378,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.cu_prefill, p.P + 1));
     }
 
-    /* Early multi-layer Engram hashing + async AheadReader prefetch for layers 1..K-1 before Layer 0
-     * so blk.1 overlaps with Layer 0 and blk.11/21/31 read from NVMe in parallel with Layers 0..30. */
-    for (const Engram& eg : m.engrams) {
-        if (eg.w.multi && eg.layer == eg.hist_layer) {
-            if (!eg.prepare_early(c, batch)) return;
-            break;
-        }
+    /* If Layer 0 itself carries an Engram (unusual), kick off prefetch before Layer 0; otherwise
+     * we call prefetch_early right after Layer 0's attn.front so GPUs stay busy during host_join. */
+    bool eg_prefetched = false;
+    if (eg_lead && (!m.layers.empty() && m.layers[0].engram >= 0)) {
+        eg_lead->prefetch_early(c, batch);
+        eg_prefetched = true;
     }
 
     /* A junction runs the chain from a block's reduction to the next block's input norm
@@ -1429,6 +1439,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const bool jm = (bool)l.j_mid;
         const bool je = (bool)l.j_end;
         if (!l.attn.front(c, batch, queries, rows, lp)) return;
+        if (eg_lead && !eg_prefetched && i == 0) {
+            eg_lead->prefetch_early(c, batch);
+            eg_prefetched = true;
+        }
         m.calib.after_front(c, (int)i, l.attn, T);
         if (!l.sliding && !lp.select && l.attn.ring_bound(c, batch)) lp.select = true;
         const auto* kb0 = l.sliding ? nullptr : kv_batch(batch, l.attn.kv);
