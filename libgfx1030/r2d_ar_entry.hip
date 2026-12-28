@@ -110,6 +110,8 @@ struct ArInst {
     int  rank = 0, world = 0;
     long my_scratch = 0, my_scratch_coarse = 0, my_flags = 0, my_seq = 0, locpack = 0;
     long my_scratch_host = 0, my_flags_host = 0, my_seq_host = 0;
+    long junc_split = 0;
+    int  single_card = 0;
     long peer_scratch[R2D_MAX_PEERS] = { 0 };
     long peer_scratch_coarse[R2D_MAX_PEERS] = { 0 };
     long peer_scratch_host[R2D_MAX_PEERS] = { 0 };
@@ -425,6 +427,11 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
             lp = r2d_ar_ipc_alloc(in->slot_bytes / 2 + in->slot_bytes / 32 + 4096, 0,
                                   handle, &hlen));
     }
+    long js = 0;
+    if (world == 4) {
+        R2D_TRY("ar_ipc_alloc(junc_split)",
+            js = r2d_ar_ipc_alloc((long)sizeof(r2d_ihc::JuncSplit), 0, handle, &hlen));
+    }
 
     in->my_scratch = sc;
     in->my_scratch_coarse = sc_c;
@@ -434,6 +441,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     in->my_seq     = sq;
     in->my_seq_host = sq_h;
     in->locpack    = lp;
+    in->junc_split = js;
     in->gate_ctr   = sq + 2L * maxb * 4;   /* the word after the sequence counters (r2d_ar_seq.h) */
 
     {
@@ -478,6 +486,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
         }
         in->peer_flags[j]   = in->shared_host_flags ? g_rv.flags[0] : g_rv.flags[r];
         ++j;
+        if (g_rv.dev[r] == dev) in->single_card = 1;
         if (!host && g_rv.dev[r] != dev)
             R2D_TRY("ar_ipc_enable_peer", r2d_ar_ipc_enable_peer((long)g_rv.dev[r]));
     }
@@ -571,6 +580,7 @@ void release(ArInst* in) {
     }
     r2d_ar_ipc_free(in->my_seq);
     r2d_ar_ipc_free(in->locpack);
+    if (in->junc_split) r2d_ar_ipc_free(in->junc_split);
     delete in;
 }
 
@@ -2931,6 +2941,7 @@ extern "C" int r2d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream
     const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
                              j.M * (long long)j.r.n * 2 <= in->host_slot_bytes;
     const long early_x = use_host_mb ? 0L : early;
+    const int max_split_blocks = in->single_card ? 16 : 32;
     const int e = r2d_ar_ihc_junction_4rank(
         use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
         use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
@@ -2943,7 +2954,8 @@ extern "C" int r2d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream
         use_host_mb ? in->my_seq_host          : in->my_seq,
         use_host_mb ? in->host_slot16          : in->slot16,
         &j, (int)in->rank, (long)(uintptr_t)s, nb, cfgv.drain, cfgv.acq,
-        cfgv.pub, chain, early_x, early_x ? in->gate_ctr : 0L);
+        cfgv.pub, chain, early_x, early_x ? in->gate_ctr : 0L,
+        in->junc_split, max_split_blocks);
     if (e != 0) return RAD_E_SHAPE;
     return early_x ? RAD_LINK_ENDED : RAD_OK;
 }

@@ -301,6 +301,138 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     if (CH::on) r2d_chain_done();
 }
 
+// Multi-block per-row split variant for decode heights (M <= kSplitRows, TAIL == true):
+// `parts` workgroups (2, 4, 8, or 16) cooperate on each row, splitting the 384 KiB `fn` GEMV
+// across `parts` CUs (100% bit-identical wave partition via `junction_row_split`).
+// Block `sub == 0` of each row runs the single-flag AR handshake (`bk = row`) and folds `a[row]`;
+// blocks `sub > 0` warm their slice of `fn` into L2 during the ~14 us PCIe AR wait, then blaze
+// through their `1/parts` slice of `fn` in parallel.
+template <int HC, bool POST, bool ADD, class CH>
+__global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_split_kernel(
+    R2D_ARIJ_ROWPARAMS, ArijPeers pa, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int slot_stride16,
+    int rank, int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr,
+    JuncSplit* __restrict__ jsplit, int parts) {
+    constexpr int WS = 4, NPEERS = WS - 1;
+    constexpr int R = POST ? 2 * HC : HC;
+    if (CH::on) r2d_chain_wait();
+
+    R2D_DYN_LDS(uint4, jbuf);
+    __shared__ JuncLds<HC, POST> L;
+    __shared__ unsigned int s_seq, s_slot;
+
+    const int tid = (int)threadIdx.x;
+    const int row = (int)blockIdx.x / parts;
+    const int sub = (int)blockIdx.x - row * parts;
+    const int w_per = kWaves / parts;
+    const int wlo = sub * w_per;
+    const int whi = wlo + w_per;
+    const int wpr = (int)(r.n >> 3);
+    const int rk0 = row * wpr;
+    int4* const a4 = (int4*)a;
+    unsigned int* const folded_p = &jsplit->folded[0][row];
+    unsigned int* const arrive_p = &jsplit->arrive[0][row];
+    float* const part_p = &jsplit->part[0][row][0][0];
+
+    if (sub == 0) {
+        R2dArWidePeers<int4, NPEERS> peers;
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p) {
+            peers.scratch[p] = pa.scratch[p];
+            peers.flags[p] = pa.flags[p];
+            peers.rank[p] = pa.rank[p];
+        }
+        const long long gate_word = r2d_ar_link_word(gate, (unsigned int)tid);
+        r2d_ar_seq_take_at(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, (unsigned int)row, (unsigned int)M,
+                           s_seq, s_slot);
+        const unsigned int s = s_seq;
+        const int parity = (int)s_slot;
+        int4* ps[NPEERS];
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p)
+            ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+        const bool shared_mb = (peers.scratch[0] == my_base);
+        const int k0 = rk0, k1 = rk0 + wpr;
+        if (shared_mb) {
+            int4* const dst = ps[0];
+            for (int k = k0 + tid; k < k1; k += kThreads) {
+                int4 v = a4[k];
+                if (ADD) {
+                    const int q = k - rk0;
+                    v = arij_add(v, b + (size_t)row * bp + 8 * q);
+                    a4[k] = v;
+                }
+                dst[k] = v;
+            }
+        } else {
+            if (ADD) {
+                for (int k = k0 + tid; k < k1; k += kThreads) {
+                    const int q = k - rk0;
+                    a4[k] = arij_add(a4[k], b + (size_t)row * bp + 8 * q);
+                }
+            }
+            const int kOff[NPEERS] = { 1, 3, 2 };
+#pragma unroll
+            for (int i = 0; i < NPEERS; ++i) {
+                const int dst_rank = (rank + kOff[i]) & 3;
+                const int p = dst_rank < rank ? dst_rank : dst_rank - 1;
+                int4* const dst = p == 0 ? ps[0] : (p == 1 ? ps[1] : ps[2]);
+                for (int k = k0 + tid; k < k1; k += kThreads) r2d_ar_store_nt_i4(&dst[k], a4[k]);
+            }
+        }
+        r2d_ar_handshake<WS>(peers, my_flags, row, rank, 2u * s, drain, acq, pub);
+        r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)M, (unsigned int)tid);
+
+        const int4* src4[WS];
+#pragma unroll
+        for (int q = 0; q < WS; ++q)
+            src4[q] = q == rank ? (const int4*)a4
+                                : my_base + ((size_t)parity * WS + q) * (size_t)slot_stride16;
+        for (int q = tid; q < wpr; q += kThreads) {
+            const int4 o = arij_foldN<WS>(src4, (size_t)(rk0 + q));
+            a4[rk0 + q] = o;
+            ((int4*)jbuf)[q] = o;
+        }
+        __threadfence();
+        __syncthreads();
+        if (tid == 0)
+            __hip_atomic_store(folded_p, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    } else {
+        /* Warm this block's owned slice of static `fn` into L2 during the ~14 us PCIe AR wait. */
+        const int wave = tid >> 5;
+        if (wave >= wlo && wave < whi) {
+            const uint32_t pieces = (uint32_t)HC * r.n / 8u;
+            float pf = 0.0f;
+            for (uint32_t p = (uint32_t)tid; p < pieces; p += kThreads) {
+                const uint32_t c0 = 8u * p;
+#pragma unroll
+                for (int j = 0; j < R; ++j) pf += r.fn[(uint64_t)j * r.fp + c0];
+            }
+            asm volatile("" : "+v"(pf));
+        }
+        if (tid == 0) {
+            while (__hip_atomic_load(folded_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0u) {
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        __syncthreads();
+        /* Invalidate L0 on both CUs of the WGP before reading a4[row] written by sub==0. */
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        for (int q = tid; q < wpr; q += kThreads) ((int4*)jbuf)[q] = a4[rk0 + q];
+    }
+
+    JuncRow tr = r;
+    tr.post_row += (size_t)row * pp;
+    tr.hr += (size_t)row * hp;
+    tr.xnr += (size_t)row * xnp;
+    if (tr.cq) { tr.cq += (size_t)row * tr.cqp; tr.cs += (size_t)row * tr.csp; }
+    if (tr.yr) tr.yr += (size_t)row * yp;
+    if (tr.xr) tr.xr += (size_t)row * xp;
+    junction_row_split<HC, POST, true>(L, (uint16_t*)jbuf, tr, wlo, whi, parts, part_p,
+                                       arrive_p, folded_p);
+    if (CH::on) r2d_chain_done();
+}
+
 // A block count off the full-card cliff (r2d_cliff_rows): one block fewer where the grid's waves
 // would land on it. Blocks own whole rows by an even split, so the bytes do not depend on the count,
 // and every rank derives the same count from the same M.
@@ -317,7 +449,8 @@ extern "C" int r2d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
                                          long peer_flags2, long my_scratch, long my_flags,
                                          long seq_ctrs, long slot_stride16, const void* jv,
                                          int rank, long stream, int nblocks, int drain, int acq,
-                                         int pub, int chain, long gate, long gate_ctr) {
+                                         int pub, int chain, long gate, long gate_ctr,
+                                         long junc_split, int max_split_blocks) {
     constexpr int WS = 4, NPEERS = WS - 1;
     const R2dIhcJunction& j = *(const R2dIhcJunction*)jv;
     const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
@@ -355,6 +488,44 @@ extern "C" int r2d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
     }
     const bool ch = chain != 0;
     const bool add = j.b != nullptr;
+
+    /* Multi-block row-split path for decode heights (M <= kSplitRows, TAIL == true):
+     * spreads the 384 KiB `fn` GEMV across `parts` CUs while keeping `M` AR flags. */
+    int parts = 1;
+    if (junc_split && j.tail && M <= kSplitRows && nb == M && max_split_blocks >= 2 * M) {
+        int want_p = 16;
+        while (want_p > 1 && M * want_p > max_split_blocks) want_p >>= 1;
+        parts = want_p;
+    }
+    if (parts > 1) {
+        const uint32_t lds_s = j.r.n * 2u;
+        int rc;
+#define R2D_ARIJ4S_K(HC_, PO_, AD_, CH_)                                                           \
+    R2D_EMIT((RadStream)stream, (ar_ihc_junction_4rank_split_kernel<HC_, PO_, AD_, CH_>),          \
+             dim3((uint32_t)(M * parts)), dim3(kThreads), lds_s, j.a, j.b, j.r, (uint64_t)j.bp,    \
+             (uint64_t)j.pp, (uint64_t)j.hp, (uint64_t)j.xnp, (uint64_t)j.yp, (uint64_t)j.xp,      \
+             (int64_t)M, peers, (const int4*)my_scratch, (unsigned int*)my_flags,                  \
+             (unsigned int*)seq_ctrs, (int)slot_stride16, rank, drain, acq, pub, (long long*)gate, \
+             (unsigned int*)gate_ctr, (JuncSplit*)junc_split, parts)
+#define R2D_ARIJ4S_C(HC_, PO_, AD_)                                                                \
+    (ch ? R2D_ARIJ4S_K(HC_, PO_, AD_, r4dchain) : R2D_ARIJ4S_K(HC_, PO_, AD_, R2dUnchained))
+#define R2D_ARIJ4S_A(HC_, PO_)                                                                     \
+    (add ? R2D_ARIJ4S_C(HC_, PO_, true) : R2D_ARIJ4S_C(HC_, PO_, false))
+#define R2D_ARIJ4S_HC(HC_)                                                                         \
+    rc = j.post ? R2D_ARIJ4S_A(HC_, true) : R2D_ARIJ4S_A(HC_, false)
+        switch (j.hc) {
+            case 2: R2D_ARIJ4S_HC(2); break;
+            case 4: R2D_ARIJ4S_HC(4); break;
+            case 8: R2D_ARIJ4S_HC(8); break;
+            default: return -5;
+        }
+#undef R2D_ARIJ4S_HC
+#undef R2D_ARIJ4S_A
+#undef R2D_ARIJ4S_C
+#undef R2D_ARIJ4S_K
+        return rc == RAD_OK ? 0 : -4;
+    }
+
     const int want_b = (j.hc <= 4) ? 4 : 2;
     const int lds_rows = (j.tail && M >= nb * want_b && j.r.n <= 6144u) ? want_b : 1;
     const uint32_t lds = j.r.n * 2u * (uint32_t)lds_rows;

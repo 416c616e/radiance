@@ -389,6 +389,8 @@ __device__ __forceinline__ void junction_row_split(JuncLds<HC, POST>& L, uint16_
                  (unsigned int)parts;
     __syncthreads();
     if (!s_last) return;
+    /* Invalidate L0 on both CUs of the WGP before reading part[] and r.hr written by other blocks. */
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     if (t == 0) {
         __hip_atomic_store(arrive, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store(folded, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
