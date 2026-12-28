@@ -678,12 +678,27 @@ template <bool ROT, int MR_MAX, typename CH>
 __global__ __launch_bounds__(128) void kv_absorb_gemv_vec_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
     uint16_t* __restrict__ y, KvProjectMeta m) {
-    if constexpr (CH::on) r2d_chain_wait();
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31, wave = tid >> 5;
     const int head = (int)blockIdx.y;
     const int n_r = m.rows < MR_MAX ? m.rows : MR_MAX;
     const int col0 = (int)blockIdx.x * 128;
+
+    constexpr int kChunk = kKd / 4; /* 48 */
+    const int k_beg = wave * kChunk;
+    const uint16_t* const wb = w + (long)head * kRows * m.wp + col0 + lane * 4;
+
+    /* Static kv_b weights are never written during a step; prefetch the first 8 rows per wave
+     * before r2d_chain_wait_vec() to overlap DRAM/MALL weight fetch with the preceding op's tail.
+     * All activation reads below are per-lane vector loads (xr[tid]), zero scalar loads of x. */
+    constexpr int kPf = 8;
+    uint2 wpf[kPf];
+    if constexpr (CH::on) {
+#pragma unroll
+        for (int p = 0; p < kPf; ++p)
+            wpf[p] = *(const uint2*)(wb + (long)(k_beg + p) * m.wp);
+        r2d_chain_wait_vec();
+    }
 
     __shared__ float sx[MR_MAX][kKd];
     for (int r = 0; r < n_r; ++r) {
@@ -693,18 +708,13 @@ __global__ __launch_bounds__(128) void kv_absorb_gemv_vec_kernel(
     }
     __syncthreads();
 
-    constexpr int kChunk = kKd / 4; /* 48 */
-    const int k_beg = wave * kChunk;
-    const uint16_t* const wb = w + (long)head * kRows * m.wp + col0 + lane * 4;
     float acc[MR_MAX][4];
 #pragma unroll
     for (int r = 0; r < MR_MAX; ++r)
 #pragma unroll
         for (int c = 0; c < 4; ++c) acc[r][c] = 0.0f;
 
-#pragma unroll 4
-    for (int k = k_beg; k < k_beg + kChunk; ++k) {
-        const uint2 w4 = *(const uint2*)(wb + (long)k * m.wp);
+    auto mac_row = [&](int k, uint2 w4) {
         const float wf0 = bf16w_lo(w4.x), wf1 = bf16w_hi(w4.x);
         const float wf2 = bf16w_lo(w4.y), wf3 = bf16w_hi(w4.y);
 #pragma unroll
@@ -717,6 +727,18 @@ __global__ __launch_bounds__(128) void kv_absorb_gemv_vec_kernel(
                 acc[r][3] = fmaf(xv, wf3, acc[r][3]);
             }
         }
+    };
+
+    if constexpr (CH::on) {
+#pragma unroll
+        for (int p = 0; p < kPf; ++p) mac_row(k_beg + p, wpf[p]);
+#pragma unroll 4
+        for (int k = k_beg + kPf; k < k_beg + kChunk; ++k)
+            mac_row(k, *(const uint2*)(wb + (long)k * m.wp));
+    } else {
+#pragma unroll 4
+        for (int k = k_beg; k < k_beg + kChunk; ++k)
+            mac_row(k, *(const uint2*)(wb + (long)k * m.wp));
     }
 
     __shared__ float part[4][MR_MAX][128];

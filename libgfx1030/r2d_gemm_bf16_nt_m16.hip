@@ -133,7 +133,7 @@ void r2d_gemm_bf16_nt_m16_kernel(
 // Measured on the 8060S against the kernel above, each at the row's split law: M = 2, N 12288
 // K 2048 447 -> 221 us (228 GB/s), N 1024 K 8192 219 -> 85 us, N 2048 K 2048 102 -> 45 us; M = 16,
 // N 16384 K 1024 280 -> 161 us; M = 32, N 16384 K 1024, 462 us on the WMMA row -> 275 us.
-template <int MT, int CPW, int KT>
+template <int MT, int CPW, int KT, class CH>
 __device__ __forceinline__ void r2d_gemv_bf16_body(
         const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
         __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int G, int LDA, int LDC) {
@@ -158,6 +158,9 @@ __device__ __forceinline__ void r2d_gemv_bf16_body(
                 ? __builtin_nontemporal_load((const int4v*)(W + (size_t)jc * K + kb + kk))
                 : int4v{ 0, 0, 0, 0 };
         }
+    /* Static weight slice wb[KT][CPW] is prefetched before r2d_chain_wait_vec(); all A reads
+     * below are per-lane vector loads (lane * VEC), zero scalar loads of A. */
+    if constexpr (CH::on) r2d_chain_wait_vec();
 #pragma unroll
     for (int t = 0; t < KT; ++t) {
         const int kk = t * WAVE * VEC + lane * VEC;
@@ -218,8 +221,7 @@ __global__ __launch_bounds__(NT)
 void r2d_gemv_bf16_kernel(const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
                            __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int G,
                            int LDA, int LDC) {
-    if (CH::on) r2d_chain_wait();
-    r2d_gemv_bf16_body<MT, CPW, KT>(A, W, C, M, K, N, SK, G, LDA, LDC);
+    r2d_gemv_bf16_body<MT, CPW, KT, CH>(A, W, C, M, K, N, SK, G, LDA, LDC);
     if (CH::on) r2d_chain_done();
 }
 

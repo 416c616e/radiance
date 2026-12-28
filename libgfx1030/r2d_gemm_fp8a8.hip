@@ -945,7 +945,7 @@ __device__ __forceinline__ int i8v_dot4(int a, int b, int c) {
     return r2d_sudot4<true, true>(a, b, c);
 }
 
-template <int MR, int D, int SB>
+template <int MR, int D, int SB, class CH>
 __device__ __forceinline__ void r2d_gemm_i8v_body(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
@@ -984,6 +984,11 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
         if constexpr (MR <= 4) load(r[d], d < ng ? d : ng - 1);
         else if (d < ng) load(r[d], d);
     }
+    /* Static weight tiles W/Ws are RAD_OPD_WEIGHT (never written during a step), so issuing the
+     * initial D=2 prefetch ring before r2d_chain_wait() overlaps DRAM/MALL weight fetch with the
+     * preceding kernel's tail. Keep full r2d_chain_wait() (scalar+vector acquire) because Ascale
+     * is read through address_space(4) SMEM below. */
+    if constexpr (CH::on) r2d_chain_wait();
 
     float acc[MR];
     [[maybe_unused]] int part[UG == 1 ? 1 : MR];
@@ -1090,8 +1095,7 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_kernel(
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
         __hip_bfloat16* __restrict__ C,
         int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK, int TPB, int ROT) {
-    if constexpr (CH::on) r2d_chain_wait();
-    r2d_gemm_i8v_body<MR, D, SB>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK, TPB, ROT);
+    r2d_gemm_i8v_body<MR, D, SB, CH>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK, TPB, ROT);
     if constexpr (CH::on) r2d_chain_done();
 }
 
@@ -2398,7 +2402,6 @@ void r2d_gemm_i8a8_sm_dot4_kernel(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
         __hip_bfloat16* __restrict__ C, int M, int K, int N, int a_ld, int sa_ld, int c_ld) {
-    if constexpr (CH::on) r2d_chain_wait();
     constexpr int TPG = SB / 64;
     constexpr int NW_M = BM / 16;
     constexpr int NW_N = BN / 16;
@@ -2418,20 +2421,6 @@ void r2d_gemm_i8a8_sm_dot4_kernel(
     const int m0 = (int)blockIdx.y * BM;
     const int n0 = (int)blockIdx.x * BN;
 
-    const uint8_t* ap[A_ITERS];
-    int ag[A_ITERS], asw[A_ITERS];
-    r2d_u32x4 ra[A_ITERS];
-#pragma unroll
-    for (int ia = 0; ia < A_ITERS; ++ia) {
-        const int idx = tid + ia * NT;
-        const int ar = idx >> 2;
-        ag[ia] = idx & 3;
-        const int agr = m0 + ar < M ? m0 + ar : M - 1;
-        ap[ia] = A + (size_t)agr * a_ld + ag[ia] * 16;
-        asw[ia] = ar ^ ((ag[ia] & 1) << 3);
-        ra[ia] = *(i8pf_g4u)ap[ia];
-    }
-
     const bool w_do = (NT <= W_TOTAL) || (tid < W_TOTAL);
     const uint8_t* wp[W_ITERS];
     int wk[W_ITERS], wn_idx[W_ITERS];
@@ -2448,12 +2437,28 @@ void r2d_gemm_i8a8_sm_dot4_kernel(
             rw[iw] = *(i8pf_g4u)wp[iw];
         }
     }
-
-    const float* sp = Ascale + (size_t)(tid < BM ? (m0 + tid < M ? m0 + tid : M - 1) : 0) * sa_ld;
-    float rs = (tid < BM) ? sp[0] : 0.0f;
     const int nkb = K / SB;
     const uint16_t* wsp = Ws + (size_t)((n0 >> 4) + wn) * (size_t)nkb * 16 + ln * 2;
     uint16_t rws0 = wsp[0], rws1 = wsp[1];
+
+    if constexpr (CH::on) r2d_chain_wait();
+
+    const uint8_t* ap[A_ITERS];
+    int ag[A_ITERS], asw[A_ITERS];
+    r2d_u32x4 ra[A_ITERS];
+#pragma unroll
+    for (int ia = 0; ia < A_ITERS; ++ia) {
+        const int idx = tid + ia * NT;
+        const int ar = idx >> 2;
+        ag[ia] = idx & 3;
+        const int agr = m0 + ar < M ? m0 + ar : M - 1;
+        ap[ia] = A + (size_t)agr * a_ld + ag[ia] * 16;
+        asw[ia] = ar ^ ((ag[ia] & 1) << 3);
+        ra[ia] = *(i8pf_g4u)ap[ia];
+    }
+
+    const float* sp = Ascale + (size_t)(tid < BM ? (m0 + tid < M ? m0 + tid : M - 1) : 0) * sa_ld;
+    float rs = (tid < BM) ? sp[0] : 0.0f;
 
     float acc[4][2];
     int tmp[4][2];
