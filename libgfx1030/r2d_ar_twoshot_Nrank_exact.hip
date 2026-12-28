@@ -19,9 +19,10 @@
 // only as far as the phases overlap on that link (docs/GUIDE.md, 4.7). Each word is the same fp32
 // fold in ascending rank order whoever owns it, so the bits match the one-shot's.
 //
-// At 8 ranks the message may also run in pieces (a count from the message size, r2d_ar_shards.h): each block's words split into `pieces` runs pipelined so
-// piece j+1's phase 1 shares the link with piece j's phase 2. A rank with a short shard then
-// sends and receives at once instead of one direction per phase.
+// At three, four and eight ranks the message may also run in pieces (a count from the message
+// size, r2d_ar_shards.h): each block's words split into `pieces` runs pipelined so piece j+1's
+// phase 1 shares the link with piece j's phase 2. A rank with a short shard then sends and
+// receives at once instead of one direction per phase.
 //
 // Also at 8 ranks, two more forms of the same work, chosen by the `form` launch parameter to time
 // a board (the engine runs lockstep, r2d_ar_entry.hip):

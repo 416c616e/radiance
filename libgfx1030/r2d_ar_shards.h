@@ -62,14 +62,15 @@ inline int r2d_ar4_auto_pieces(long long numel) {
   return 16;
 }
 
-// Three ranks: the two-shot only takes messages above the one-shot band, so the small-message
-// floor is never reached by a resolved row; the thresholds follow the four-rank rule until a
-// three-card sweep says otherwise (two peers make a handshake cheaper and the same (K+1)/K
-// first/last-step bound holds). A launch's `pieces` parameter overrides it.
-inline int r2d_ar3_auto_pieces(long long numel) {
+// Three ranks, measured on 3x V620 (gfx1030, p2p off, pinned host mailbox): in the resolved
+// two-shot band above 524288 elements the plain row (16 blocks) is fastest at 8 pieces below
+// 1048576 elements and the lane row (4 blocks) at 4, while from 1048576 elements both prefer 16
+// (K16 beats K8 by 2-3% at 2 MiB and 4-10% from 4 MiB to 80 MiB). The small-message thresholds
+// below the band keep the previous rule; a launch's `pieces` parameter overrides it.
+inline int r2d_ar3_auto_pieces(long long numel, bool lane = false) {
   if (numel < 262144) return 1;
-  if (numel < 1048576) return 2;
-  if (numel < 4194304) return 8;
+  if (numel < 524288) return 2;
+  if (numel < 1048576) return lane ? 4 : 8;
   return 16;
 }
 
