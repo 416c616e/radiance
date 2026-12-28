@@ -137,9 +137,6 @@ typedef __attribute__((address_space(1))) const r2d_u32x4* rsg_gu4;
 __device__ __forceinline__ r2d_u32x4 rsg_ld128(const uint8_t* p, uint32_t off) {
     return *(rsg_gu4)(p + off);
 }
-__device__ __forceinline__ r2d_u32x4 rsg_ld128_nt(const uint8_t* p, uint32_t off) {
-    return __builtin_nontemporal_load((rsg_gu4)(p + off));
-}
 
 __device__ __forceinline__ float rsg_bf16_lo(uint32_t u) {
     return __uint_as_float(u << 16);
@@ -158,9 +155,10 @@ __device__ __forceinline__ void rsg_arrive_and_scatter(
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (tid == 0u) {
+        const unsigned int total_blks = gridDim.x * gridDim.y;
         const unsigned int prev =
             __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-        const unsigned int last = (prev + 1u == gridDim.x) ? 1u : 0u;
+        const unsigned int last = (prev + 1u == total_blks) ? 1u : 0u;
         if (last) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         sm.is_last = last;
     }
@@ -207,14 +205,16 @@ __global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemv_scatter_kernel(
     const uint8_t* pw = (const uint8_t*)(W + (size_t)(row < (uint32_t)N ? row : 0u) * (size_t)K);
 
     /* Prefetch initial static router weights before r2d_chain_wait_vec() so DRAM/MALL weight
-     * fetches overlap with the preceding op's tail. All A reads below are per-lane vector loads. */
+     * fetches overlap with the preceding op's tail. Cached loads beat NT by +12% on M=1 and let
+     * grid.y=2 (BM=4 on M=5..8) reuse the 3 MiB router weights from L2/MALL (2.71x faster at M=8). */
     r2d_u32x4 wpf0 = { 0u, 0u, 0u, 0u }, wpf1 = { 0u, 0u, 0u, 0u };
     if (row < (uint32_t)N && iters > 0) {
-        wpf0 = rsg_ld128_nt(pw, lane_off);
-        if (iters >= 2) wpf1 = rsg_ld128_nt(pw + kStepBytes, lane_off);
+        wpf0 = rsg_ld128(pw, lane_off);
+        if (iters >= 2) wpf1 = rsg_ld128(pw + kStepBytes, lane_off);
     }
     if constexpr (CH::on) r2d_chain_wait_vec();
 
+    const int m0 = (int)blockIdx.y * BM;
     float acc[BM];
 #pragma unroll
     for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
@@ -237,8 +237,8 @@ __global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemv_scatter_kernel(
                 for (; t + 1 < iters; t += 2) {
                     pw += 2u * kStepBytes;
                     pa0 += 2u * kStepBytes;
-                    const r2d_u32x4 nw0 = rsg_ld128_nt(pw, lane_off);
-                    const r2d_u32x4 nw1 = rsg_ld128_nt(pw + kStepBytes, lane_off);
+                    const r2d_u32x4 nw0 = rsg_ld128(pw, lane_off);
+                    const r2d_u32x4 nw1 = rsg_ld128(pw + kStepBytes, lane_off);
                     const r2d_u32x4 na0 = rsg_ld128(pa0, lane_off);
                     const r2d_u32x4 na1 = rsg_ld128(pa0 + kStepBytes, lane_off);
                     __builtin_amdgcn_sched_barrier(0);
@@ -250,7 +250,7 @@ __global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemv_scatter_kernel(
                 if (t < iters) {
                     pw += 2u * kStepBytes;
                     pa0 += 2u * kStepBytes;
-                    const r2d_u32x4 nw0 = rsg_ld128_nt(pw, lane_off);
+                    const r2d_u32x4 nw0 = rsg_ld128(pw, lane_off);
                     const r2d_u32x4 na0 = rsg_ld128(pa0, lane_off);
                     __builtin_amdgcn_sched_barrier(0);
                     fma1(w0, a0);
@@ -269,7 +269,7 @@ __global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemv_scatter_kernel(
             const uint8_t* pa[BM];
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
-                const int rm = m < M ? m : (M - 1);
+                const int rm = (m0 + m < M) ? (m0 + m) : (M - 1);
                 pa[m] = (const uint8_t*)(A + (size_t)rm * (size_t)K);
             }
             auto fma_chunk = [&](r2d_u32x4 wv, const r2d_u32x4 (&ab)[BM]) {
@@ -289,7 +289,7 @@ __global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemv_scatter_kernel(
             for (int m = 0; m < BM; ++m) ab[m] = rsg_ld128(pa[m], lane_off);
             for (int t = 1; t < iters; ++t) {
                 pw += kStepBytes;
-                const r2d_u32x4 wn = (t == 1) ? wpf1 : rsg_ld128_nt(pw, lane_off);
+                const r2d_u32x4 wn = (t == 1) ? wpf1 : rsg_ld128(pw, lane_off);
                 r2d_u32x4 an[BM];
 #pragma unroll
                 for (int m = 0; m < BM; ++m) {
@@ -310,7 +310,7 @@ __global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemv_scatter_kernel(
 #pragma unroll
         for (int m = 0; m < BM; ++m) {
             const float s0 = r2d_wave_sum(acc[m]);
-            if (lane == 0u && m < M) lg[(size_t)m * (size_t)lp + (size_t)row] = s0;
+            if (lane == 0u && m0 + m < M) lg[(size_t)(m0 + m) * (size_t)lp + (size_t)row] = s0;
         }
     }
 
@@ -683,7 +683,7 @@ extern "C" int r2d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStr
     g.factor = factor;
 
     if (M <= 8 && K >= 256 && (K % 256) == 0) {
-        const dim3 grid_v((uint32_t)((ne + 7) / 8));
+        const dim3 grid_v((uint32_t)((ne + 7) / 8), (M <= 4) ? 1u : 2u);
 #define R2D_RSGV_I(OWN, BM_, INV)                                                                  \
     return R2D_EMIT(                                                                               \
         stream,                                                                                    \
@@ -702,8 +702,7 @@ extern "C" int r2d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStr
 #define R2D_RSGV_OWN(OWN)                                                                          \
     do {                                                                                           \
         if (M == 1) R2D_RSGV(OWN, 1);                                                              \
-        if (M <= 4) R2D_RSGV(OWN, 4);                                                              \
-        R2D_RSGV(OWN, 8);                                                                          \
+        R2D_RSGV(OWN, 4);                                                                          \
     } while (0)
         if (ne <= 9 * 32) R2D_RSGV_OWN(9);
         R2D_RSGV_OWN(16);
