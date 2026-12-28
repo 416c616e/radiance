@@ -652,13 +652,13 @@ __global__ __launch_bounds__(kQThreads) void kv_expand_gate_quant(
  * prefetched before r2d_chain_wait_vec(), stages [RT][QG] gated bf16 in <=2 KiB LDS, then
  * runs in-register r2d_fwht_wave<128> + symmetric i8 quant (one wave per row).
  * Zero ds_bpermute_b32, zero flat_load, PRIV=0, bit-identical to kv_expand_gemv + had_quant_i8g. */
-template <int RT, int QG, typename CH>
-__global__ __launch_bounds__(512) void kv_expand_gate_quant_gemv_kernel(
+template <int RT, int QG, typename CH, int NW = 16, bool NT = false>
+__global__ __launch_bounds__(NW * 32) void kv_expand_gate_quant_gemv_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const uint16_t* __restrict__ g,
     signed char* __restrict__ q, float* __restrict__ sc, uint16_t* __restrict__ y, KvQuantMeta m) {
     typedef __attribute__((address_space(1))) const r2d_u32x4* g_u4;
     typedef __bf16 kv_bf162 __attribute__((ext_vector_type(2)));
-    constexpr int kColsPerWave = QG / 16; /* 8 for QG=128, 16 for QG=256 */
+    constexpr int kColsPerWave = QG / NW; /* 8 for (QG=128,NW=16) or (QG=256,NW=32); 16 for (256,16) */
 
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;
@@ -668,10 +668,14 @@ __global__ __launch_bounds__(512) void kv_expand_gate_quant_gemv_kernel(
     const int col0 = (int)blockIdx.x * QG;
     const int o_base = col0 + wave * kColsPerWave;
 
+    auto ldW = [](const uint16_t* p) -> r2d_u32x4 {
+        return NT ? __builtin_nontemporal_load((g_u4)p) : *(g_u4)p;
+    };
+
     const uint16_t* const wh = w + ((long)head * kRows + kKd + o_base) * m.wp;
     /* Prefetch column 0 of static kv_b before r2d_chain_wait_vec(). */
-    r2d_u32x4 w0 = *(g_u4)(wh + lane * 8);
-    r2d_u32x4 w1 = *(g_u4)(wh + 256 + lane * 8);
+    r2d_u32x4 w0 = ldW(wh + lane * 8);
+    r2d_u32x4 w1 = ldW(wh + 256 + lane * 8);
 
     if constexpr (CH::on) r2d_chain_wait_vec();
 
@@ -692,8 +696,8 @@ __global__ __launch_bounds__(512) void kv_expand_gate_quant_gemv_kernel(
         r2d_u32x4 nw0, nw1;
         if (j + 1 < kColsPerWave) {
             const uint16_t* const wn = wh + (long)(j + 1) * m.wp;
-            nw0 = *(g_u4)(wn + lane * 8);
-            nw1 = *(g_u4)(wn + 256 + lane * 8);
+            nw0 = ldW(wn + lane * 8);
+            nw1 = ldW(wn + 256 + lane * 8);
         }
         const kv_bf162* const wp0 = (const kv_bf162*)&w0;
         const kv_bf162* const wp1 = (const kv_bf162*)&w1;
@@ -1391,22 +1395,29 @@ extern "C" int r2d_rad_mla_expand_gate_had_quant_i8g(const RadArgs* a, RadStream
     const unsigned gx = (unsigned)(kVd / grp);
     const bool ch = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
     if (M <= 16) {
-        const int rt = M <= 4 ? 1 : M <= 8 ? 2 : 4;
+        /* RT=1 through M<=8 keeps kv_b (2-4 MiB) hot in L2/MALL across zt=M blocks while
+         * halving VGPRs and saturating all 72 CUs (H=16 M=8: 43.8 -> 20.9 us, 2.09x!).
+         * At M==1, NT streaming W loads preserve L2/MALL; for H<=8 group=256, 32w/blk (1024t)
+         * doubles active CUs (10.4 -> 7.7 us). */
+        const int rt = M <= 8 ? 1 : 2;
         const unsigned zt_g = (unsigned)((M + rt - 1) / rt);
         const dim3 grid_g(gx, (unsigned)h, zt_g);
-#define KVQG_EMIT(RT_, QG_)                                                                        \
-    (ch ? R2D_EMIT(s, (kv_expand_gate_quant_gemv_kernel<RT_, QG_, r4dchain>), grid_g, dim3(512),   \
-                   0, xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m)                  \
-        : R2D_EMIT(s, (kv_expand_gate_quant_gemv_kernel<RT_, QG_, R2dUnchained>), grid_g,          \
-                   dim3(512), 0, xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m))
+#define KVQG_EMIT(RT_, QG_, NW_, NT_)                                                              \
+    (ch ? R2D_EMIT(s, (kv_expand_gate_quant_gemv_kernel<RT_, QG_, r4dchain, NW_, NT_>), grid_g,    \
+                   dim3((NW_) * 32), 0, xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m)\
+        : R2D_EMIT(s, (kv_expand_gate_quant_gemv_kernel<RT_, QG_, R2dUnchained, NW_, NT_>), grid_g,\
+                   dim3((NW_) * 32), 0, xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m))
         if (grp == 256) {
-            if (rt == 1) return KVQG_EMIT(1, 256);
-            if (rt == 2) return KVQG_EMIT(2, 256);
-            return KVQG_EMIT(4, 256);
+            if (M == 1) {
+                if (h <= 8) return KVQG_EMIT(1, 256, 32, true);
+                return KVQG_EMIT(1, 256, 16, true);
+            }
+            if (rt == 1) return KVQG_EMIT(1, 256, 16, false);
+            return KVQG_EMIT(2, 256, 16, false);
         }
-        if (rt == 1) return KVQG_EMIT(1, 128);
-        if (rt == 2) return KVQG_EMIT(2, 128);
-        return KVQG_EMIT(4, 128);
+        if (M == 1) return KVQG_EMIT(1, 128, 16, true);
+        if (rt == 1) return KVQG_EMIT(1, 128, 16, false);
+        return KVQG_EMIT(2, 128, 16, false);
 #undef KVQG_EMIT
     }
     if (M > 64) {

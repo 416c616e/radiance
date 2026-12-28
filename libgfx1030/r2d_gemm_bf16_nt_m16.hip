@@ -133,7 +133,9 @@ void r2d_gemm_bf16_nt_m16_kernel(
 // Measured on the 8060S against the kernel above, each at the row's split law: M = 2, N 12288
 // K 2048 447 -> 221 us (228 GB/s), N 1024 K 8192 219 -> 85 us, N 2048 K 2048 102 -> 45 us; M = 16,
 // N 16384 K 1024 280 -> 161 us; M = 32, N 16384 K 1024, 462 us on the WMMA row -> 275 us.
-template <int MT, int CPW, int KT, class CH>
+typedef __attribute__((address_space(1))) const r2d_u32x4* gv_gu4;
+
+template <int MT, int CPW, class CH>
 __device__ __forceinline__ void r2d_gemv_bf16_body(
         const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
         __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int G, int LDA, int LDC) {
@@ -147,36 +149,53 @@ __device__ __forceinline__ void r2d_gemv_bf16_body(
     for (int i = 0; i < MT; ++i)
 #pragma unroll
         for (int c = 0; c < CPW; ++c) acc[i][c] = 0.f;
-    int4v wb[KT][CPW];
+
+    /* Prefetch only the first 256-bf16 tile of static W before r2d_chain_wait_vec() so DRAM
+     * startup overlaps the preceding op's tail without bloating VGPRs across all KT tiles. */
+    const int kk0 = lane * VEC;
+    r2d_u32x4 w0[CPW];
 #pragma unroll
-    for (int t = 0; t < KT; ++t)
+    for (int c = 0; c < CPW; ++c) {
+        const int jc = j0 + c < N ? j0 + c : N - 1;
+        w0[c] = kk0 < Ks
+            ? __builtin_nontemporal_load((gv_gu4)(W + (size_t)jc * K + kb + kk0))
+            : r2d_u32x4{ 0u, 0u, 0u, 0u };
+    }
+    if constexpr (CH::on) r2d_chain_wait_vec();
+
+    for (int kk = kk0; kk < Ks; kk += WAVE * VEC) {
+        float wf[CPW][8];
 #pragma unroll
         for (int c = 0; c < CPW; ++c) {
             const int jc = j0 + c < N ? j0 + c : N - 1;
-            const int kk = t * WAVE * VEC + lane * VEC;
-            wb[t][c] = kk < Ks
-                ? __builtin_nontemporal_load((const int4v*)(W + (size_t)jc * K + kb + kk))
-                : int4v{ 0, 0, 0, 0 };
+            const r2d_u32x4 wv = (kk == kk0)
+                ? w0[c]
+                : __builtin_nontemporal_load((gv_gu4)(W + (size_t)jc * K + kb + kk));
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                wf[c][2 * p]     = __uint_as_float(wv[p] << 16);
+                wf[c][2 * p + 1] = __uint_as_float(wv[p] & 0xFFFF0000u);
+            }
         }
-    /* Static weight slice wb[KT][CPW] is prefetched before r2d_chain_wait_vec(); all A reads
-     * below are per-lane vector loads (lane * VEC), zero scalar loads of A. */
-    if constexpr (CH::on) r2d_chain_wait_vec();
 #pragma unroll
-    for (int t = 0; t < KT; ++t) {
-        const int kk = t * WAVE * VEC + lane * VEC;
-        if (kk < Ks) {                                  /* a lane past its slice adds nothing */
+        for (int i = 0; i < MT; ++i) {
+            const int ir = i < M ? i : M - 1;
+            const r2d_u32x4 av = *(gv_gu4)(A + (size_t)ir * LDA + kb + kk);
+            float af[8];
 #pragma unroll
-            for (int i = 0; i < MT; ++i) {
-                const int ir = i < M ? i : M - 1;
-                const int4v av = *(const int4v*)(A + (size_t)ir * LDA + kb + kk);
-                const bf162* a2 = (const bf162*)&av;
+            for (int p = 0; p < 4; ++p) {
+                af[2 * p]     = __uint_as_float(av[p] << 16);
+                af[2 * p + 1] = __uint_as_float(av[p] & 0xFFFF0000u);
+            }
 #pragma unroll
-                for (int c = 0; c < CPW; ++c) {
-                    const bf162* w2 = (const bf162*)&wb[t][c];
+            for (int c = 0; c < CPW; ++c) {
+                float a = acc[i][c];
 #pragma unroll
-                    for (int p = 0; p < VEC / 2; ++p)
-                        acc[i][c] = r2d_fdot2_f32_bf16(a2[p], w2[p], acc[i][c]);
+                for (int p = 0; p < 4; ++p) {
+                    a = __builtin_fmaf(af[2 * p],     wf[c][2 * p],     a);
+                    a = __builtin_fmaf(af[2 * p + 1], wf[c][2 * p + 1], a);
                 }
+                acc[i][c] = a;
             }
         }
     }
@@ -216,19 +235,18 @@ __device__ __forceinline__ void r2d_gemv_bf16_body(
         }
 }
 
-template <int MT, int CPW, int KT, int NT, class CH = R2dUnchained>
+template <int MT, int CPW, int NT, class CH = R2dUnchained>
 __global__ __launch_bounds__(NT)
 void r2d_gemv_bf16_kernel(const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
                            __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int G,
                            int LDA, int LDC) {
-    r2d_gemv_bf16_body<MT, CPW, KT, CH>(A, W, C, M, K, N, SK, G, LDA, LDC);
+    r2d_gemv_bf16_body<MT, CPW, CH>(A, W, C, M, K, N, SK, G, LDA, LDC);
     if (CH::on) r2d_chain_done();
 }
 
 /* The streaming form. Up to 16 rows `sk` is the kernel above's split (its law, the caller's);
  * 17..32 rows choose their own (sk 0): at most 1024 K a split, two splits at most. A block is
- * eight waves where the split divides eight, else one column group of up to 32 waves. -1: a shape
- * it does not take (a slice past eight tiles), which the caller serves as before. */
+ * eight waves where the split divides eight, else one column group of up to 32 waves. */
 static int gemv_bf16_launch(long a, long w, long c, int M, int K, int N, int sk, long stream,
                             bool chain, int lda = 0, int ldc = 0) {
     if (M < 1 || M > 32 || N < 1 || K < VEC || K % VEC) return -1;
@@ -244,10 +262,7 @@ static int gemv_bf16_launch(long a, long w, long c, int M, int K, int N, int sk,
         if (K % (sk * VEC)) return -1;
     }
     const int tiles = (K / sk + WAVE * VEC - 1) / (WAVE * VEC);
-    int kt = 0;
-    for (int c2 : { 1, 2, 4, 8 })
-        if (tiles <= c2) { kt = c2; break; }
-    if (!kt || (M > 16 && kt > 4)) return -1;
+    if (M > 16 && tiles > 4) return -1;
     const int G = sk <= 8 && 8 % sk == 0 ? 8 / sk : 1;
     const bool big = G * sk > 8;
     const int mt = M <= 16 ? M : 32;
@@ -255,26 +270,19 @@ static int gemv_bf16_launch(long a, long w, long c, int M, int K, int N, int sk,
     dim3 grid((unsigned)((N + per - 1) / per)), block((unsigned)(G * sk * WAVE));
     auto A = (const uint16_t*)a; auto Wp = (const uint16_t*)w; auto Cp = (__hip_bfloat16*)c;
     auto st = (hipStream_t)stream;
-#define GV1(MT, CPW, KT, NT)                                                                       \
-    do { if (chain) hipLaunchKernelGGL((r2d_gemv_bf16_kernel<MT, CPW, KT, NT, r4dchain>), grid,   \
+#define GV1(MT, CPW, NT)                                                                           \
+    do { if (chain) hipLaunchKernelGGL((r2d_gemv_bf16_kernel<MT, CPW, NT, r4dchain>), grid,        \
                                        block, 0, st, A, Wp, Cp, M, K, N, sk, G, lda, ldc);         \
-         else       hipLaunchKernelGGL((r2d_gemv_bf16_kernel<MT, CPW, KT, NT>), grid, block, 0,   \
+         else       hipLaunchKernelGGL((r2d_gemv_bf16_kernel<MT, CPW, NT>), grid, block, 0,        \
                                        st, A, Wp, Cp, M, K, N, sk, G, lda, ldc); } while (0)
-#define GV(MT, CPW, KT) do { if (big) GV1(MT, CPW, KT, 1024); else GV1(MT, CPW, KT, 256); } while (0)
-#define GV_KT(MT)                                                                                  \
-    switch (kt) { case 1: GV(MT, 1, 1); break; case 2: GV(MT, 1, 2); break;                        \
-                  case 4: GV(MT, 1, 4); break; default: GV(MT, 1, 8); break; }
+#define GV(MT, CPW) do { if (big) GV1(MT, CPW, 1024); else GV1(MT, CPW, 256); } while (0)
     switch (mt) {
-      case 1: GV_KT(1); break;  case 2: GV_KT(2); break;  case 3: GV_KT(3); break;  case 4: GV_KT(4); break;
-      case 5: GV_KT(5); break;  case 6: GV_KT(6); break;  case 7: GV_KT(7); break;
-      case 8: GV_KT(8); break;  case 9: GV_KT(9); break;   case 10: GV_KT(10); break;
-      case 11: GV_KT(11); break; case 12: GV_KT(12); break; case 13: GV_KT(13); break;
-      case 14: GV_KT(14); break; case 15: GV_KT(15); break; case 16: GV_KT(16); break;
-      default:
-        switch (kt) { case 1: GV1(32, 2, 1, 256); break; case 2: GV1(32, 2, 2, 256); break;
-                      default: GV1(32, 2, 4, 256); break; }
+      case 1: GV(1, 1); break;   case 2: GV(2, 1); break;   case 3: GV(3, 1); break;   case 4: GV(4, 1); break;
+      case 5: GV(5, 1); break;   case 6: GV(6, 1); break;   case 7: GV(7, 1); break;   case 8: GV(8, 1); break;
+      case 9: GV(9, 1); break;   case 10: GV(10, 1); break; case 11: GV(11, 1); break; case 12: GV(12, 1); break;
+      case 13: GV(13, 1); break; case 14: GV(14, 1); break; case 15: GV(15, 1); break; case 16: GV(16, 1); break;
+      default: GV1(32, 2, 256); break;
     }
-#undef GV_KT
 #undef GV
 #undef GV1
     return hipGetLastError() == hipSuccess ? 0 : -5;
