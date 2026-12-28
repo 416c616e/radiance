@@ -574,6 +574,7 @@ int r2d_rad_dflash_conv_add_rmsnorm  (const RadArgs*, RadStream);
 
 /* -- the gated residual (r2d_hc_bf16.hip) -- */
 int     r2d_rad_hc_enter       (const RadArgs*, RadStream);
+int     r2d_rad_hc_glp         (const RadArgs*, RadStream);
 int     r2d_rad_hc_project     (const RadArgs*, RadStream);
 int r2d_rad_moe_mxfp4(const RadArgs*, RadStream);
 int r2d_rad_layout_moe_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
@@ -1008,6 +1009,7 @@ int r2d_shape_hc_read        (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_write_read  (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_gather_write_read(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_write       (const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_hc_glp         (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_project     (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_binary         (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_mul_weight     (const RadParam*, int, int operand, RadOpdDesc*);
