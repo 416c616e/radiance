@@ -271,6 +271,9 @@ def _zero_step(zeros, s):
                 ops[2] == "0" or (r2 and all(r in zeros for r in r2))):
             return zeros | d, False
         return zeros - d, False
+    if ops and vregs(ops[0]) and op.startswith("v_") and len(ops) > 1:
+        if "_co_" in op or "_u64_" in op or "_i64_" in op or "_div_scale_" in op:
+            return zeros - set(sregs(ops[1])), False
     if ops and sregs(ops[0]) and not op.startswith(("s_cmp", "s_bitcmp", "s_wait", "s_cbranch")):
         return zeros - set(sregs(ops[0])), False
     return zeros, False

@@ -271,12 +271,13 @@ extern "C" int r4d_shape_engram_gate_ihc_attn(const RadParam* p, int n_p, int op
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc"),
                   rows = pi(p, n_p, "rows"), group = pi(p, n_p, "group", 0);
     if (M <= 0 || n <= 0 || hc < 1 || (rows != hc && rows != 2 * hc)) return RAD_E_UNSUPPORTED;
-    if (group != 0 && ((group != 128 && group != 256) || (n % group) != 0))
+    if (group != 0 && ((group != R4D_I8_GROUP && group != R4D_I8_GROUP_WIDE) ||
+                       (n % group) != 0))
         return RAD_E_UNSUPPORTED;
     long long hcn = 0;
     if (!r4d_mul_ok(hc, n, &hcn)) return RAD_E_UNSUPPORTED;
     const bool post = rows == 2 * hc;
-    const bool codes = group == 128 || group == 256;
+    const bool codes = group == R4D_I8_GROUP || group == R4D_I8_GROUP_WIDE;
     const uint32_t D = dt_act(p, n_p, "dtype"), F = (uint32_t)RAD_F32;
     const RadOpdDesc l[] = { opd(D, M, hcn), opd(D, M, n), opd_idx(M, 0, 0, 1), opd(D, hcn),
         opd(D, hcn), opd(D, n), opd(D, hcn), opd(D, M, hcn), opd(F, rows, hcn),

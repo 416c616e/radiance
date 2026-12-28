@@ -256,12 +256,12 @@ def main() -> int:
     r2d_rows = root / "libgfx1030" / "r2d_rows.cpp"
     if r2d_rows.is_file():
         r2d_clean = strip_comments_preserve_lines(r2d_rows.read_text(errors="replace"))
-        re_ext_c_decl = re.compile(r'^\s*extern\s+"C"\s+[^;{]+;\s*$')
-        for idx, line in enumerate(r2d_clean.splitlines(), 1):
-            if re_ext_c_decl.match(line):
-                fails.append(
-                    f"libgfx1030/r2d_rows.cpp:{idx}: ad-hoc extern \"C\" declaration (move prototype to libgfx1030/r2d_plugin.h)"
-                )
+        re_ext_c_decl = re.compile(r'(?m)^[ \t]*extern\s+"C"\s+[^;{]+;')
+        for m in re_ext_c_decl.finditer(r2d_clean):
+            idx = r2d_clean.count("\n", 0, m.start()) + 1
+            fails.append(
+                f'libgfx1030/r2d_rows.cpp:{idx}: ad-hoc extern "C" declaration (move prototype to libgfx1030/r2d_plugin.h)'
+            )
 
     if fails:
         for f in fails:

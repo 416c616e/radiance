@@ -954,9 +954,10 @@ extern "C" int r4d_rad_engram_gate_ihc_attn(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_INVAL);
     }
     const long long n = r4d_geti_or(a, "n", 0), hc = r4d_geti_or(a, "hc", 0),
-                    rows = r4d_geti_or(a, "rows", 0), grp = r4d_geti_or(a, "group", 128);
+                    rows = r4d_geti_or(a, "rows", 0), grp = r4d_geti_or(a, "group", R4D_I8_GROUP);
     if (n < 8 || n > 16384 || (n % 8) != 0 || hc < 2 || hc > 8) return R4D_NO(RAD_E_SHAPE);
-    if (codes && ((grp != 128 && grp != 256) || (n % grp) != 0)) return R4D_NO(RAD_E_SHAPE);
+    if (codes && ((grp != R4D_I8_GROUP && grp != R4D_I8_GROUP_WIDE) || (n % grp) != 0))
+        return R4D_NO(RAD_E_SHAPE);
     const bool has_post = post != nullptr;
     if (rows != (has_post ? 2 * hc : hc)) return R4D_NO(RAD_E_SHAPE);
     const float eg_eps = (float)r4d_getf(a, "engram_eps", -1.0);
@@ -1030,7 +1031,7 @@ extern "C" int r4d_rad_engram_gate_ihc_attn(const RadArgs* a, RadStream s) {
     jr.cs = codes ? (float*)xs->data : nullptr;
     jr.cqp = (uint64_t)cqp;
     jr.csp = (uint64_t)csp;
-    jr.cgroup = codes ? (uint32_t)grp : 128u;
+    jr.cgroup = codes ? (uint32_t)grp : (uint32_t)R4D_I8_GROUP;
     jr.n = (uint32_t)n;
     jr.eps = eps;
     jr.ieps = ieps;
