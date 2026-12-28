@@ -36,43 +36,6 @@ using namespace r2d_ihc;
 
 namespace {
 
-#define R2D_ARIJ_SPIN_MAX 4000000000ULL
-#define R2D_ARIJ_FLAG_DEADLINE 3000000000ULL
-
-__device__ __forceinline__ bool r2d_ar_spin_late(unsigned long long z, unsigned long long& t0) {
-    if ((z & 0xffffull) != 0ull) return false;
-    const unsigned long long now = wall_clock64();
-    if (t0 == 0ull) { t0 = now; return false; }
-    return now - t0 > R2D_ARIJ_FLAG_DEADLINE;
-}
-
-__device__ __forceinline__ void arij_store_rel(unsigned int* p, unsigned int v) {
-    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-}
-__device__ __forceinline__ unsigned int arij_load_acq(const unsigned int* p) {
-    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-}
-/* the split junction's two words are this rank's own memory, so agent scope is enough (the
- * wire's flags above cross cards and stay system wide). */
-__device__ __forceinline__ void arij_store_rel_ag(unsigned int* p, unsigned int v) {
-    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-}
-__device__ __forceinline__ unsigned int arij_load_acq_ag(const unsigned int* p) {
-    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-}
-
-// The two-rank fold of a word: mine + peer in f32, rounded as (__hip_bfloat16) rounds.
-__device__ __forceinline__ int4 arij_fold2(const int4 a, const int4 b) {
-    const uint32_t wa[4] = { (uint32_t)a.x, (uint32_t)a.y, (uint32_t)a.z, (uint32_t)a.w };
-    const uint32_t wb[4] = { (uint32_t)b.x, (uint32_t)b.y, (uint32_t)b.z, (uint32_t)b.w };
-    uint32_t o[4];
-#pragma unroll
-    for (int k = 0; k < 4; ++k)
-        o[k] = bf16_pack_hi(bf16_hi_rne_nan(bf16w_lo(wa[k]) + bf16w_lo(wb[k])),
-                            bf16_hi_rne_nan(bf16w_hi(wa[k]) + bf16w_hi(wb[k])));
-    return make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
-}
-
 // The four-rank fold of a word (fold_word8, r2d_rmsnorm_quant_i8.hip): fp32 from 0.0f, the sources
 // in ascending rank, one rounding through bf16_hi_rne_nan.
 template <int WS>
@@ -241,7 +204,7 @@ struct ArijPeers {
 static_assert(sizeof(ArijPeers) == sizeof(R2dArWidePeers<int4, 3>) &&
                   std::has_unique_object_representations_v<ArijPeers>,
               "ArijPeers is a kernel argument by value and carries no padding");
-template <int HC, bool POST, bool TAIL, bool ADD, class CH>
+template <int HC, bool POST, bool TAIL, bool ADD, bool BATCH, class CH>
 __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     R2D_ARIJ_ROWPARAMS, ArijPeers pa, const int4* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int slot_stride16,
@@ -272,15 +235,35 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
 #pragma unroll
     for (int p = 0; p < NPEERS; ++p)
         ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
-    for (int k = k0 + tid; k < k1; k += kThreads) {
-        int4 v = a4[k];
-        if (ADD) {
-            const int row = k / wpr, q = k - row * wpr;
-            v = arij_add(v, b + (size_t)row * bp + 8 * q);
-            a4[k] = v;
+    const bool shared_mb = (peers.scratch[0] == my_base);
+    if (shared_mb) {
+        int4* const dst = ps[0];
+        for (int k = k0 + tid; k < k1; k += kThreads) {
+            int4 v = a4[k];
+            if (ADD) {
+                const int row = k / wpr, q = k - row * wpr;
+                v = arij_add(v, b + (size_t)row * bp + 8 * q);
+                a4[k] = v;
+            }
+            dst[k] = v;
         }
+    } else {
+        /* P2P: sequential {1, 3, 2} NBIO-friendly push order with slc dlc NT stores to avoid
+         * congesting shared RC 0000:40 (GPU0 + GPU1) and polluting L2. */
+        if (ADD) {
+            for (int k = k0 + tid; k < k1; k += kThreads) {
+                const int row = k / wpr, q = k - row * wpr;
+                a4[k] = arij_add(a4[k], b + (size_t)row * bp + 8 * q);
+            }
+        }
+        const int kOff[NPEERS] = { 1, 3, 2 };
 #pragma unroll
-        for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+        for (int i = 0; i < NPEERS; ++i) {
+            const int dst_rank = (rank + kOff[i]) & 3;
+            const int p = dst_rank < rank ? dst_rank : dst_rank - 1;
+            int4* const dst = p == 0 ? ps[0] : (p == 1 ? ps[1] : ps[2]);
+            for (int k = k0 + tid; k < k1; k += kThreads) r2d_ar_store_nt_i4(&dst[k], a4[k]);
+        }
     }
     r2d_ar_handshake<WS>(peers, my_flags, bk, rank, 2u * s, drain, acq, pub);
     r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
@@ -290,9 +273,163 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     for (int q = 0; q < WS; ++q)
         src4[q] = q == rank ? (const int4*)a4
                             : my_base + ((size_t)parity * WS + q) * (size_t)slot_stride16;
-    for (int k = k0 + tid; k < k1; k += kThreads) a4[k] = arij_foldN<WS>(src4, (size_t)k);
-    __syncthreads();
-    arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, lds_rows);
+    if constexpr (!BATCH) {
+        /* Decode fast path (1 row/block or unbatched): fold directly into both a4 and jbuf
+         * without re-reading a4 from global memory, and omit B=4 acc[4][9] to stay V <= 112. */
+        for (int row = r0; row < r1; ++row) {
+            const int rk0 = row * wpr;
+            for (int q = tid; q < wpr; q += kThreads) {
+                const int4 o = arij_foldN<WS>(src4, (size_t)(rk0 + q));
+                a4[rk0 + q] = o;
+                ((int4*)jbuf)[q] = o;
+            }
+            JuncRow tr = r;
+            tr.post_row += (size_t)row * pp;
+            tr.hr += (size_t)row * hp;
+            if (TAIL) tr.xnr += (size_t)row * xnp;
+            if (tr.cq) { tr.cq += (size_t)row * tr.cqp; tr.cs += (size_t)row * tr.csp; }
+            if (tr.yr) tr.yr += (size_t)row * yp;
+            if (tr.xr) tr.xr += (size_t)row * xp;
+            junction_row<HC, POST, TAIL>(L, (uint16_t*)jbuf, tr);
+            if (row + 1 < r1) __syncthreads();
+        }
+    } else {
+        for (int k = k0 + tid; k < k1; k += kThreads) a4[k] = arij_foldN<WS>(src4, (size_t)k);
+        __syncthreads();
+        arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, lds_rows);
+    }
+    if (CH::on) r2d_chain_done();
+}
+
+// Multi-block per-row split variant for decode heights (M <= kSplitRows, TAIL == true):
+// `parts` workgroups (2, 4, 8, or 16) cooperate on each row, splitting the 384 KiB `fn` GEMV
+// across `parts` CUs (100% bit-identical wave partition via `junction_row_split`).
+// Block `sub == 0` of each row runs the single-flag AR handshake (`bk = row`) and folds `a[row]`;
+// blocks `sub > 0` warm their slice of `fn` into L2 during the ~14 us PCIe AR wait, then blaze
+// through their `1/parts` slice of `fn` in parallel.
+template <int HC, bool POST, bool ADD, class CH>
+__global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_split_kernel(
+    R2D_ARIJ_ROWPARAMS, ArijPeers pa, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int slot_stride16,
+    int rank, int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr,
+    JuncSplit* __restrict__ jsplit, int parts) {
+    constexpr int WS = 4, NPEERS = WS - 1;
+    constexpr int R = POST ? 2 * HC : HC;
+    if (CH::on) r2d_chain_wait();
+
+    R2D_DYN_LDS(uint4, jbuf);
+    __shared__ JuncLds<HC, POST> L;
+    __shared__ unsigned int s_seq, s_slot;
+
+    const int tid = (int)threadIdx.x;
+    const int row = (int)blockIdx.x / parts;
+    const int sub = (int)blockIdx.x - row * parts;
+    const int w_per = kWaves / parts;
+    const int wlo = sub * w_per;
+    const int whi = wlo + w_per;
+    const int wpr = (int)(r.n >> 3);
+    const int rk0 = row * wpr;
+    int4* const a4 = (int4*)a;
+    unsigned int* const folded_p = &jsplit->folded[row];
+    unsigned int* const arrive_p = &jsplit->arrive[row];
+    float* const part_p = &jsplit->part[row][0][0];
+
+    if (sub == 0) {
+        R2dArWidePeers<int4, NPEERS> peers;
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p) {
+            peers.scratch[p] = pa.scratch[p];
+            peers.flags[p] = pa.flags[p];
+            peers.rank[p] = pa.rank[p];
+        }
+        const long long gate_word = r2d_ar_link_word(gate, (unsigned int)tid);
+        r2d_ar_seq_take_at(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, (unsigned int)row, (unsigned int)M,
+                           s_seq, s_slot);
+        const unsigned int s = s_seq;
+        const int parity = (int)s_slot;
+        int4* ps[NPEERS];
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p)
+            ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+        const bool shared_mb = (peers.scratch[0] == my_base);
+        const int k0 = rk0, k1 = rk0 + wpr;
+        if (shared_mb) {
+            int4* const dst = ps[0];
+            for (int k = k0 + tid; k < k1; k += kThreads) {
+                int4 v = a4[k];
+                if (ADD) {
+                    const int q = k - rk0;
+                    v = arij_add(v, b + (size_t)row * bp + 8 * q);
+                    a4[k] = v;
+                }
+                dst[k] = v;
+            }
+        } else {
+            if (ADD) {
+                for (int k = k0 + tid; k < k1; k += kThreads) {
+                    const int q = k - rk0;
+                    a4[k] = arij_add(a4[k], b + (size_t)row * bp + 8 * q);
+                }
+            }
+            const int kOff[NPEERS] = { 1, 3, 2 };
+#pragma unroll
+            for (int i = 0; i < NPEERS; ++i) {
+                const int dst_rank = (rank + kOff[i]) & 3;
+                const int p = dst_rank < rank ? dst_rank : dst_rank - 1;
+                int4* const dst = p == 0 ? ps[0] : (p == 1 ? ps[1] : ps[2]);
+                for (int k = k0 + tid; k < k1; k += kThreads) r2d_ar_store_nt_i4(&dst[k], a4[k]);
+            }
+        }
+        r2d_ar_handshake<WS>(peers, my_flags, row, rank, 2u * s, drain, acq, pub);
+        r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)M, (unsigned int)tid);
+
+        const int4* src4[WS];
+#pragma unroll
+        for (int q = 0; q < WS; ++q)
+            src4[q] = q == rank ? (const int4*)a4
+                                : my_base + ((size_t)parity * WS + q) * (size_t)slot_stride16;
+        for (int q = tid; q < wpr; q += kThreads) {
+            const int4 o = arij_foldN<WS>(src4, (size_t)(rk0 + q));
+            a4[rk0 + q] = o;
+            ((int4*)jbuf)[q] = o;
+        }
+        __threadfence();
+        __syncthreads();
+        if (tid == 0)
+            __hip_atomic_store(folded_p, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    } else {
+        /* Warm this block's owned slice of static `fn` into L2 during the ~14 us PCIe AR wait. */
+        const int wave = tid >> 5;
+        if (wave >= wlo && wave < whi) {
+            const uint32_t pieces = (uint32_t)HC * r.n / 8u;
+            float pf = 0.0f;
+            for (uint32_t p = (uint32_t)tid; p < pieces; p += kThreads) {
+                const uint32_t c0 = 8u * p;
+#pragma unroll
+                for (int j = 0; j < R; ++j) pf += r.fn[(uint64_t)j * r.fp + c0];
+            }
+            asm volatile("" : "+v"(pf));
+        }
+        if (tid == 0) {
+            while (__hip_atomic_load(folded_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0u) {
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        __syncthreads();
+        /* Invalidate L0 on both CUs of the WGP before reading a4[row] written by sub==0. */
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        for (int q = tid; q < wpr; q += kThreads) ((int4*)jbuf)[q] = a4[rk0 + q];
+    }
+
+    JuncRow tr = r;
+    tr.post_row += (size_t)row * pp;
+    tr.hr += (size_t)row * hp;
+    tr.xnr += (size_t)row * xnp;
+    if (tr.cq) { tr.cq += (size_t)row * tr.cqp; tr.cs += (size_t)row * tr.csp; }
+    if (tr.yr) tr.yr += (size_t)row * yp;
+    if (tr.xr) tr.xr += (size_t)row * xp;
+    junction_row_split<HC, POST, true>(L, (uint16_t*)jbuf, tr, wlo, whi, parts, part_p,
+                                       arrive_p, folded_p);
     if (CH::on) r2d_chain_done();
 }
 
@@ -312,7 +449,8 @@ extern "C" int r2d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
                                          long peer_flags2, long my_scratch, long my_flags,
                                          long seq_ctrs, long slot_stride16, const void* jv,
                                          int rank, long stream, int nblocks, int drain, int acq,
-                                         int pub, int chain, long gate, long gate_ctr) {
+                                         int pub, int chain, long gate, long gate_ctr,
+                                         long junc_split, int max_split_blocks) {
     constexpr int WS = 4, NPEERS = WS - 1;
     const R2dIhcJunction& j = *(const R2dIhcJunction*)jv;
     const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
@@ -350,20 +488,62 @@ extern "C" int r2d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
     }
     const bool ch = chain != 0;
     const bool add = j.b != nullptr;
+
+    /* Multi-block row-split path for decode heights (M <= kSplitRows, TAIL == true):
+     * spreads the 384 KiB `fn` GEMV across `parts` CUs while keeping `M` AR flags. */
+    int parts = 1;
+    if (junc_split && j.tail && M <= kSplitRows && nb == M && max_split_blocks >= 2 * M) {
+        int want_p = 16;
+        while (want_p > 1 && M * want_p > max_split_blocks) want_p >>= 1;
+        parts = want_p;
+    }
+    if (parts > 1) {
+        const uint32_t lds_s = j.r.n * 2u;
+        int rc;
+#define R2D_ARIJ4S_K(HC_, PO_, AD_, CH_)                                                           \
+    R2D_EMIT((RadStream)stream, (ar_ihc_junction_4rank_split_kernel<HC_, PO_, AD_, CH_>),          \
+             dim3((uint32_t)(M * parts)), dim3(kThreads), lds_s, j.a, j.b, j.r, (uint64_t)j.bp,    \
+             (uint64_t)j.pp, (uint64_t)j.hp, (uint64_t)j.xnp, (uint64_t)j.yp, (uint64_t)j.xp,      \
+             (int64_t)M, peers, (const int4*)my_scratch, (unsigned int*)my_flags,                  \
+             (unsigned int*)seq_ctrs, (int)slot_stride16, rank, drain, acq, pub, (long long*)gate, \
+             (unsigned int*)gate_ctr, (JuncSplit*)junc_split, parts)
+#define R2D_ARIJ4S_C(HC_, PO_, AD_)                                                                \
+    (ch ? R2D_ARIJ4S_K(HC_, PO_, AD_, r4dchain) : R2D_ARIJ4S_K(HC_, PO_, AD_, R2dUnchained))
+#define R2D_ARIJ4S_A(HC_, PO_)                                                                     \
+    (add ? R2D_ARIJ4S_C(HC_, PO_, true) : R2D_ARIJ4S_C(HC_, PO_, false))
+#define R2D_ARIJ4S_HC(HC_)                                                                         \
+    rc = j.post ? R2D_ARIJ4S_A(HC_, true) : R2D_ARIJ4S_A(HC_, false)
+        switch (j.hc) {
+            case 2: R2D_ARIJ4S_HC(2); break;
+            case 4: R2D_ARIJ4S_HC(4); break;
+            case 8: R2D_ARIJ4S_HC(8); break;
+            default: return -5;
+        }
+#undef R2D_ARIJ4S_HC
+#undef R2D_ARIJ4S_A
+#undef R2D_ARIJ4S_C
+#undef R2D_ARIJ4S_K
+        return rc == RAD_OK ? 0 : -4;
+    }
+
     const int want_b = (j.hc <= 4) ? 4 : 2;
     const int lds_rows = (j.tail && M >= nb * want_b && j.r.n <= 6144u) ? want_b : 1;
     const uint32_t lds = j.r.n * 2u * (uint32_t)lds_rows;
-#define R2D_ARIJ4_K(HC_, PO_, TA_, AD_, CH_)                                                       \
-    R2D_EMIT((RadStream)stream, (ar_ihc_junction_4rank_kernel<HC_, PO_, TA_, AD_, CH_>),          \
+#define R2D_ARIJ4_K(HC_, PO_, TA_, AD_, BA_, CH_)                                                  \
+    R2D_EMIT((RadStream)stream, (ar_ihc_junction_4rank_kernel<HC_, PO_, TA_, AD_, BA_, CH_>),      \
              dim3((uint32_t)nb), dim3(kThreads), lds, j.a, j.b, j.r, (uint64_t)j.bp,               \
              (uint64_t)j.pp, (uint64_t)j.hp, (uint64_t)j.xnp, (uint64_t)j.yp, (uint64_t)j.xp,       \
-             (int64_t)M, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,     \
-             (int)slot_stride16, rank, drain, acq, pub, (long long*)gate, (unsigned int*)gate_ctr, \
-             lds_rows)
-#define R2D_ARIJ4_C(HC_, PO_, TA_, AD_)                                                            \
-    (ch ? R2D_ARIJ4_K(HC_, PO_, TA_, AD_, r4dchain) : R2D_ARIJ4_K(HC_, PO_, TA_, AD_, R2dUnchained))
+             (int64_t)M, peers, (const int4*)my_scratch, (unsigned int*)my_flags,                  \
+             (unsigned int*)seq_ctrs, (int)slot_stride16, rank, drain, acq, pub, (long long*)gate, \
+             (unsigned int*)gate_ctr, lds_rows)
+#define R2D_ARIJ4_C(HC_, PO_, TA_, AD_, BA_)                                                       \
+    (ch ? R2D_ARIJ4_K(HC_, PO_, TA_, AD_, BA_, r4dchain)                                           \
+        : R2D_ARIJ4_K(HC_, PO_, TA_, AD_, BA_, R2dUnchained))
+#define R2D_ARIJ4_B(HC_, PO_, TA_, AD_)                                                            \
+    (lds_rows > 1 ? R2D_ARIJ4_C(HC_, PO_, TA_, AD_, true)                                          \
+                  : R2D_ARIJ4_C(HC_, PO_, TA_, AD_, false))
 #define R2D_ARIJ4_A(HC_, PO_, TA_)                                                                 \
-    (add ? R2D_ARIJ4_C(HC_, PO_, TA_, true) : R2D_ARIJ4_C(HC_, PO_, TA_, false))
+    (add ? R2D_ARIJ4_B(HC_, PO_, TA_, true) : R2D_ARIJ4_B(HC_, PO_, TA_, false))
 #define R2D_ARIJ4_HC(HC_)                                                                          \
     rc = !j.tail ? R2D_ARIJ4_A(HC_, false, false)                                                  \
                  : j.post ? R2D_ARIJ4_A(HC_, true, true) : R2D_ARIJ4_A(HC_, false, true)

@@ -1479,7 +1479,8 @@ int ref_engram_gate_ihc_attn(const RadArgs* a, RadStream s) {
     if (has_post && !post) return RAD_E_INVAL;
     if (!has_post && post) return RAD_E_SHAPE;
     if ((xq != nullptr) != (xs != nullptr)) return RAD_E_INVAL;
-    if (xq && (n % 128 != 0 || p_int(a, "group", 128) != 128)) return RAD_E_SHAPE;
+    const int64_t grp = p_int(a, "group", 128);
+    if (xq && ((grp != 128 && grp != 256) || n % grp != 0)) return RAD_E_SHAPE;
     const RadParam *eg_eps_p = p_find(a, "engram_eps"), *eps_p = p_find(a, "eps"),
                    *hc_eps_p = p_find(a, "hc_eps"), *ieps_p = p_find(a, "ihc_eps");
     if (!eg_eps_p || !eps_p || !hc_eps_p) return RAD_E_INVAL;
@@ -1544,7 +1545,7 @@ int ref_engram_gate_ihc_attn(const RadArgs* a, RadStream s) {
     PF(2, "eps", eps);
     RAD_REF_TRY(run(ref_rmsnorm, { X, wn, xn }, 3));
     if (!xq) return RAD_OK;
-    P(2, "group", 128);
+    P(2, "group", grp);
     pm[3] = RadParam{}; pm[3].key = "dtype"; pm[3].kind = RAD_P_STR;
     pm[3].sval = p_str(a, "dtype", "bf16");
     return run(ref_had_quant_act_i8g, { xn, xq, xs }, 4);

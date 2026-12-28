@@ -1151,6 +1151,24 @@ extern "C" int r2d_shape_ar_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, in
     R2D_PICK(l);
 }
 
+extern "C" int r2d_shape_ar_rmsnorm_post_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                       RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", R2D_FP8_BLOCK);
+    if (g != R2D_FP8_BLOCK && g != R2D_I8_GROUP_WIDE) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M, n),      /* inout: the message and the input */
+        opd((uint32_t)RAD_BF16, M, n),      /* inout: residual stream */
+        opd((uint32_t)RAD_F32,  n),         /* pre-norm weight (f32 or bf16) */
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
+        opd((uint32_t)RAD_BF16, M, n),      /* optional unrotated bf16 norm out */
+        opd((uint32_t)RAD_F32,  n),         /* post-norm weight (f32 or bf16) */
+    };
+    R2D_PICK(l);
+}
+
 /* ==========================================================================================
  * GEMM, dequant and the row top-R (shims in the r2d_gemm_*.hip units, r2d_dequant_w4_bf16.hip and
  * r2d_rowtopk_bf16.hip).
@@ -1377,6 +1395,32 @@ extern "C" int r2d_shape_router_gemm_topk_scatter(const RadParam* p, int n_p, in
     };
     R2D_PICK(l);
 }
+extern "C" int r2d_shape_router_sigmoid_gemm_topk_scatter(const RadParam* p, int n_p, int operand,
+                                                          RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t K  = pi(p, n_p, "K");
+    const int64_t ne = pi(p, n_p, "n_expert");
+    const int64_t k  = pi(p, n_p, "top_k");
+    if (M <= 0 || M > 64 || K <= 0 || (K % 16) != 0 || ne <= 0 || ne > 512 || k <= 0 || k > 32 ||
+        k > ne || M * k > 1024)
+        return RAD_E_UNSUPPORTED;
+    const int64_t nl = pi(p, n_p, "n_local", ne);
+    if (nl <= 0 || nl > ne) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, K),
+        opd(D, ne, K),
+        opd((uint32_t)RAD_F32, ne),
+        opd((uint32_t)RAD_F32, M, ne),
+        opd((uint32_t)RAD_I32, M, k),
+        opd((uint32_t)RAD_F32, M, k),
+        opd((uint32_t)RAD_I32, M * k),
+        opd((uint32_t)RAD_I32, nl + 1),
+        opd((uint32_t)RAD_I32, nl),
+        opd((uint32_t)RAD_I32, M * k),
+    };
+    R2D_PICK(l);
+}
 extern "C" int r2d_shape_moe_scatter(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M  = pi(p, n_p, "M");
     const int64_t ne = pi(p, n_p, "n_expert");
@@ -1545,6 +1589,26 @@ extern "C" int r2d_shape_moe_gather(const RadParam* p, int n_p, int operand, Rad
  * table, like a valid sort, holds distinct rows of `y_expert` (and -1 for a dropped slot). */
 extern "C" int r2d_shape_moe_gather_inv(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return r2d_shape_moe_gather(p, n_p, operand, out);
+}
+
+extern "C" int r2d_shape_moe_gather_inv_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                      RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    const int64_t k = pi(p, n_p, "top_k"), g = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || k <= 0 || (g != 128 && g != 256) || (n % g) != 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M * k, n),
+        opd(D, M, k),
+        opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+        opd(D, M, n),
+        opd(D, M),
+        opd(D, M, n),
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, n / g),
+    };
+    R2D_PICK(l);
 }
 
 /* row_topk -- exact per-row top-R of a wide bf16 matrix (shim in r2d_rowtopk_bf16.hip). R is at

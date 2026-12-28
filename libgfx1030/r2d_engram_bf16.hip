@@ -963,9 +963,9 @@ extern "C" int r2d_rad_engram_gate_ihc_attn(const RadArgs* a, RadStream s) {
         return R2D_NO(RAD_E_INVAL);
     }
     const long long n = r2d_geti_or(a, "n", 0), hc = r2d_geti_or(a, "hc", 0),
-                    rows = r2d_geti_or(a, "rows", 0);
+                    rows = r2d_geti_or(a, "rows", 0), grp = r2d_geti_or(a, "group", 128);
     if (n < 8 || n > 16384 || (n % 8) != 0 || hc < 2 || hc > 8) return R2D_NO(RAD_E_SHAPE);
-    if (codes && (n % 128 != 0 || r2d_geti_or(a, "group", 128) != 128)) return R2D_NO(RAD_E_SHAPE);
+    if (codes && ((grp != 128 && grp != 256) || (n % grp) != 0)) return R2D_NO(RAD_E_SHAPE);
     const bool has_post = post != nullptr;
     if (rows != (has_post ? 2 * hc : hc)) return R2D_NO(RAD_E_SHAPE);
     const float eg_eps = (float)r2d_getf(a, "engram_eps", -1.0);
@@ -1010,7 +1010,7 @@ extern "C" int r2d_rad_engram_gate_ihc_attn(const RadArgs* a, RadStream s) {
     if (codes) {
         long long mq = 0, ms = 0;
         cqp = r2d_rows_pitch(xq, n, &mq);
-        csp = r2d_rows_pitch(xs, n / 128, &ms);
+        csp = r2d_rows_pitch(xs, n / grp, &ms);
         if (cqp < 0 || csp < 0) return R2D_NO(RAD_E_STRIDE);
         if (mq != M || ms != M) return R2D_NO(RAD_E_SHAPE);
         if ((cqp % 4) != 0 || ((uintptr_t)xq->data & 3)) return R2D_NO(RAD_E_ALIGN);
@@ -1039,6 +1039,7 @@ extern "C" int r2d_rad_engram_gate_ihc_attn(const RadArgs* a, RadStream s) {
     jr.cs = codes ? (float*)xs->data : nullptr;
     jr.cqp = (uint64_t)cqp;
     jr.csp = (uint64_t)csp;
+    jr.cgroup = codes ? (uint32_t)grp : 128u;
     jr.n = (uint32_t)n;
     jr.eps = eps;
     jr.ieps = ieps;
