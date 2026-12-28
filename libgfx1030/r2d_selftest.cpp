@@ -46087,91 +46087,128 @@ static void device_phase(const Plugin& pl) {
         if (!rc || !rr) {
             ok("cast_rowtopk_f32", false, "row absent");
         } else {
-            const int64_t Mr = 16, Nr = 4096, R = 8;
-            std::vector<float> hx((size_t)(Mr * Nr));
-            std::vector<uint16_t> hxb((size_t)(Mr * Nr));
-            std::vector<int32_t> io((size_t)(Mr * R));
-            std::vector<float> vo((size_t)(Mr * R));
-            for (int64_t m = 0; m < Mr; ++m) {
-                std::vector<std::pair<float, int32_t>> row_vals((size_t)Nr);
-                for (int64_t c = 0; c < Nr; ++c) {
-                    const float base = (float)((m * 37 + c * 13) % 97) - 48.0f;
-                    const float frac = (float)((c * 17 + m * 5) % 1024) * 3e-4f;
-                    const float v = (c % 29 == 0) ? base : (base + frac);
-                    const uint16_t b = h_to_bf16(v);
-                    const uint32_t u = (uint32_t)b << 16;
-                    float rv = 0.0f;
-                    std::memcpy(&rv, &u, sizeof(float));
-                    hx[(size_t)(m * Nr + c)] = v;
-                    hxb[(size_t)(m * Nr + c)] = b;
-                    row_vals[(size_t)c] = { rv, (int32_t)c };
-                }
-                std::partial_sort(row_vals.begin(), row_vals.begin() + R, row_vals.end(),
-                                  [](const auto& a, const auto& b) {
-                                      return a.first != b.first ? a.first > b.first
-                                                                : a.second < b.second;
-                                  });
-                for (int64_t k = 0; k < R; ++k) {
-                    vo[(size_t)(m * R + k)] = row_vals[(size_t)k].first;
-                    io[(size_t)(m * R + k)] = row_vals[(size_t)k].second;
-                }
-            }
-            void* dxf = dalloc(hx.size() * sizeof(float));
-            void* dxb = dalloc(hxb.size() * sizeof(uint16_t));
-            void* dic = dalloc((size_t)(Mr * R) * sizeof(int32_t));
-            void* dvc = dalloc((size_t)(Mr * R) * sizeof(float));
-            void* dir = dalloc((size_t)(Mr * R) * sizeof(int32_t));
-            void* dvr = dalloc((size_t)(Mr * R) * sizeof(float));
-            st_memcpy(dxf, hx.data(), hx.size() * sizeof(float), hipMemcpyHostToDevice);
-            st_memcpy(dxb, hxb.data(), hxb.size() * sizeof(uint16_t), hipMemcpyHostToDevice);
-
-            std::vector<RadTensor> tc = {
-                T(dxf, RAD_F32, { Mr, Nr }),
-                T(dic, RAD_I32, { Mr, R }),
-                T(dvc, RAD_F32, { Mr, R }),
+            struct Shape { int64_t M, N, R; };
+            const Shape shapes[] = {
+                { 16, 4096, 8 },   /* multi-chunk 64-bit stage-1/stage-2 (nch=2) */
+                { 4, 16384, 8 },   /* 32-bit block-merged fast path (NCH=32, FROM_F32=true) */
+                { 4, 8, 8 },       /* minimal width N=8 boundary */
+                { 4, 4096, 32 },   /* max R=32 boundary */
             };
-            std::vector<RadParam> pc = {
-                PI("M", Mr), PI("N", Nr), PI("R", R), PS("dtype", "f32"),
-            };
-            run_case(rc, tc, pc);
-
-            std::vector<RadTensor> tr = {
-                T(dxb, RAD_BF16, { Mr, Nr }),
-                T(dir, RAD_I32, { Mr, R }),
-                T(dvr, RAD_F32, { Mr, R }),
-            };
-            std::vector<RadParam> pr = {
-                PI("M", Mr), PI("N", Nr), PI("R", R), PS("dtype", "bf16"),
-            };
-            run_case(rr, tr, pr);
-
-            std::vector<int32_t> ic((size_t)(Mr * R)), ir((size_t)(Mr * R));
-            std::vector<float> vc((size_t)(Mr * R)), vr((size_t)(Mr * R));
-            st_memcpy(ic.data(), dic, ic.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
-            st_memcpy(vc.data(), dvc, vc.size() * sizeof(float), hipMemcpyDeviceToHost);
-            st_memcpy(ir.data(), dir, ir.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
-            st_memcpy(vr.data(), dvr, vr.size() * sizeof(float), hipMemcpyDeviceToHost);
-            const bool cast_ok =
-                std::memcmp(ic.data(), io.data(), ic.size() * sizeof(int32_t)) == 0 &&
-                std::memcmp(vc.data(), vo.data(), vc.size() * sizeof(float)) == 0;
-            const bool ref_ok =
-                std::memcmp(ir.data(), io.data(), ir.size() * sizeof(int32_t)) == 0 &&
-                std::memcmp(vr.data(), vo.data(), vr.size() * sizeof(float)) == 0;
-            std::string why;
-            if (!cast_ok || !ref_ok) {
-                for (size_t k = 0; k < io.size(); ++k) {
-                    if (ic[k] != io[k] || std::memcmp(&vc[k], &vo[k], sizeof(float)) != 0 ||
-                        ir[k] != io[k] || std::memcmp(&vr[k], &vo[k], sizeof(float)) != 0) {
-                        why = fmt("idx %zu: cast (%d, %.6g) ref (%d, %.6g) oracle (%d, %.6g)",
-                                  k, ic[k], (double)vc[k], ir[k], (double)vr[k],
-                                  io[k], (double)vo[k]);
-                        break;
+            for (const Shape& sh : shapes) {
+                const int64_t Mr = sh.M, Nr = sh.N, R = sh.R;
+                std::vector<float> hx((size_t)(Mr * Nr));
+                std::vector<uint16_t> hxb((size_t)(Mr * Nr));
+                std::vector<int32_t> io((size_t)(Mr * R));
+                std::vector<float> vo((size_t)(Mr * R));
+                for (int64_t m = 0; m < Mr; ++m) {
+                    std::vector<std::pair<float, int32_t>> row_vals((size_t)Nr);
+                    for (int64_t c = 0; c < Nr; ++c) {
+                        const float base = (float)((m * 37 + c * 13) % 97) - 48.0f;
+                        const float frac = (float)((c * 17 + m * 5) % 1024) * 3e-4f;
+                        const float v = (c % 29 == 0) ? base : (base + frac);
+                        const uint16_t b = h_to_bf16(v);
+                        const uint32_t u = (uint32_t)b << 16;
+                        float rv = 0.0f;
+                        std::memcpy(&rv, &u, sizeof(float));
+                        hx[(size_t)(m * Nr + c)] = v;
+                        hxb[(size_t)(m * Nr + c)] = b;
+                        row_vals[(size_t)c] = { rv, (int32_t)c };
+                    }
+                    std::partial_sort(row_vals.begin(), row_vals.begin() + R, row_vals.end(),
+                                      [](const auto& a, const auto& b) {
+                                          return a.first != b.first ? a.first > b.first
+                                                                    : a.second < b.second;
+                                      });
+                    for (int64_t k = 0; k < R; ++k) {
+                        vo[(size_t)(m * R + k)] = row_vals[(size_t)k].first;
+                        io[(size_t)(m * R + k)] = row_vals[(size_t)k].second;
                     }
                 }
+                void* dxf = dalloc(hx.size() * sizeof(float));
+                void* dxb = dalloc(hxb.size() * sizeof(uint16_t));
+                void* dic = dalloc((size_t)(Mr * R) * sizeof(int32_t));
+                void* dvc = dalloc((size_t)(Mr * R) * sizeof(float));
+                void* dir = dalloc((size_t)(Mr * R) * sizeof(int32_t));
+                void* dvr = dalloc((size_t)(Mr * R) * sizeof(float));
+                st_memcpy(dxf, hx.data(), hx.size() * sizeof(float), hipMemcpyHostToDevice);
+                st_memcpy(dxb, hxb.data(), hxb.size() * sizeof(uint16_t), hipMemcpyHostToDevice);
+
+                auto run_tagged = [&](const RadKernelInfo* row, std::vector<RadTensor>& ts,
+                                      std::vector<RadParam>& ps) {
+                    RadArgs a;
+                    std::memset(&a, 0, sizeof(a));
+                    a.t = ts.data(); a.n_t = (int)ts.size();
+                    a.p = ps.data(); a.n_p = (int)ps.size();
+                    a.world_size = 1;
+                    if (row->scratch) {
+                        const int64_t need = row->scratch(&a);
+                        if (need < 0) {
+                            ok(fmt("%s M=%lld N=%lld R=%lld", row->name,
+                                   (long long)Mr, (long long)Nr, (long long)R).c_str(),
+                               false, fmt("scratch hook returned %lld", (long long)need));
+                            return;
+                        }
+                        if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
+                    }
+                    hipStream_t st = nullptr;
+                    const int lr = row->launch(&a, (RadStream)st);
+                    const hipError_t he = (hipError_t)st_stream_sync(st);
+                    std::string d = "rc=" + std::to_string(lr);
+                    if (he != hipSuccess) d += std::string(" hip=") + hipGetErrorString(he);
+                    ok(fmt("%s M=%lld N=%lld R=%lld", row->name,
+                           (long long)Mr, (long long)Nr, (long long)R).c_str(),
+                       lr == RAD_OK && he == hipSuccess, d);
+                };
+
+                std::vector<RadTensor> tc = {
+                    T(dxf, RAD_F32, { Mr, Nr }),
+                    T(dic, RAD_I32, { Mr, R }),
+                    T(dvc, RAD_F32, { Mr, R }),
+                };
+                std::vector<RadParam> pc = {
+                    PI("M", Mr), PI("N", Nr), PI("R", R), PS("dtype", "f32"),
+                };
+                run_tagged(rc, tc, pc);
+
+                std::vector<RadTensor> tr = {
+                    T(dxb, RAD_BF16, { Mr, Nr }),
+                    T(dir, RAD_I32, { Mr, R }),
+                    T(dvr, RAD_F32, { Mr, R }),
+                };
+                std::vector<RadParam> pr = {
+                    PI("M", Mr), PI("N", Nr), PI("R", R), PS("dtype", "bf16"),
+                };
+                run_tagged(rr, tr, pr);
+
+                std::vector<int32_t> ic((size_t)(Mr * R)), ir((size_t)(Mr * R));
+                std::vector<float> vc((size_t)(Mr * R)), vr((size_t)(Mr * R));
+                st_memcpy(ic.data(), dic, ic.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
+                st_memcpy(vc.data(), dvc, vc.size() * sizeof(float), hipMemcpyDeviceToHost);
+                st_memcpy(ir.data(), dir, ir.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
+                st_memcpy(vr.data(), dvr, vr.size() * sizeof(float), hipMemcpyDeviceToHost);
+                const bool cast_ok =
+                    std::memcmp(ic.data(), io.data(), ic.size() * sizeof(int32_t)) == 0 &&
+                    std::memcmp(vc.data(), vo.data(), vc.size() * sizeof(float)) == 0;
+                const bool ref_ok =
+                    std::memcmp(ir.data(), io.data(), ir.size() * sizeof(int32_t)) == 0 &&
+                    std::memcmp(vr.data(), vo.data(), vr.size() * sizeof(float)) == 0;
+                std::string why;
+                if (!cast_ok || !ref_ok) {
+                    for (size_t k = 0; k < io.size(); ++k) {
+                        if (ic[k] != io[k] || std::memcmp(&vc[k], &vo[k], sizeof(float)) != 0 ||
+                            ir[k] != io[k] || std::memcmp(&vr[k], &vo[k], sizeof(float)) != 0) {
+                            why = fmt("idx %zu: cast (%d, %.6g) ref (%d, %.6g) oracle (%d, %.6g)",
+                                      k, ic[k], (double)vc[k], ir[k], (double)vr[k],
+                                      io[k], (double)vo[k]);
+                            break;
+                        }
+                    }
+                }
+                ok(fmt("cast_rowtopk_f32 M=%lld N=%lld R=%lld matches host bf16-round top-R oracle",
+                       (long long)Mr, (long long)Nr, (long long)R).c_str(),
+                   cast_ok && ref_ok, why);
+                dfree_all();
             }
-            ok("cast_rowtopk_f32 and rowtopk_bf16 match host bf16-round top-R oracle",
-               cast_ok && ref_ok, why);
-            dfree_all();
         }
     }
 
