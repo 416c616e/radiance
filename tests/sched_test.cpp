@@ -7224,6 +7224,76 @@ TEST(the_hybrid_issues_ahead_beside_a_head_that_predicts_better) {
     }
 }
 
+/* A chain verifies at most verify_rows_ - 1 drafts (an anchor-form gated-delta-net state with
+ * head_k = head_v = 8 keeps replay records for 3 rows: 2 drafts), and the lookup's proposal is cut
+ * there like the head's. Both sides of the hybrid's comparison are cut alike: a head whose two
+ * drafts keep coming true (about 1.9 expected) keeps its proposal over a long match the prior
+ * expects 0.8 a row of (1.6 over the two rows served; 3.2 over the uncut window of 4), and a step
+ * that could create such a match still issues ahead. Uncut, the lookup won both. A head whose
+ * second draft never comes true (about 1.0) still gives way to the lookup at those two rows. */
+TEST(the_hybrid_compares_the_lookup_at_the_rows_a_chain_verifies) {
+  for (const bool good : { true, false }) {
+    Fixture f;
+    adaptive_fixture(f, 4);
+    f.cfg.draft_window = DraftWindow::Fixed;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    OpInfo op;
+    op.op = "gdn_recurrent_update";
+    op.base.set_i("head_k", 8);
+    op.base.set_i("head_v", 8);
+    op.base.set_s("state_form", "anchor");
+    f.prog.ops.push_back(op);
+    CHECK_OK(f.start());
+    CHECK_EQ(f.sch.set_draft_hybrid(1), 1);
+    CHECK_EQ(f.sch.set_draft_hybrid_match(8), 8);
+    auto r = std::make_unique<Request>();
+    const uint64_t id = r->id = f.next_id++;
+    r->max_tokens = 512;
+    r->ignore_eos = true;
+    r->speculation_fixed = true;
+    r->prompt = { 11, 12, 13, 14, 15, 16, 17, 18 };
+    for (int i = 0; i < 24; ++i) r->prompt.push_back(2000 + i);
+    CHECK_OK(f.sch.add(std::move(r)));
+    f.step_req();                                   /* prefill */
+    CHECK_OK(f.commit(3000));
+    int32_t u = 3001;
+    for (int t = 0; t < 20; ++t) {                  /* unique text; both served drafts come true */
+        CHECK_OK(f.set_draft(id, { u, u + 1, u + 2, u + 3 }));
+        REQUIRE(f.sch.step() != nullptr);
+        REQUIRE(!f.sch.plan().e.front().ngram);
+        REQUIRE(f.sch.plan().e.front().n_spec == 2);   /* the chain cut to the rows served */
+        CHECK_OK(f.commit(u + 2, 0, [good](const StepEntry&) { return good ? 2 : 1; }));
+        u += 3;
+    }
+    for (int32_t t = 11; t <= 18; ++t) {            /* one token a step: the text ends 11..18 */
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_OK(f.commit(t));
+    }
+    const int64_t lookups = f.sch.hybrid_lookups();
+    CHECK_OK(f.set_draft(id, { 21, 22, 23, 24 }));
+    REQUIRE(f.sch.step() != nullptr);
+    const StepEntry& e = f.sch.plan().e.front();
+    const int64_t held = f.sch.hybrid_unahead();
+    CHECK_EQ(e.n_spec, 2);                          /* either proposal, cut to the 2 rows served */
+    if (good) {
+        CHECK(!e.ngram);                            /* the head's */
+        CHECK_EQ(e.draft[0], 21);
+        CHECK_EQ(f.sch.hybrid_lookups(), lookups);
+        CHECK(f.sch.step_next() != nullptr);        /* nothing to hold for */
+        CHECK_EQ(f.sch.hybrid_unahead(), held);
+    } else {
+        /* A head whose second draft never comes true (about 1.0 over two rows) still gives way
+         * to the lookup at those rows (1.6), and the next step is held for its next match. */
+        CHECK(e.ngram);
+        CHECK_EQ(e.draft[0], 2000);
+        CHECK_EQ(e.draft[1], 2001);
+        CHECK_EQ(f.sch.hybrid_lookups(), lookups + 1);
+        CHECK(f.sch.step_next() == nullptr);
+        CHECK_EQ(f.sch.hybrid_unahead(), held + 1);
+    }
+  }
+}
+
 /* With continuous batching, a full decode batch may still issue ahead while requests wait in
  * the admission queue: no waiter can enter a full batch, so the next step is the next decode of
  * the same sequences. A waiter that outranks a runner, or a runner this step can finish on its

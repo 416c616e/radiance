@@ -3407,11 +3407,13 @@ const RadBatch* Scheduler::step(int* status) {
                 if (k > 0 && match >= hybrid_match_) {
                     const int64_t pos = (int64_t)r.prompt.size() + (int64_t)r.output.size();
                     lookup_.offer(s.look, pos, look, k, std::max(match, LookupGate::kLongMatch));
-                    /* The head's proposal as it would be verified: cut to the step's cap and,
-                     * as a chain, to the rows the program serves (both below). */
+                    /* Both proposals as they would be verified: the head's cut to the step's
+                     * cap and, as a chain, to the rows the program serves (below); the lookup's,
+                     * always a chain, to those rows. */
                     int n_head = std::min<int>(s.n_draft, cap);
                     if (!s.draft_tree) n_head = std::min(n_head, verify_rows_ - 1);
-                    take = hybrid_prefers_lookup(s, k, n_head);
+                    const int k_look = std::min(k, verify_rows_ - 1);
+                    take = hybrid_prefers_lookup(s, k_look, n_head);
                     if (!take) lookup_.held(s.look, k);
                 }
                 if (take) {
@@ -4610,10 +4612,12 @@ const RadBatch* Scheduler::step_next_locked() {
             SchedReq& s = *reqs_[(size_t)e.slot];
             if (!s.req || !s.req->may_speculate) continue;
             /* A head expected, at the width of its last verified proposal, to beat the best a long
-             * match could offer (the whole window) keeps the next proposal: nothing to hold for. */
+             * match could offer (the whole window, a chain cut to the rows the program serves)
+             * keeps the next proposal: nothing to hold for. */
             const int w_head = s.hyb_head.n ? std::min(s.hyb_head.last, draft_.next_depth())
                                             : draft_.next_depth();
-            if (!hybrid_prefers_lookup(s, draft_.next_depth(), w_head)) continue;
+            const int k_look = std::min(draft_.next_depth(), verify_rows_ - 1);
+            if (!hybrid_prefers_lookup(s, k_look, w_head)) continue;
             int32_t look[RAD_SCHED_MAX_SPEC];
             int match = 0;
             if (lookup_into(s, draft_.next_depth(), look, &match, hybrid_match_) > 0 &&

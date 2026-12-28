@@ -922,7 +922,8 @@ private:
      * --draft-hybrid-match, LookupGate's kLongMatch by default. A lookup proposal is the whole window (next_depth()), not the head's
      * estimate of the sequence, and stays out of that estimate (commit). The comparison counts
      * expected accepted tokens only, not verify rows: the lookup's window and the head's chain
-     * are both at most next_depth(). Off, none of this runs: hybrid_on() is false at both
+     * are both at most next_depth(), and both are compared as verified, a chain cut to the
+     * verify_rows_ - 1 drafts the program serves. Off, none of this runs: hybrid_on() is false at both
      * sites. */
     bool    hybrid_ = false;
     int     hybrid_match_ = LookupGate::kLongMatch;
