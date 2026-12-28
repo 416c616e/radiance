@@ -1163,10 +1163,7 @@ __global__ __launch_bounds__(128) void mla_sink_fdot2_h8_kernel(
         sink_spans(pro, m, tid, NT, span_pages);
         __syncthreads();
     }
-    if constexpr (CH::on) {
-        if constexpr (!SEL) r2d_chain_wait_vec();
-        else                r2d_chain_wait();
-    }
+    if constexpr (CH::on) r2d_chain_wait();
     if constexpr (SEL) {
         pro = sink_pro<true>(bt, used, cu, len, m, r);
         sink_spans(pro, m, tid, NT, span_pages);
