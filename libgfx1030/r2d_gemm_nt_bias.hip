@@ -191,15 +191,111 @@ void r2d_gemm_nt_bias_kernel(
   }
 }
 
+/* Decode kernel (M <= 16, K % 8 == 0): 8 waves/block (256 threads), 1 output column per wave,
+ * zero LDS, software-pipelined 16-byte global weight loads, exact BF16->FP32 FMA accumulation,
+ * DPP r2d_wave_sum, and exact 3-RNE-rounding bias + act + res epilogue. Eliminates the 64x128
+ * prefill tile's wasted rows/barriers on decode/verify (e.g. Hy4.1 q_b N=12288, K=1536). */
+template <int MT>
+__global__ __launch_bounds__(256)
+void r2d_gemm_nt_bias_decode_kernel(
+    const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
+    const void* __restrict__ Bias, const unsigned short* __restrict__ Res,
+    __hip_bfloat16* __restrict__ C, int M, int K, int N,
+    int lda, int ldw, int ldc, int ldr, int act, int bias_f32, int has_res) {
+  const int tid  = (int)threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int n    = (int)blockIdx.x * 8 + wave;
+  if (n >= N) return;
+
+  typedef __bf16 nb_bf162 __attribute__((ext_vector_type(2)));
+  const unsigned short* wn = W + (size_t)n * ldw;
+  const unsigned short* ar[MT];
+#pragma unroll
+  for (int i = 0; i < MT; ++i)
+    ar[i] = A + (size_t)(i < M ? i : M - 1) * lda;
+
+  float acc[MT];
+#pragma unroll
+  for (int i = 0; i < MT; ++i) acc[i] = 0.0f;
+
+  const int k_off = lane * 8;
+  const int niter = K / 256;
+  const int rem   = K - niter * 256;
+
+  auto dot_vec8 = [&](const r2d_u32x4& wv, int k) {
+    const nb_bf162* wp = (const nb_bf162*)&wv;
+#pragma unroll
+    for (int i = 0; i < MT; ++i) {
+      const r2d_u32x4 av = *(nb_g4u)(ar[i] + k);
+      const nb_bf162* ap = (const nb_bf162*)&av;
+#pragma unroll
+      for (int p = 0; p < 4; ++p)
+        acc[i] = r2d_fdot2_f32_bf16(ap[p], wp[p], acc[i]);
+    }
+  };
+
+  if (niter > 0) {
+    r2d_u32x4 wv = *(nb_g4u)(wn + k_off);
+    for (int t = 0; t < niter; ++t) {
+      const int k = t * 256 + k_off;
+      r2d_u32x4 wv_next{};
+      if (t + 1 < niter) wv_next = *(nb_g4u)(wn + k + 256);
+      dot_vec8(wv, k);
+      wv = wv_next;
+    }
+  }
+  if (rem > 0 && k_off < rem) {
+    const int k = niter * 256 + k_off;
+    const r2d_u32x4 wv = *(nb_g4u)(wn + k);
+    dot_vec8(wv, k);
+  }
+
+  const float bv = bias_f32 ? ((const float*)Bias)[n]
+                            : bf16_to_f32(((const unsigned short*)Bias)[n]);
+#pragma unroll
+  for (int i = 0; i < MT; ++i) {
+    if (i < M) {
+      const float v = r2d_wave_sum(acc[i]);
+      if (lane == 0) {
+        float t = bf16_to_f32(f32_to_bf16(v + bv));
+        if (act) t = bf16_to_f32(f32_to_bf16(nb_act(act, t)));
+        if (has_res)
+          t = bf16_to_f32(f32_to_bf16(bf16_to_f32(Res[(size_t)i * ldr + n]) + t));
+        C[(size_t)i * ldc + n] = (__hip_bfloat16)t;
+      }
+    }
+  }
+}
+
 static int gemm_nt_bias_launch(long a, long w, long bias, long res, long c, int M, int K, int N,
                                int lda, int ldw, int ldc, int ldr, int act, int bias_f32,
                                int has_res, long stream) {
   if (M < 1 || N < 1 || K < 8 || (K % 8)) return -1;
   if ((long long)M * lda >= (1ll << 32) || (long long)N * ldw >= (1ll << 32)) return -1;
-  const long long g128 = (long long)((N + 127) / 128) * ((M + 63) / 64);
   auto Ap = (const unsigned short*)a; auto Wp = (const unsigned short*)w;
   auto Rp = (const unsigned short*)res; auto Cp = (__hip_bfloat16*)c;
   hipStream_t st = (hipStream_t)stream;
+  if (M <= 16 && (lda % 8 == 0) && (ldw % 8 == 0) && ((a & 15L) == 0) && ((w & 15L) == 0)) {
+    dim3 grid((N + 7) / 8, 1), block(256);
+    if (M == 1)
+      hipLaunchKernelGGL((r2d_gemm_nt_bias_decode_kernel<1>), grid, block, 0, st,
+          Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act, bias_f32, has_res);
+    else if (M == 2)
+      hipLaunchKernelGGL((r2d_gemm_nt_bias_decode_kernel<2>), grid, block, 0, st,
+          Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act, bias_f32, has_res);
+    else if (M <= 4)
+      hipLaunchKernelGGL((r2d_gemm_nt_bias_decode_kernel<4>), grid, block, 0, st,
+          Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act, bias_f32, has_res);
+    else if (M <= 8)
+      hipLaunchKernelGGL((r2d_gemm_nt_bias_decode_kernel<8>), grid, block, 0, st,
+          Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act, bias_f32, has_res);
+    else
+      hipLaunchKernelGGL((r2d_gemm_nt_bias_decode_kernel<16>), grid, block, 0, st,
+          Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act, bias_f32, has_res);
+    return (int)hipGetLastError();
+  }
+  const long long g128 = (long long)((N + 127) / 128) * ((M + 63) / 64);
   if (g128 >= 36) {
     dim3 grid((N + 127) / 128, (M + 63) / 64), block(256);
     hipLaunchKernelGGL((r2d_gemm_nt_bias_kernel<4>), grid, block, 0, st,

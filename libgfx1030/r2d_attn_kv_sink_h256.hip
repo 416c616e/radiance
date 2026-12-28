@@ -171,9 +171,13 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
 template <int BQ>
 __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A) {
     constexpr int kThreads = Tile<BQ>::threads, kWaves = Tile<BQ>::waves, KIT = Tile<BQ>::kit;
-    __shared__ uint4 s_k[16 * KS / 16];
+    /* s_k and s_x have strictly disjoint lifetimes within each K-tile iteration: aliasing them
+     * drops BQ=128 LDS from 37.2 KiB (> 32 KiB cliff) to 28.7 KiB (2 WGs/WGP). */
+    __shared__ union {
+        uint4  s_k[16 * KS / 16];
+        float4 s_x[kWaves * 32 * 2];
+    } u_kx;
     __shared__ uint4 s_vt[HD * VS / 16];
-    __shared__ float4 s_x[kWaves * 32 * 2];
     __shared__ int s_scan[kWaves];
     __shared__ int s_res[2];
 
@@ -201,20 +205,23 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
     const int lo = window > 0 ? imax(0, qbase - window + 1) : 0;
     const int nkt = hi > lo ? (hi - lo + 15) / 16 : 0;
 
-    /* ---- this lane's query row: column nn of every S^T and O^T tile */
+    /* ---- this lane's query row: column nn of every S^T and O^T tile.
+     * Pre-convert Q BF16 -> F16 once before the K-tile loop so QK^T runs full-rate
+     * v_dot2c_f32_f16_dpp (2x throughput vs v_fmac_f32_dpp). */
     const int nn = lane & 15, h = lane >> 4;
     const int p = rg * 16 + nn;
     const bool rval = p < npos && (tok0 + p) < A.n_rows;
     const int pos = qbase + p;
 
-    v8s qf[kDQ / 16];
+    v8h qf[kDQ / 16];
     {
         const uint16_t* qp = A.q + (long long)(tok0 + (rval ? p : 0)) * A.q_rs +
                              (long long)head * A.q_hs + sl * kDQ + 8 * h;
 #pragma unroll
         for (int kc = 0; kc < kDQ / 16; ++kc) {
-            const uint4 w = rval ? *(const uint4*)(qp + kc * 16) : make_uint4(0u, 0u, 0u, 0u);
-            qf[kc] = __builtin_bit_cast(v8s, w);
+            const uint4 w = rval ? _hy4_bf16x8_to_f16x8(*(const uint4*)(qp + kc * 16))
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            qf[kc] = __builtin_bit_cast(v8h, w);
         }
     }
     v8f oacc[kDQ / 16];
@@ -246,7 +253,7 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
         }
     };
 
-    unsigned char* kl = (unsigned char*)s_k;
+    unsigned char* kl = (unsigned char*)u_kx.s_k;
     unsigned char* vl = (unsigned char*)s_vt;
     if (nkt > 0) fetch(0);
     for (int kt = 0; kt < nkt; ++kt) {
@@ -256,7 +263,7 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
         for (int i = 0; i < KIT; ++i) {
             const int it = tid + i * kThreads;
             const int key = it / NCH, ch = it - key * NCH;
-            *(uint4*)(kl + key * KS + ch * 16) = pk[i];
+            *(uint4*)(kl + key * KS + ch * 16) = _hy4_bf16x8_to_f16x8(pk[i]);
         }
         /* V: [dim][key] as f16, two keys a dword; the row order rotated by 2 per 8-lane group, so
          * the four groups of a wave write four different rows mod 8 -- 32 banks */
@@ -280,7 +287,7 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
         __syncthreads();
         if (kt + 1 < nkt) fetch(kt + 1);
 
-        /* ---- S^T partial over this wave's slice: A = K rows (key nn), B = Q^T (row nn) */
+        /* ---- S^T partial over this wave's slice: A = K rows (key nn), B = Q^T (row nn), F16 dot2 */
         v8f sacc;
 #pragma unroll
         for (int e = 0; e < 8; ++e) sacc[e] = 0.0f;
@@ -288,11 +295,12 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
             const unsigned char* ka = kl + nn * KS + (sl * kDQ + 8 * h) * 2;
 #pragma unroll
             for (int kc = 0; kc < kDQ / 16; ++kc)
-                sacc = wmma_bf16(__builtin_bit_cast(v8s, *(const uint4*)(ka + kc * 32)), qf[kc], sacc);
+                sacc = wmma_f16(__builtin_bit_cast(v8h, *(const uint4*)(ka + kc * 32)), qf[kc], sacc);
         }
+        __syncthreads();                             /* s_k fully read before aliasing s_x writes */
         /* ---- the slices' partials meet: both sum them in slice order */
-        s_x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
-        s_x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
+        u_kx.s_x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
+        u_kx.s_x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
         __syncthreads();
         float tot[8];
 #pragma unroll
@@ -302,8 +310,8 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
 #pragma unroll
                 for (int e = 0; e < 8; ++e) vv[e] = sacc[e];
             } else {
-                const float4 a = s_x[((rg * NS + j) * 2 + 0) * 32 + lane];
-                const float4 b = s_x[((rg * NS + j) * 2 + 1) * 32 + lane];
+                const float4 a = u_kx.s_x[((rg * NS + j) * 2 + 0) * 32 + lane];
+                const float4 b = u_kx.s_x[((rg * NS + j) * 2 + 1) * 32 + lane];
                 vv[0] = a.x; vv[1] = a.y; vv[2] = a.z; vv[3] = a.w;
                 vv[4] = b.x; vv[5] = b.y; vv[6] = b.z; vv[7] = b.w;
             }
@@ -347,12 +355,23 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
         l = l * corr + ps;
         mrun = mn;
 
-        /* ---- O^T += V^T * P^T in f16: A = V^T rows (dim nn of the chunk), keys 8h .. 8h + 7 */
+        /* ---- O^T += V^T * P^T in f16: pre-pack pf once across all 8 mc chunks */
+        union { v8h f; uint32_t u[4]; } pu;
+        pu.f = pf;
+        uint32_t p_blo[4], p_bhi[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t peer = __builtin_amdgcn_permlanex16(
+                pu.u[j], pu.u[j], 0x76543210u, 0xFEDCBA98u, false, false);
+            p_blo[j] = h ? peer : pu.u[j];
+            p_bhi[j] = h ? pu.u[j] : peer;
+        }
         const unsigned char* va = vl + (sl * kDQ + nn) * VS + h * 16;
 #pragma unroll
         for (int mc = 0; mc < kDQ / 16; ++mc) {
             oacc[mc] *= corr;
-            oacc[mc] = wmma_f16(__builtin_bit_cast(v8h, *(const uint4*)(va + mc * 16 * VS)), pf, oacc[mc]);
+            oacc[mc] = r2d_wmma_f16_bpacked_gfx12_emu(
+                __builtin_bit_cast(v8h, *(const uint4*)(va + mc * 16 * VS)), p_blo, p_bhi, oacc[mc]);
         }
     }
 
