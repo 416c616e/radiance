@@ -16,6 +16,8 @@ Catches high-severity AMDGPU and cross-plugin bug patterns without needing a GPU
   6. Unchecked `grid.y` / `grid.z` `dim3` dimensions directly placing raw `M` / `rows` /
      `total_q` / `qg_tiles` / `n_tok` without `grid_rows(...)` or a `65535` guard (regression
      for 5 recurring audit bugs including c43e05b5).
+  7. Ad-hoc `extern "C"` forward declarations in `libgfx1030/r2d_rows.cpp`; all kernel/shape
+     prototypes must live in `libgfx1030/r2d_plugin.h`.
 """
 import pathlib
 import re
@@ -248,6 +250,18 @@ def main() -> int:
                                 fails.append(f"{rel}:{idx}: unchecked row dimension `{g}` in dim3 grid.{('x','y','z')[dim_idx]} without 65535 guard")
 
     audit_r3d_halo_odr(root, fails)
+
+    # Rule 7: No ad-hoc `extern "C"` forward declarations in libgfx1030/r2d_rows.cpp;
+    # keep all kernel/shape prototypes in libgfx1030/r2d_plugin.h.
+    r2d_rows = root / "libgfx1030" / "r2d_rows.cpp"
+    if r2d_rows.is_file():
+        r2d_clean = strip_comments_preserve_lines(r2d_rows.read_text(errors="replace"))
+        re_ext_c_decl = re.compile(r'^\s*extern\s+"C"\s+[^;{]+;\s*$')
+        for idx, line in enumerate(r2d_clean.splitlines(), 1):
+            if re_ext_c_decl.match(line):
+                fails.append(
+                    f"libgfx1030/r2d_rows.cpp:{idx}: ad-hoc extern \"C\" declaration (move prototype to libgfx1030/r2d_plugin.h)"
+                )
 
     if fails:
         for f in fails:
