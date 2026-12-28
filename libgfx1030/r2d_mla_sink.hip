@@ -746,61 +746,77 @@ __device__ __forceinline__ void mla_sink_rows_body(
     }
 }
 
-/* A workgroup a (row, head), thread t holding columns 4t..4t+3: every slot's maximum and partial
- * loaded at once (no serial dependency between the loads), then the slots with a visible key folded
- * in ascending order (sink_fold, the fused form's rule) and the sink once. An empty slot (den 0)
- * wrote only its maximum and denominator; its values are not read. */
+template <typename T>
+__device__ __forceinline__ const T __attribute__((address_space(1)))* sink_gptr(const void* p) {
+    return (const T __attribute__((address_space(1)))*)p;
+}
+typedef uint32_t sink_u32x2 __attribute__((ext_vector_type(2)));
+typedef uint32_t sink_u32x4 __attribute__((ext_vector_type(4)));
+typedef float    sink_f32x4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint2 sink_gload_u2(const void* p) {
+    const sink_u32x2 v = *sink_gptr<sink_u32x2>(p);
+    return make_uint2(v[0], v[1]);
+}
+__device__ __forceinline__ uint4 sink_gload_u4(const void* p) {
+    const sink_u32x4 v = *sink_gptr<sink_u32x4>(p);
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+__device__ __forceinline__ float4 sink_gload_f4(const void* p) {
+    const sink_f32x4 v = *sink_gptr<sink_f32x4>(p);
+    return make_float4(v[0], v[1], v[2], v[3]);
+}
+
+/* A workgroup a (row, head), thread t holding columns 4t..4t+3: threads 0..splits-1 load all
+ * split (max, den) pairs in parallel into LDS, then live splits (pd > 0) fold in ascending order
+ * (sink_fold) with ~28 VGPRs (was 130 VGPRs) and zero wasted loads on empty splits. */
 __device__ __forceinline__ void merge_sink_body(const float* scratch, const float* sinks,
                                                 uint16_t* out, SinkMeta m) {
+    __shared__ float s_pm[kMaxSplits], s_pd[kMaxSplits];
     const int t = threadIdx.x, head = blockIdx.y, r = blockIdx.x;
     const float* src = scratch + ((long)r * m.heads + head) * m.splits * PART;
-    float part_max[kMaxSplits], part_den[kMaxSplits];
-    float4 part[kMaxSplits];
-#pragma unroll
-    for (int s = 0; s < kMaxSplits; ++s)
-        if (s < m.splits) {
-            part_max[s] = src[s * PART + D];
-            part_den[s] = src[s * PART + D + 1];
-            part[s] = part_den[s] > 0 ? *(const float4*)(src + s * PART + 4 * t)
-                                      : make_float4(0, 0, 0, 0);
-        }
+    if (t < m.splits) {
+        s_pm[t] = *sink_gptr<float>(src + t * PART + D);
+        s_pd[t] = *sink_gptr<float>(src + t * PART + D + 1);
+    }
+    __syncthreads();
     float4 value = make_float4(0, 0, 0, 0);
     float acc_m = -INFINITY, den = 0;
-#pragma unroll
-    for (int s = 0; s < kMaxSplits; ++s) {
-        if (!(s < m.splits && part_den[s] > 0)) continue;
-        if (!(den > 0)) {
-            acc_m = part_max[s];
-            den = part_den[s];
-            value = part[s];
+    for (int s = 0; s < m.splits; ++s) {
+        const float pd = s_pd[s];
+        if (!(pd > 0.0f)) continue;
+        const float pm = s_pm[s];
+        const float4 ps = sink_gload_f4(src + s * PART + 4 * t);
+        if (!(den > 0.0f)) {
+            acc_m = pm;
+            den = pd;
+            value = ps;
             continue;
         }
-        const SinkFold f = sink_fold(acc_m, part_max[s]);
-        den = fmaf(part_den[s], f.b, den * f.a);
+        const SinkFold f = sink_fold(acc_m, pm);
+        den = fmaf(pd, f.b, den * f.a);
         acc_m = f.m;
-        value.x = fmaf(part[s].x, f.b, value.x * f.a);
-        value.y = fmaf(part[s].y, f.b, value.y * f.a);
-        value.z = fmaf(part[s].z, f.b, value.z * f.a);
-        value.w = fmaf(part[s].w, f.b, value.w * f.a);
+        value.x = fmaf(ps.x, f.b, value.x * f.a);
+        value.y = fmaf(ps.y, f.b, value.y * f.a);
+        value.z = fmaf(ps.z, f.b, value.z * f.a);
+        value.w = fmaf(ps.w, f.b, value.w * f.a);
     }
     const float inv = sink_inv(acc_m, den, sinks[(long)head * m.ss]);
     uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh + 4 * t;
+    float sc = inv;
     if (m.rot) {
-        /* A block is a wave's here: thread t holds columns 4t..4t+3, so a wave of 32 lanes holds
-         * one 128-wide block lane-major and its un-rotation is r2d_fwht_wave<128>. Every thread of
-         * the workgroup reaches this, so the exchange is not divergent. */
         r2d_fwht_wave<128>((float*)&value, t & 31);
-        const float vinv = inv * r2d_row_i8::kRotScale;
-        o[0] = f32_to_bf16(value.x * vinv);
-        o[1] = f32_to_bf16(value.y * vinv);
-        o[2] = f32_to_bf16(value.z * vinv);
-        o[3] = f32_to_bf16(value.w * vinv);
-        return;
+        sc = inv * r2d_row_i8::kRotScale;
     }
-    o[0] = f32_to_bf16(value.x * inv);
-    o[1] = f32_to_bf16(value.y * inv);
-    o[2] = f32_to_bf16(value.z * inv);
-    o[3] = f32_to_bf16(value.w * inv);
+    const uint16_t b0 = f32_to_bf16(value.x * sc);
+    const uint16_t b1 = f32_to_bf16(value.y * sc);
+    const uint16_t b2 = f32_to_bf16(value.z * sc);
+    const uint16_t b3 = f32_to_bf16(value.w * sc);
+    if (!((uintptr_t)out & 7u) && !(m.orr & 3L) && !(m.oh & 3L)) {
+        *(uint2*)o = make_uint2((uint32_t)b0 | ((uint32_t)b1 << 16),
+                                (uint32_t)b2 | ((uint32_t)b3 << 16));
+    } else {
+        o[0] = b0; o[1] = b1; o[2] = b2; o[3] = b3;
+    }
 }
 
 /* CH `r4dchain`: the chained forms (r2d_chain.h) of both kernels of the launch. The bodies keep
@@ -1095,7 +1111,7 @@ __global__ __launch_bounds__(512) void mla_sink_rows_4row_win(
 template <class CH>
 __global__ __launch_bounds__(128) void merge_sink(const float* scratch, const float* sinks,
                                                   uint16_t* out, SinkMeta m) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     merge_sink_body(scratch, sinks, out, m);
     if (CH::on) r2d_chain_done();
 }
@@ -1104,20 +1120,6 @@ typedef _Float16 sink_f16x2 __attribute__((ext_vector_type(2)));
 __device__ __forceinline__ float sink_fdot2(uint32_t a, uint32_t b, float c) {
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(sink_f16x2, a),
                                   __builtin_bit_cast(sink_f16x2, b), c, false);
-}
-template <typename T>
-__device__ __forceinline__ const T __attribute__((address_space(1)))* sink_gptr(const void* p) {
-    return (const T __attribute__((address_space(1)))*)p;
-}
-typedef uint32_t sink_u32x4 __attribute__((ext_vector_type(4)));
-typedef float    sink_f32x4 __attribute__((ext_vector_type(4)));
-__device__ __forceinline__ uint4 sink_gload_u4(const void* p) {
-    const sink_u32x4 v = *sink_gptr<sink_u32x4>(p);
-    return make_uint4(v[0], v[1], v[2], v[3]);
-}
-__device__ __forceinline__ float4 sink_gload_f4(const void* p) {
-    const sink_f32x4 v = *sink_gptr<sink_f32x4>(p);
-    return make_float4(v[0], v[1], v[2], v[3]);
 }
 
 /* ------------------------------------------------------------ Direct non-DPP v_dot2_f32_f16 MLA sink
@@ -1161,7 +1163,10 @@ __global__ __launch_bounds__(128) void mla_sink_fdot2_h8_kernel(
         sink_spans(pro, m, tid, NT, span_pages);
         __syncthreads();
     }
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) {
+        if constexpr (!SEL) r2d_chain_wait_vec();
+        else                r2d_chain_wait();
+    }
     if constexpr (SEL) {
         pro = sink_pro<true>(bt, used, cu, len, m, r);
         sink_spans(pro, m, tid, NT, span_pages);
@@ -1183,11 +1188,18 @@ __global__ __launch_bounds__(128) void mla_sink_fdot2_h8_kernel(
     }
 
     /* Stage Q[8][512] + rotated Q_rope[8][64] -> sQ[8][288] as f16x2 (once in prologue). */
+    const bool q_aligned = !((uintptr_t)q & 7u) && !(m.qr & 3L) && !(m.qh & 3L);
     for (int hh = 0; hh < 8; ++hh) {
         const int head = h_base + hh;
         const uint16_t* const qp = q + (long)r * m.qr + (long)head * m.qh + tid * 4;
-        const uint32_t bf0 = (uint32_t)sink_gptr<uint16_t>(qp)[0] | ((uint32_t)sink_gptr<uint16_t>(qp)[1] << 16);
-        const uint32_t bf1 = (uint32_t)sink_gptr<uint16_t>(qp)[2] | ((uint32_t)sink_gptr<uint16_t>(qp)[3] << 16);
+        uint32_t bf0, bf1;
+        if (q_aligned) {
+            const uint2 qv = sink_gload_u2(qp);
+            bf0 = qv.x; bf1 = qv.y;
+        } else {
+            bf0 = (uint32_t)sink_gptr<uint16_t>(qp)[0] | ((uint32_t)sink_gptr<uint16_t>(qp)[1] << 16);
+            bf1 = (uint32_t)sink_gptr<uint16_t>(qp)[2] | ((uint32_t)sink_gptr<uint16_t>(qp)[3] << 16);
+        }
         sQ[hh][tid * 2 + 0] = _hy4_bf16x2_to_f16x2(bf0);
         sQ[hh][tid * 2 + 1] = _hy4_bf16x2_to_f16x2(bf1);
     }
@@ -1394,36 +1406,42 @@ __global__ __launch_bounds__(128) void mla_sink_fdot2_h8_kernel(
             row_load_scale(buf, tid, ahead);
         }
 
-        /* 1. QK^T: 4 heads x 2 tokens per lane, bank-free ds_read_b64 + native v_dot2_f32_f16 */
+        /* 1. QK^T: 4 heads x 2 tokens per lane, bank-free ds_read_b128 + native v_dot2_f32_f16 */
         float s[4][2] = { {0,0}, {0,0}, {0,0}, {0,0} };
         const int k_lat0 = quarter * 64 + k_half * 32;
 #pragma unroll 2
-        for (int u = 0; u < 16; ++u) {
-            const int k2 = k_lat0 + u * 2;
-            const uint2 k0 = *(const uint2*)&sK[t0][k2];
-            const uint2 k1 = *(const uint2*)&sK[t1][k2];
+        for (int u = 0; u < 8; ++u) {
+            const int k4 = k_lat0 + u * 4;
+            const uint4 k0 = *(const uint4*)&sK[t0][k4];
+            const uint4 k1 = *(const uint4*)&sK[t1][k4];
 #pragma unroll
             for (int hh = 0; hh < 4; ++hh) {
-                const uint2 qv = *(const uint2*)&sQ[h0 + hh][k2];
+                const uint4 qv = *(const uint4*)&sQ[h0 + hh][k4];
                 s[hh][0] = sink_fdot2(qv.x, k0.x, s[hh][0]);
                 s[hh][0] = sink_fdot2(qv.y, k0.y, s[hh][0]);
                 s[hh][1] = sink_fdot2(qv.x, k1.x, s[hh][1]);
                 s[hh][1] = sink_fdot2(qv.y, k1.y, s[hh][1]);
+                s[hh][0] = sink_fdot2(qv.z, k0.z, s[hh][0]);
+                s[hh][0] = sink_fdot2(qv.w, k0.w, s[hh][0]);
+                s[hh][1] = sink_fdot2(qv.z, k1.z, s[hh][1]);
+                s[hh][1] = sink_fdot2(qv.w, k1.w, s[hh][1]);
             }
         }
-        const int k_rop0 = 256 + quarter * 8 + k_half * 4;
-#pragma unroll
-        for (int u = 0; u < 2; ++u) {
-            const int k2 = k_rop0 + u * 2;
-            const uint2 k0 = *(const uint2*)&sK[t0][k2];
-            const uint2 k1 = *(const uint2*)&sK[t1][k2];
+        {
+            const int k_rop0 = 256 + quarter * 8 + k_half * 4;
+            const uint4 k0 = *(const uint4*)&sK[t0][k_rop0];
+            const uint4 k1 = *(const uint4*)&sK[t1][k_rop0];
 #pragma unroll
             for (int hh = 0; hh < 4; ++hh) {
-                const uint2 qv = *(const uint2*)&sQ[h0 + hh][k2];
+                const uint4 qv = *(const uint4*)&sQ[h0 + hh][k_rop0];
                 s[hh][0] = sink_fdot2(qv.x, k0.x, s[hh][0]);
                 s[hh][0] = sink_fdot2(qv.y, k0.y, s[hh][0]);
                 s[hh][1] = sink_fdot2(qv.x, k1.x, s[hh][1]);
                 s[hh][1] = sink_fdot2(qv.y, k1.y, s[hh][1]);
+                s[hh][0] = sink_fdot2(qv.z, k0.z, s[hh][0]);
+                s[hh][0] = sink_fdot2(qv.w, k0.w, s[hh][0]);
+                s[hh][1] = sink_fdot2(qv.z, k1.z, s[hh][1]);
+                s[hh][1] = sink_fdot2(qv.w, k1.w, s[hh][1]);
             }
         }
 #pragma unroll
