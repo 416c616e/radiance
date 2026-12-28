@@ -1367,6 +1367,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.cu_prefill, p.P + 1));
     }
 
+    /* Early multi-layer Engram hashing + async AheadReader prefetch for layers 1..K-1 before Layer 0
+     * so blk.1 overlaps with Layer 0 and blk.11/21/31 read from NVMe in parallel with Layers 0..30. */
+    for (const Engram& eg : m.engrams) {
+        if (eg.w.multi && eg.layer == eg.hist_layer) {
+            if (!eg.prepare_early(c, batch)) return;
+            break;
+        }
+    }
+
     /* A junction runs the chain from a block's reduction to the next block's input norm
      * in one launch; the taps behind it read what the chain would have left. */
     RadBatch compact{};
