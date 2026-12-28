@@ -761,6 +761,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.cvec) {
         m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec, 4);
         m.row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, m.cvec);
+        if (m.cvec->glp_hook_point == RAD_GLP_HOOK_HC_FOLD && m.proj_on && want_mtp) {
+            fprintf(stderr, "radiance: glm5next: a GLP hc_fold_pre_engram control vector is not "
+                            "served beside native MTP, whose draft layer it does not fold; "
+                            "disable speculative decoding to serve it\n");
+            return RAD_E_UNSUPPORTED;
+        }
     }
     m.layers.resize(45);
     for (int l = 0; l < 45; ++l) RAD_ARCH_TRY(layer(b, m, m.layers[l], nm, l, false));

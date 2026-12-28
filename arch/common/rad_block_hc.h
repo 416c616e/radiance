@@ -1232,7 +1232,7 @@ struct HcProject {
                 const RadControlVector* cv, rad_buf mask, rad_buf stream, int64_t hc_streams,
                 int64_t k = 0, rad_buf row_gates = 0, bool allow_hc_fold = false) {
         if (!b || !stream || !cv || hc_streams < 1) return RAD_OK;
-        if (!width_matches(g, cv, hc_streams)) {
+        if (mask && !width_matches(g, cv, hc_streams)) {
             fprintf(stderr, "radiance: %s: control vector width %lld does not match residual "
                             "width %lld (hc=%lld)\n",
                     name, (long long) cv->n_embd, (long long) g.n_embd, (long long) hc_streams);
@@ -1275,12 +1275,6 @@ struct HcProject {
         const bool is_glp = (cv->rank_scales != nullptr);
         const bool widened = (hc_streams > 1 && !cv->per_stream &&
                               cv->n_embd == g.n_embd * hc_streams);
-        if (!widened && cv->n_embd != g.n_embd) {
-            fprintf(stderr, "radiance: %s: control vector width %lld does not match residual "
-                            "width %lld (hc=%lld)\n",
-                    name, (long long) cv->n_embd, (long long) g.n_embd, (long long) hc_streams);
-            return RAD_E_INVAL;
-        }
         const int64_t rank = cv->rank > 0 ? cv->rank : 1;
 
         if (is_glp) {

@@ -351,7 +351,7 @@ struct Layer {
     rad_op tap = 0;
     int tap_col = -1;
     /* A DSpark stage's context pass: its window key from the projected trunk rows. */
-    rad_op d_kv = 0, d_kvf = 0, d_kvn = 0, d_kvrope = 0, d_kvq = 0, d_kvst = 0, d_kv_f = 0;
+    rad_op d_kv = 0, d_kvn = 0, d_kvrope = 0, d_kvq = 0, d_kvst = 0, d_kv_f = 0;
     HcProject attn_proj{};
     HcProject proj{};
 };

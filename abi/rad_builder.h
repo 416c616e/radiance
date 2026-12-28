@@ -470,7 +470,7 @@ typedef struct RadControlVector {
     int32_t        tgate_gate_layers[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]; /* per-gate eval layer */
     int32_t        tgate_gate_first[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES];  /* per-gate first layer */
     int32_t        tgate_gate_last[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES];   /* per-gate last layer */
-    /* ---- appended in ABI 52 (GLP v2..v4) */
+    /* ---- appended in ABI 54 (GLP v2..v4) */
     const float*   rank_scales;     /* device, [n_layers * rank] f32 alpha_{L,j} (never folded into dir) */
     const float*   probes;          /* device, [n_layers * rank * dir_width] f32 read probes, or NULL */
     const float*   biases;          /* device, [n_layers * rank] f32 layer biases, or NULL */

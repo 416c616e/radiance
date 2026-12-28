@@ -9837,6 +9837,7 @@ static void hc_glp_case(const Plugin& pl) {
         { "affine_orth",     4, 128,  4, 2, 0, 1, 1, 0.0,  false },
         { "mean_add",        4, 128,  4, 3, 1, 1, 0, 0.0,  false },
         { "wide_m_proj", 70000, 64,   2, 2, 0, 1, 1, 0.0,  false },
+        { "trailing_zero_batch", 65540, 64, 2, 5, 0, 1, 0, 0.0, false },
     };
 
     for (const Cfg& cfg : cfgs) {
@@ -9856,7 +9857,9 @@ static void hc_glp_case(const Plugin& pl) {
             }
             for (int64_t i = 0; i < vw; ++i)
                 v[(size_t)(j * vw + i)] = (float)((double)v[(size_t)(j * vw + i)] / std::sqrt(nn));
-            scales[(size_t)j] = 0.6f + 0.35f * (float)j;
+            scales[(size_t)j] = (!std::strcmp(cfg.tag, "trailing_zero_batch") && j >= 4)
+                                    ? 0.0f
+                                    : (0.6f + 0.35f * (float)j);
             if (has_bias) biases[(size_t)j] = 0.5f - 0.3f * (float)j;
         }
         if (cfg.oblique) {

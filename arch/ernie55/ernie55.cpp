@@ -897,6 +897,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.cvec = ctx->cvec;
     m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec, kStreams);
     m.row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, m.cvec);
+    if (m.cvec && m.cvec->glp_hook_point == RAD_GLP_HOOK_HC_FOLD && m.proj_on &&
+        (m.draft || m.draft_calib)) {
+        fprintf(stderr, "radiance: ernie55: a GLP hc_fold_pre_engram control vector is not served "
+                        "beside the DSpark drafter, whose stages it does not fold; set "
+                        "num-speculative-tokens: 0\n");
+        return RAD_E_UNSUPPORTED;
+    }
     RAD_ARCH_TRY(block_wires(b, m));
     RAD_ARCH_TRY(calib_begin(b, m, ctx));
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("model.embed_tokens.weight")));

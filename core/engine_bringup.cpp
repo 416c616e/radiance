@@ -1348,7 +1348,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     ControlVector table;
     table.n_embd = slot_embd;
     table.n_layers = meta_.n_layers;
-    table.first = (cv.is_glp && !base.empty() && base[0] != 0.0f) ? 0 : 1;
+    table.first = (cv.is_glp && cv.first == 0) ? 0 : 1;
     table.last = (int)meta_.n_layers - 1;
     table.scales = base;
     table.is_glp = cv.is_glp;
@@ -2095,17 +2095,7 @@ int Engine::declare() {
             /* This rank's copy of the control vector's directions, on the device the thread has
              * just bound. Uploaded outside the program's arena: it is not a weight (it is not in
              * the container) and not an activation (it lives for the deployment). */
-            if (cvec_.loaded() && !cvec_slots_ && cvec_.is_noop()) {
-        RAD_INFO("control vectors: %s (GLP v%u, alpha=0 no-op): leaving model bit-identical to "
-                 "unsteered stock", cvec_.path.c_str(), cvec_.glp_spec_version);
-        cvec_views_.clear();
-        cvec_salt_ = 0;
-        cvec_default_.store(false);
-        cvec_set_cast_mode(&cvec_cast_, false);
-        cvec_ = ControlVector{};
-        decide("control vectors", "noop (alpha=0)",
-               "GLP alpha=0 no-op; no steering hooks declared");
-    } else if (cvec_.loaded()) {
+            if (cvec_.loaded()) {
                 const float* d = control_vector_upload(cvec_, ri);
                 if (!d) {
                     st[(size_t)ri] = RAD_E_DEVICE;

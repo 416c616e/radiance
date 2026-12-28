@@ -2785,8 +2785,7 @@ int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const Pack
     }
     RAD_TRY(read_vector(f, label, pj, std::string(), true, arch, n_embd, n_model_layers, tune, out,
                         err));
-    if (!(std::fabs(out->user_scale) <= kCvecMaxStrength) ||
-        (!out->is_glp && out->user_scale == 0.0f)) {
+    if (!(std::fabs(out->user_scale) <= kCvecMaxStrength)) {
         if (err) *err = "control vector " + label + ": " + strength_rule(out->mode);
         return RAD_E_INVAL;
     }

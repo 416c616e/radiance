@@ -321,6 +321,7 @@ void hc_glp_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
             }
             if (!any_active) {
                 if (tx < cnt) s_coeff[base + tx] = 0.0f;
+                __syncthreads();
                 continue;
             }
 

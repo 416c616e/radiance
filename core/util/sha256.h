@@ -1,6 +1,7 @@
 /* sha256.h -- header-only FIPS 180-4 streaming SHA-256 for GLP content verification. */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -70,9 +71,10 @@ public:
         }
     }
 
-    std::string hex() {
+    std::string hex() const {
+        Sha256 copy = *this;
         uint8_t d[32]{};
-        final(d);
+        copy.final(d);
         static constexpr char kHex[] = "0123456789abcdef";
         std::string out(64, '\0');
         for (int i = 0; i < 32; ++i) {
