@@ -85,8 +85,26 @@ __global__ __launch_bounds__(NW * kWave) void
                                   int base, Protect prot, int logit_bias) {
     if constexpr (CH::on) r2d_chain_wait();
     __shared__ ScatterLds<NW> sl;
+    __shared__ unsigned long long cand[NW == 8u ? (8 * 32) : 1];
     const uint32_t lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     for (int e = (int)threadIdx.x; e < n_local; e += (int)(NW * kWave)) sl.cnt[e] = 0;
+    if constexpr (NW == 8u) {
+        if (m == 1) {
+            const int e = r2d_routersigmoid::router_sigmoid_row_par8<OWN>(
+                              cand, logits, bias, ids, weights, lp, bp, ip, wp, 0, ne, k, norm,
+                              factor, (int)wave, (int)lane, logit_bias) - base;
+            if (wave == 0u) {
+                if (lane < (uint32_t)k)
+                    sl.e[(int)lane] =
+                        e >= 0 && e < n_local ? sort_place(e, (uint32_t)n_local, prot) : -1;
+                if (gate && lane == 0u) gate[0] = f32_to_bf16(1.0f);
+            }
+            lds_barrier();
+            scatter_small_place<NW, INV>(sorted, off, cnt, (uint32_t)k, (uint32_t)n_local, sl, inv);
+            if constexpr (CH::on) r2d_chain_done();
+            return;
+        }
+    }
     /* No loop-carried barrier: a row writes only its own LDS slots and the gate, so the single
      * barrier before the sort is enough. */
     for (int r = (int)wave; r < m; r += (int)NW) {
@@ -126,9 +144,10 @@ struct RsgGeom {
     float    factor;
 };
 
-template <uint32_t NW, uint32_t MAX_T = kScatterSmall>
+template <uint32_t NW, uint32_t MAX_T = kScatterSmall, bool PAR_M1 = false>
 struct RsgSmem {
     unsigned int is_last;
+    unsigned long long cand[PAR_M1 ? (8 * 32) : 1];
     ScatterLds<NW, MAX_T> sl;
 };
 
@@ -145,9 +164,9 @@ __device__ __forceinline__ float rsg_bf16_hi(uint32_t u) {
     return __uint_as_float(u & 0xffff0000u);
 }
 
-template <int OWN, uint32_t NW, bool INV, uint32_t MAX_T = kScatterSmall>
+template <int OWN, uint32_t NW, bool INV, uint32_t MAX_T = kScatterSmall, bool PAR_M1 = false>
 __device__ __forceinline__ void rsg_arrive_and_scatter(
-    RsgSmem<NW, MAX_T>& sm, const float* __restrict__ bias, float* lg, int* __restrict__ ids,
+    RsgSmem<NW, MAX_T, PAR_M1>& sm, const float* __restrict__ bias, float* lg, int* __restrict__ ids,
     float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, int32_t* __restrict__ inv, unsigned int* __restrict__ ctr,
     long lp, long bp, long ip, long wp, RsgGeom g, Protect prot,
@@ -166,13 +185,23 @@ __device__ __forceinline__ void rsg_arrive_and_scatter(
     if (sm.is_last) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         for (int e = (int)tid; e < (int)g.n_local; e += (int)(NW * kWave)) sm.sl.cnt[e] = 0;
-        for (int r = (int)wave; r < (int)g.M; r += (int)NW) {
-            const int e = r2d_routersigmoid::router_sigmoid_row<OWN>(
-                              lg, bias, ids, weights, lp, bp, ip, wp, r, (int)g.n_expert,
-                              (int)g.top_k, g.norm, g.factor, (int)lane, g.logit_bias) - g.base;
-            if (lane < g.top_k)
-                sm.sl.e[r * (int)g.top_k + (int)lane] =
+        if constexpr (PAR_M1) {
+            const int e = r2d_routersigmoid::router_sigmoid_row_par8<OWN>(
+                              sm.cand, lg, bias, ids, weights, lp, bp, ip, wp, 0, (int)g.n_expert,
+                              (int)g.top_k, g.norm, g.factor, (int)wave, (int)lane, g.logit_bias) -
+                          g.base;
+            if (wave == 0u && lane < g.top_k)
+                sm.sl.e[(int)lane] =
                     e >= 0 && e < (int)g.n_local ? sort_place(e, g.n_local, prot) : -1;
+        } else {
+            for (int r = (int)wave; r < (int)g.M; r += (int)NW) {
+                const int e = r2d_routersigmoid::router_sigmoid_row<OWN>(
+                                  lg, bias, ids, weights, lp, bp, ip, wp, r, (int)g.n_expert,
+                                  (int)g.top_k, g.norm, g.factor, (int)lane, g.logit_bias) - g.base;
+                if (lane < g.top_k)
+                    sm.sl.e[r * (int)g.top_k + (int)lane] =
+                        e >= 0 && e < (int)g.n_local ? sort_place(e, g.n_local, prot) : -1;
+            }
         }
         lds_barrier();
         scatter_small_place<NW, INV, MAX_T>(sorted, off, cnt, g.M * g.top_k, g.n_local, sm.sl, inv);
@@ -188,8 +217,9 @@ __global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemv_scatter_kernel(
     long lp, long bp, long ip, long wp, RsgGeom g, Protect prot) {
     static_assert(BM == 1 || BM == 4 || BM == 8, "supported GEMV row tiles");
     constexpr uint32_t kNW = 8u;
-    constexpr uint32_t kSmallT = 256u; /* M <= 8, top_k <= 32 -> T <= 256: 7.2 KiB LDS (4 WG/WGP) */
-    __shared__ RsgSmem<kNW, kSmallT> sm;
+    constexpr uint32_t kSmallT = 256u; /* M <= 8, top_k <= 32 -> T <= 256: <= 9.3 KiB LDS (4 WG/CU) */
+    constexpr bool kParM1 = (BM == 1);
+    __shared__ RsgSmem<kNW, kSmallT, kParM1> sm;
     const uint32_t tid = threadIdx.x, lane = tid & 31u;
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 5));
 
@@ -314,8 +344,9 @@ __global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemv_scatter_kernel(
         }
     }
 
-    rsg_arrive_and_scatter<OWN, kNW, INV>(sm, bias, lg, ids, weights, sorted, off, cnt, inv, ctr,
-                                          lp, bp, ip, wp, g, prot, tid, wave, lane);
+    rsg_arrive_and_scatter<OWN, kNW, INV, kSmallT, kParM1>(
+        sm, bias, lg, ids, weights, sorted, off, cnt, inv, ctr, lp, bp, ip, wp, g, prot, tid, wave,
+        lane);
     if constexpr (CH::on) r2d_chain_done();
 }
 
@@ -382,8 +413,9 @@ __global__ __launch_bounds__(16 * kWave) void router_sigmoid_gemm_scatter_kernel
         }
     }
 
-    rsg_arrive_and_scatter<OWN, kNW, INV>(sm, bias, lg, ids, weights, sorted, off, cnt, inv, ctr,
-                                          lp, bp, ip, wp, g, prot, tid, wave, lane);
+    rsg_arrive_and_scatter<OWN, kNW, INV>(
+        sm, bias, lg, ids, weights, sorted, off, cnt, inv, ctr, lp, bp, ip, wp, g, prot, tid, wave,
+        lane);
     if constexpr (CH::on) r2d_chain_done();
 }
 
