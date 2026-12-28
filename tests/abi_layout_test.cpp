@@ -60,8 +60,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 53 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 53, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 54 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 54, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
