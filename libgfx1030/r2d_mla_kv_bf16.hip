@@ -843,6 +843,72 @@ __global__ __launch_bounds__(BM * 4) void kv_absorb_tiled_fdot2_kernel(
     if constexpr (CH::on) r2d_chain_done();
 }
 
+/* Zero-LDS streaming GEMV for mode=expand / mla_expand_gate (M <= 16, aligned):
+ * 8 waves/block (256 threads), 1 output column per wave (o = blockIdx.x * 8 + wave).
+ * Each column of kv_b is K = 512 contiguous bf16 = just TWO 16-byte uint4 loads per lane!
+ * When chained (CH::on), 100% of kv_b (w0, w1) is prefetched into VGPRs BEFORE r2d_chain_wait_vec(),
+ * overlapping the entire 4 MiB weight read with the preceding attention kernel's tail. */
+template <int MT, bool GATE, typename CH>
+__global__ __launch_bounds__(256) void kv_expand_gemv_kernel(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+    const uint16_t* __restrict__ g, uint16_t* __restrict__ y, KvProjectMeta m) {
+    typedef __attribute__((address_space(1))) const r2d_u32x4* g_u4;
+    typedef __bf16 kv_bf162 __attribute__((ext_vector_type(2)));
+
+    const int tid  = (int)threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int o    = (int)blockIdx.x * 8 + wave;
+    const int head = (int)blockIdx.y;
+
+    /* 100% of the 512-wide weight row fits in two 16-byte vector registers per lane! */
+    const uint16_t* const wo = w + ((long)head * kRows + kKd + o) * m.wp;
+    const r2d_u32x4 w0 = *(g_u4)(wo + lane * 8);
+    const r2d_u32x4 w1 = *(g_u4)(wo + 256 + lane * 8);
+
+    if constexpr (CH::on) r2d_chain_wait_vec();
+
+    const kv_bf162* const wp0 = (const kv_bf162*)&w0;
+    const kv_bf162* const wp1 = (const kv_bf162*)&w1;
+    const uint16_t* const xh  = x + (long)head * m.xh;
+
+    float acc[MT];
+#pragma unroll
+    for (int r = 0; r < MT; ++r) acc[r] = 0.0f;
+
+#pragma unroll
+    for (int r = 0; r < MT; ++r) {
+        const int tg = r < m.rows ? r : m.rows - 1;
+        const uint16_t* const xr = xh + (long)tg * m.xr;
+        const r2d_u32x4 x0 = *(g_u4)(xr + lane * 8);
+        const r2d_u32x4 x1 = *(g_u4)(xr + 256 + lane * 8);
+        const kv_bf162* const xp0 = (const kv_bf162*)&x0;
+        const kv_bf162* const xp1 = (const kv_bf162*)&x1;
+        float a = 0.0f;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) a = r2d_fdot2_f32_bf16(xp0[p], wp0[p], a);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) a = r2d_fdot2_f32_bf16(xp1[p], wp1[p], a);
+        acc[r] = a;
+    }
+
+#pragma unroll
+    for (int r = 0; r < MT; ++r) {
+        if (r < m.rows) {
+            const float v = r2d_wave_sum(acc[r]);
+            if (lane == 0) {
+                uint16_t ob = f32_to_bf16(v);
+                if constexpr (GATE) {
+                    const uint16_t gv = g[(long)r * m.gr + (long)head * kVd + o];
+                    ob = f32_to_bf16(bf16_to_f32(ob) * kvp_sigmoid(bf16_to_f32(gv)));
+                }
+                y[(long)r * m.yr + (long)head * m.yh + o] = ob;
+            }
+        }
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
 /* Fallback unaligned GEMV for decode (mode=absorb, M <= 8, !vec): zero ds_bpermute_b32. */
 template <bool ROT, typename CH>
 __global__ __launch_bounds__(128) void kv_absorb_gemv_kernel(
@@ -975,6 +1041,23 @@ int kvp_pick(RadStream s, unsigned heads, int mb, bool vec, bool chain, bool sta
             }
             return chain ? kvp_emit<true, 2, 8, true, GATE, true, r4dchain, 4>(s, heads, x, w, g, y, m)
                          : kvp_emit<true, 2, 8, true, GATE, true, R2dUnchained, 4>(s, heads, x, w, g, y, m);
+        }
+    }
+    if constexpr (!ABSORB) {
+        if (vec && m.rows <= 16) {
+            const dim3 grid(kVd / 8, heads, 1);
+#define R2D_KVE_GEMV(MTV)                                                                         \
+            return chain                                                                          \
+                ? R2D_EMIT(s, (kv_expand_gemv_kernel<MTV, GATE, r4dchain>), grid, dim3(256), 0,  \
+                           x, w, g, y, m)                                                         \
+                : R2D_EMIT(s, (kv_expand_gemv_kernel<MTV, GATE, R2dUnchained>), grid, dim3(256), \
+                           0, x, w, g, y, m)
+            if (m.rows == 1)      R2D_KVE_GEMV(1);
+            else if (m.rows == 2) R2D_KVE_GEMV(2);
+            else if (m.rows <= 4) R2D_KVE_GEMV(4);
+            else if (m.rows <= 8) R2D_KVE_GEMV(8);
+            else                  R2D_KVE_GEMV(16);
+#undef R2D_KVE_GEMV
         }
     }
     if (!vec) return kvp_emit<ABSORB, 1, 1, false, GATE, false, R2dUnchained>(s, heads, x, w, g, y, m);
