@@ -542,8 +542,9 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         }
         if (hybrid_)
             RAD_INFO("--draft-hybrid on: a sequence whose prompt lookup matches %d or more tokens back "
-                     "verifies the lookup's proposal instead of the head's, and its next step is "
-                     "planned after the commit", hybrid_match_);
+                     "verifies the lookup's proposal instead of the head's when, on its record, the "
+                     "lookup expects more accepted tokens; its next step is then planned after the "
+                     "commit", hybrid_match_);
         hybrid_lookup_ = hybrid_head_ = hybrid_unahead_ = 0;
     }
     RAD_TRY(draft_.configure(dp));
@@ -805,6 +806,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.adapt.depth = 0;
     s.adapt.held  = 0;
     s.look.started = false;
+    s.hyb_head.n = 0;
+    s.hyb_head.last = 0;
     s.sched_tokens = 0;
     s.entry = -1;
     s.entry_next = -1;
@@ -1906,6 +1909,43 @@ int Scheduler::lookup_into(SchedReq& s, int depth, int32_t* out, int* match, int
                                      match_cap);
     *match = n > 0 && m > 0 ? m : 0;
     return n;
+}
+
+/* The hybrid's choice (scheduler.h): accepted tokens expected from a lookup proposal of `k` tokens
+ * (the sequence's lookup record, lookup.h, in its long class: every match the hybrid offers is at
+ * least --draft-hybrid-match back, whatever LookupGate's own kLongMatch) against the head's
+ * `n_head` drafts (its
+ * own record on this text, SchedReq::hyb_head, kept the way the lookup's is: the same prior,
+ * prior weight and half-life). A head with no verify yet expects nothing, so the lookup takes
+ * it, as without the gate. */
+double Scheduler::head_expect(const SchedReq& s, int n_head) const {
+    if (s.hyb_head.n == 0 || n_head <= 0) return 0.0;
+    if (n_head > RAD_SCHED_MAX_SPEC) n_head = RAD_SCHED_MAX_SPEC;
+    double e = 0.0;
+    for (int j = 0; j < n_head; ++j) e += (double)s.hyb_head.hs[j];
+    return e;
+}
+
+void Scheduler::hybrid_head_observe(SchedReq& s, int drafted, int accepted) const {
+    SchedReq::HybridHead& h = s.hyb_head;
+    if (h.n == 0)
+        for (float& v : h.hs) v = (float)LookupGate::kPriorLong;
+    if (drafted > RAD_SCHED_MAX_SPEC) drafted = RAD_SCHED_MAX_SPEC;
+    const double alpha = 1.0 - std::exp2(-1.0 / LookupGate::kHalfLife);
+    const double w = std::fmax(alpha, 1.0 / ((double)h.n + LookupGate::kPriorWeight + 1.0));
+    for (int j = 0; j < drafted; ++j) {
+        const double x = j < accepted ? 1.0 : 0.0;
+        h.hs[j] = (float)((double)h.hs[j] + w * (x - (double)h.hs[j]));
+    }
+    /* A survival curve: the first j + 1 drafts cannot come true more often than the first j,
+     * also at positions this text has not drafted to yet. */
+    for (int j = 1; j < RAD_SCHED_MAX_SPEC; ++j) h.hs[j] = std::min(h.hs[j], h.hs[j - 1]);
+    h.last = drafted;
+    if (h.n < UINT16_MAX) ++h.n;
+}
+
+bool Scheduler::hybrid_prefers_lookup(SchedReq& s, int k, int n_head) const {
+    return lookup_.expect(s.look, 1, k) > head_expect(s, n_head);
 }
 
 /* ------------------------------------------------------------------ chunking */
@@ -3478,11 +3518,26 @@ const RadBatch* Scheduler::step(int* status) {
                 }
             } else if (hybrid_on() && draft_.head_runs()) {
                 /* The hybrid (scheduler.h): the head proposed; a long lookup match takes the
-                 * window instead, the whole of it. */
+                 * window instead, the whole of it, when it expects more accepted tokens than the
+                 * head's proposal. Every long match is offered to the sequence's lookup record,
+                 * so one left to the head is still scored against the text. */
                 int32_t look[RAD_SCHED_MAX_SPEC];
                 int match = 0;
                 const int k = lookup_into(s, draft_.next_depth(), look, &match, hybrid_match_);
+                bool take = false;
                 if (k > 0 && match >= hybrid_match_) {
+                    const int64_t pos = (int64_t)r.prompt.size() + (int64_t)r.output.size();
+                    lookup_.offer(s.look, pos, look, k, std::max(match, LookupGate::kLongMatch));
+                    /* Both proposals as they would be verified: the head's cut to the step's
+                     * cap and, as a chain, to the rows the program serves (below); the lookup's,
+                     * always a chain, to those rows. */
+                    int n_head = std::min<int>(s.n_draft, cap);
+                    if (!s.draft_tree) n_head = std::min(n_head, verify_rows_ - 1);
+                    const int k_look = std::min(k, verify_rows_ - 1);
+                    take = hybrid_prefers_lookup(s, k_look, n_head);
+                    if (!take) lookup_.held(s.look, k);
+                }
+                if (take) {
                     for (int j = 0; j < k; ++j) s.draft[j] = look[j];
                     s.n_draft = k;
                     s.draft_tree = false;
@@ -4669,16 +4724,24 @@ const RadBatch* Scheduler::step_next_locked() {
     /* Before the loop below, which reserves the next step's KV. */
     if (ends_every_request()) return nullptr;
     /* The hybrid (scheduler.h): a sequence whose lookup matches long on the text committed so far
-     * verifies the lookup's proposal next, which only step() can plan, after the commit. A match
+     * may verify the lookup's proposal next, which only step() can plan, after the commit. A match
      * can also appear at the commit of the step in flight: its last tokens are a prefix of the
      * current draft plus the target's bonus token, so a new H-token match needs a repeated (H-1)
-     * suffix after some accepted prefix. Hold back only in those cases. Off, this is never
-     * entered and no step is held back from issuing ahead. */
+     * suffix after some accepted prefix. Hold back only in those cases, and only for a sequence
+     * whose head (at the width of its last verified proposal) the lookup could beat. Off, this
+     * is never entered and no step is held back from issuing ahead. */
     if (hybrid_on() && draft_.head_runs()) {
         for (const StepEntry& e : plan_.e) {
             if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
             SchedReq& s = *reqs_[(size_t)e.slot];
             if (!s.req || !s.req->may_speculate) continue;
+            /* A head expected, at the width of its last verified proposal, to beat the best a long
+             * match could offer (the whole window, a chain cut to the rows the program serves)
+             * keeps the next proposal: nothing to hold for. */
+            const int w_head = s.hyb_head.n ? std::min(s.hyb_head.last, draft_.next_depth())
+                                            : draft_.next_depth();
+            const int k_look = std::min(draft_.next_depth(), verify_rows_ - 1);
+            if (!hybrid_prefers_lookup(s, k_look, w_head)) continue;
             int32_t look[RAD_SCHED_MAX_SPEC];
             int match = 0;
             if (lookup_into(s, draft_.next_depth(), look, &match, hybrid_match_) > 0 &&
@@ -4687,13 +4750,22 @@ const RadBatch* Scheduler::step_next_locked() {
                 return nullptr;
             }
             if (!e.produces_token) continue;
+            /* A match the commit might create: hold only once the lookup has a record on this
+             * text that beats the head's; its prior alone does not hold every step back. */
+            if (s.look.n[1] < kHybridMinRecord) continue;
             const int h = hybrid_match_ - 1;
             if (h < 1 || h > NgramIndex::kMaxN || tree_ ||
-                e.n_spec > e.n_draft || !e.req) return nullptr;
+                e.n_spec > e.n_draft || !e.req) {
+                ++hybrid_unahead_;
+                return nullptr;
+            }
             const TokenSeq hist = history_of(*e.req);
             auto& ix = s.guard_ix;
             if (ix.owner() != e.req->id) ix.reset(e.req->id);
-            if (ix.may_repeat(hist, h, e.draft, e.n_spec)) return nullptr;
+            if (ix.may_repeat(hist, h, e.draft, e.n_spec)) {
+                ++hybrid_unahead_;
+                return nullptr;
+            }
         }
     }
 
@@ -4997,7 +5069,7 @@ int Scheduler::commit(StepResult& res) {
              * not pass n_tokens > tokens.size() to PrefixCache::insert(). */
             r.n_computed = std::min(valid, (int64_t)(r.prompt.size() + r.output.size()));
             /* The gate's pending proposal against what this step emitted (lookup.h). */
-            if (lookup_gate_on_ && s.look.started) {
+            if ((lookup_gate_on_ || hybrid_on()) && s.look.started) {
                 TokenSeq ts;
                 ts.a = r.prompt.data();
                 ts.na = (int64_t)r.prompt.size();
@@ -5008,6 +5080,7 @@ int Scheduler::commit(StepResult& res) {
             step_decode_tok_ += 1 + a;
 
             if (e.n_spec > 0) {
+                if (hybrid_on() && !e.ngram && !e.suffix) hybrid_head_observe(s, e.n_spec, a);
                 draft_.observe(e.n_spec, a);
                 /* And this sequence's own estimate under the adaptive window, only when the head
                  * drafted: a prompt-lookup proposal is accepted on different text by a different

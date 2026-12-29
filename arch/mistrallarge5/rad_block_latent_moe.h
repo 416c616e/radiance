@@ -87,8 +87,10 @@
 #include <arch/rad_block_moe_q.h>
 #include <rad_expert_split.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 
 namespace rad {
@@ -178,7 +180,7 @@ struct NemoChonkRelu2Mlp {
         n_ff = sharded ? width / g.world : width;
         op_up_relu2_i8g = 0;
         up_relu2_rows = 0;
-        if (!in.x || !hup || !ff.x || !out || n_ff <= 0 || !(clamp > 0)) return RAD_E_INVAL;
+        if (!in.x || !hup || (!ff.x && !ff.q8_fed) || !out || n_ff <= 0 || !(clamp > 0)) return RAD_E_INVAL;
         const RadWeightGroup grp = grp_layer(layer);
         RAD_ARCH_TRY(up.declare(b, nm, g, up_base, n_ff, g.n_embd,
                                 sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE, grp,
@@ -272,7 +274,7 @@ struct NemoChonkDense {
         op_ar = 0;
         if (!b || !pre) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
-        if (g.n_embd != s.embd || !w.in.x || !w.out || !w.up || !w.ff.x) {
+        if (g.n_embd != s.embd || !w.in.x || !w.out || !w.up || (!w.ff.x && !w.ff.q8_fed)) {
             fprintf(stderr, "radiance: layer %d: the dense FFN reads Wire::in and writes Wire::out "
                             "at width %lld; its scratch is NemoChonkDense::declare_wire's\n",
                     l, (long long)s.embd);
@@ -420,16 +422,90 @@ struct NemoChonkMoe {
                (world == 4 && nt >= 4 && nt % 4 == 2);
     }
 
+    static bool parse_width_weights(int world, std::vector<double>* out) {
+        const char* env = std::getenv("RADIANCE_ML5_WIDTH_WEIGHTS");
+        if (!env || !env[0] || world <= 1) return false;
+        static std::atomic<bool> warned{false};
+        auto warn_once = [&](const char* reason) {
+            if (!warned.exchange(true)) {
+                fprintf(stderr, "radiance: mistrallarge5: RADIANCE_ML5_WIDTH_WEIGHTS '%s' ignored (%s)\n",
+                        env, reason);
+            }
+        };
+        std::vector<double> w;
+        const char* p = env;
+        while (*p) {
+            char* end = nullptr;
+            const double v = std::strtod(p, &end);
+            if (!end || end == p || !std::isfinite(v) || !(v > 0.0) || v > 1e6) {
+                warn_once("expected positive finite weights <= 1e6");
+                return false;
+            }
+            w.push_back(v);
+            if (*end == ',' || *end == ':') {
+                p = end + 1;
+                if (*p == '\0') {
+                    warn_once("trailing separator");
+                    return false;
+                }
+            } else if (*end == '\0') {
+                break;
+            } else {
+                warn_once("unexpected separator");
+                return false;
+            }
+        }
+        if ((int)w.size() != world) {
+            if (!warned.exchange(true)) {
+                fprintf(stderr, "radiance: mistrallarge5: RADIANCE_ML5_WIDTH_WEIGHTS '%s' ignored "
+                                "(expected %d weights, got %zu)\n", env, world, w.size());
+            }
+            return false;
+        }
+        *out = std::move(w);
+        return true;
+    }
+
     static int configure_width_split(const Geom& g, const NemoChonkFfnShape& s, int64_t unit,
                                      Config* c, MoeQ::Config* mc = nullptr) {
         if (!c) return RAD_E_INVAL;
         c->ff_lo[0] = c->ff_lo[1] = c->ff_hi[0] = c->ff_hi[1] = 0;
         if (c->width_split && g.world > 1) {
             if (unit < RAD_SCALE_GROUP || unit % RAD_SCALE_GROUP != 0) return RAD_E_UNSUPPORTED;
-            if (s.expert_ff % g.world == 0 && (s.expert_ff / g.world) % unit == 0) {
+            std::vector<double> ww;
+            const int64_t nt = (s.expert_ff % unit == 0) ? (s.expert_ff / unit) : 0;
+            if (nt >= g.world && parse_width_weights(g.world, &ww)) {
+                /* Asymmetric width split for heterogeneous PCIe topologies (e.g. x16/x8/x16/x16):
+                 * give every rank >= 1 whole tile, then distribute remaining tiles proportionally
+                 * by largest remainder so slower links stay 100% VRAM-resident. */
+                std::vector<int64_t> tiles((size_t)g.world, 1);
+                const int64_t rem = nt - g.world;
+                double wsum = 0.0;
+                for (double v : ww) wsum += v;
+                std::vector<double> frac((size_t)g.world, 0.0);
+                int64_t used = 0;
+                for (int r = 0; r < g.world; ++r) {
+                    const double exact = (double)rem * (ww[(size_t)r] / wsum);
+                    const int64_t fl = (int64_t)std::floor(exact);
+                    tiles[(size_t)r] += fl;
+                    used += fl;
+                    frac[(size_t)r] = exact - (double)fl;
+                }
+                for (int64_t left = rem - used; left > 0; --left) {
+                    int best = 0;
+                    for (int r = 1; r < g.world; ++r)
+                        if (frac[(size_t)r] > frac[(size_t)best]) best = r;
+                    tiles[(size_t)best] += 1;
+                    frac[(size_t)best] = -1.0;
+                }
+                int64_t t0 = 0;
+                for (int r = 0; r < g.rank; ++r) t0 += tiles[(size_t)r];
+                const int64_t t1 = t0 + tiles[(size_t)g.rank];
+                c->ff_lo[0] = c->ff_lo[1] = t0 * unit;
+                c->ff_hi[0] = c->ff_hi[1] = t1 * unit;
+            } else if (s.expert_ff % g.world == 0 && (s.expert_ff / g.world) % unit == 0) {
                 /* Even width split across all ranks. */
             } else if (can_split_width(s.expert_ff, g.world, unit)) {
-                const int64_t nt = s.expert_ff / unit;
                 const int64_t base = nt / g.world, extra = nt % g.world, step = g.world / 2;
                 for (int q = 0; q < 2; ++q) {
                     const int64_t r = (g.rank + q * step) % g.world;

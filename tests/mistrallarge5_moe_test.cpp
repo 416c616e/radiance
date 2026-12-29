@@ -11,6 +11,9 @@
 #include "../arch/common/rad_expert_order.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <map>
+#include <string>
 
 using namespace rad::arch;
 
@@ -1025,6 +1028,96 @@ TEST(mistrallarge5_moe_refuses_two_widths_on_two_ranks_without_an_order) {
     MoeRig r;
     r.cfg.expert_a8 = true;
     CHECK_EQ(r.declare(&b, nc_geom(2, 0)), RAD_E_UNSUPPORTED);
+}
+
+TEST(width_weights_parser_and_largest_remainder_split) {
+    struct ScopedEnv {
+        const char* key;
+        bool had = false;
+        std::string old;
+        explicit ScopedEnv(const char* k) : key(k) {
+            if (const char* v = std::getenv(key)) { had = true; old = v; }
+        }
+        ~ScopedEnv() {
+            if (had) setenv(key, old.c_str(), 1);
+            else unsetenv(key);
+        }
+        void set(const char* v) { setenv(key, v, 1); }
+    };
+
+    ScopedEnv env("RADIANCE_ML5_WIDTH_WEIGHTS");
+    std::vector<double> w;
+
+    /* Valid comma and colon weight lists. */
+    env.set("1,2,1,1");
+    CHECK(NemoChonkMoe::parse_width_weights(4, &w));
+    REQUIRE_EQ(w.size(), (size_t)4);
+    CHECK_EQ(w[1], 2.0);
+
+    env.set("1.5:0.5:1.5:1.5");
+    CHECK(NemoChonkMoe::parse_width_weights(4, &w));
+    REQUIRE_EQ(w.size(), (size_t)4);
+    CHECK_EQ(w[1], 0.5);
+
+    /* Reject invalid counts, non-positive/non-finite/oversized values, bad/trailing separators. */
+    const char* bad[] = {
+        "1,2,3", "1,0,1,1", "1,-1,1,1", "1,nan,1,1", "1,inf,1,1",
+        "1,1e7,1,1", "1;2;3;4", "1,2,3,4,", "1:2:3:4:", "1:2:",
+    };
+    for (const char* s : bad) {
+        env.set(s);
+        CHECK(!NemoChonkMoe::parse_width_weights(4, &w));
+    }
+    env.set("1");
+    CHECK(!NemoChonkMoe::parse_width_weights(1, &w));
+
+    /* Largest-remainder tile distribution invariants. */
+    const int64_t unit = 512;
+    const int world = 4;
+    struct Case { int64_t expert_ff; const char* weights; };
+    const Case cases[] = {
+        { 4096, "1,0.5,1,1" },
+        { 2560, "1,100,1,1" },
+    };
+    for (const Case& tc : cases) {
+        env.set(tc.weights);
+        NemoChonkFfnShape sh{};
+        sh.expert_ff = tc.expert_ff;
+        std::vector<int64_t> lo((size_t)world), hi((size_t)world);
+        for (int r = 0; r < world; ++r) {
+            Geom g = nc_geom(world, r);
+            NemoChonkMoe::Config c{};
+            c.width_split = true;
+            MoeQ::Config mc{};
+            CHECK_EQ(NemoChonkMoe::configure_width_split(g, sh, unit, &c, &mc), RAD_OK);
+            CHECK_EQ(c.ff_lo[0], c.ff_lo[1]);
+            CHECK_EQ(c.ff_hi[0], c.ff_hi[1]);
+            CHECK_EQ(mc.ff_lo[0], c.ff_lo[0]);
+            CHECK_EQ(mc.ff_hi[0], c.ff_hi[0]);
+            CHECK_EQ(mc.ff_lo[1], c.ff_lo[1]);
+            CHECK_EQ(mc.ff_hi[1], c.ff_hi[1]);
+            const int64_t width = c.ff_hi[0] - c.ff_lo[0];
+            CHECK(width >= unit);
+            CHECK_EQ(width % unit, (int64_t)0);
+            lo[(size_t)r] = c.ff_lo[0];
+            hi[(size_t)r] = c.ff_hi[0];
+
+            /* Determinism: second call produces the same slice. */
+            NemoChonkMoe::Config c2{};
+            c2.width_split = true;
+            CHECK_EQ(NemoChonkMoe::configure_width_split(g, sh, unit, &c2), RAD_OK);
+            CHECK_EQ(c2.ff_lo[0], c.ff_lo[0]);
+            CHECK_EQ(c2.ff_hi[0], c.ff_hi[0]);
+        }
+        CHECK_EQ(lo[0], (int64_t)0);
+        int64_t tiles = 0;
+        for (int r = 0; r < world; ++r) {
+            if (r > 0) CHECK_EQ(lo[(size_t)r], hi[(size_t)r - 1]);
+            tiles += (hi[(size_t)r] - lo[(size_t)r]) / unit;
+        }
+        CHECK_EQ(hi[(size_t)world - 1], tc.expert_ff);
+        CHECK_EQ(tiles, tc.expert_ff / unit);
+    }
 }
 
 RAD_TEST_MAIN()

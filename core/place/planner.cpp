@@ -1481,6 +1481,10 @@ int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
     return RAD_OK;
 }
 
+static bool is_placeable_draft_expert(const MoveUnit& mu, int32_t trunk) {
+    return mu.expert >= 0 && mu.layer >= trunk && mu.tier != Tier::Mapped && !mu.host_forced;
+}
+
 /* --draft-expert-placement host: a draft head's routed experts (layers at meta.n_layers and above,
  * and only when the program declares a drafter) go to the pinned host pool before any strategy
  * runs. The card reads them in place at the DeviceZeroCopy site, as it reads a pooled expert, so
@@ -1499,12 +1503,13 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
         return RAD_OK;
     }
     const int32_t trunk = (int32_t)prog.meta.n_layers;
-    auto draft = [&](const MoveUnit& mu) {
-        return mu.expert >= 0 && mu.layer >= trunk && mu.tier != Tier::Mapped && !mu.host_forced;
-    };
     int64_t need = 0, n = 0, widest = 0;
     for (const MoveUnit& mu : p->units)
-        if (draft(mu)) { need += mu.slot_bytes; widest = std::max(widest, mu.slot_bytes); ++n; }
+        if (is_placeable_draft_expert(mu, trunk)) {
+            need += mu.slot_bytes;
+            widest = std::max(widest, mu.slot_bytes);
+            ++n;
+        }
     if (!n) {
         if (!in_.quiet)
             RAD_ERR("placement: --draft-expert-placement host: the draft head declares no routed "
@@ -1523,7 +1528,7 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
         return RAD_E_NOMEM;
     }
     for (MoveUnit& mu : p->units) {
-        if (!draft(mu)) continue;
+        if (!is_placeable_draft_expert(mu, trunk)) continue;
         p->host_budget -= mu.slot_bytes;
         p->draft_host_bytes += mu.slot_bytes;
         mu.tier = Tier::HostPinned;
@@ -1537,6 +1542,12 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
                  "pool, read in place (--draft-expert-placement host)", (long long)n,
                  humanb(need).c_str(), humanb(widest).c_str());
     return RAD_OK;
+}
+
+static void pin_resident(MoveUnit& mu) {
+    mu.pinned = true;
+    mu.movable = false;
+    mu.copy = false;
 }
 
 /* --expert-pin-top F: the hottest fraction of the routed experts, ranked by the profile the planner
@@ -1566,8 +1577,7 @@ void Planner::pin_hot(const Config& cfg, Plan* p) const {
         if (mu.expert < 0 || mu.tier == Tier::Mapped || mu.host_forced) continue;
         if (mu.profile_share <= threshold) continue;
         if (mu.tier != Tier::VRAM) { ++left; continue; }
-        mu.pinned = true;
-        mu.movable = false;
+        pin_resident(mu);
         ++pinned;
     }
     p->pinned_units = pinned;
@@ -1663,6 +1673,20 @@ int Planner::plan_cfg(const Config& cfg, Plan* out) {
     schedule_prefetch(out);
     /* After the strategy: it has put the hot set in VRAM, and pinning marks those resident. */
     pin_hot(cfg, out);
+    if (prog.drafter.kind != RAD_DRAFT_NONE && prog.meta.n_layers > 0 &&
+        cfg.draft_expert_placement != "host") {
+        const int32_t trunk = (int32_t)prog.meta.n_layers;
+        int64_t dp = 0;
+        for (MoveUnit& mu : out->units) {
+            if (is_placeable_draft_expert(mu, trunk) && mu.tier == Tier::VRAM && !mu.pinned) {
+                pin_resident(mu);
+                ++dp;
+            }
+        }
+        if (dp > 0) {
+            RAD_INFO("placement: pinned %lld VRAM-resident drafter experts", (long long)dp);
+        }
+    }
     finish(prog, out);
     return mrc < 0 ? mrc : (hrc < 0 ? hrc : rc);
 }

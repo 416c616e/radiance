@@ -2675,6 +2675,91 @@ extern "C" int r2d_rad_ar_hc_write_3rank(const RadArgs* a, RadStream s) {
  *
  * Block count follows the plain one-shot's rule (nb_for over the whole message under nb_cap);
  * words, flags and slot match the one-shot's, so the two can share an instance. */
+extern "C" void r2d_ar_wres_write_4rank_coded(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long u, long u2, long wl, long rl, long s_buf,
+    long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
+    double mf, long rank, long stream, long nblocks, long nthreads,
+    long drain, long acq, long pub, long gate, long gate_ctr,
+    const int* shard_weights, long chain, long host_bcast);
+
+extern "C" int r2d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor* u  = r2d_opt(a, 0);
+    const RadTensor* u2 = r2d_opt(a, 1);
+    const RadTensor* wl = r2d_opt(a, 2);
+    const RadTensor* rl = r2d_opt(a, 3);
+    const RadTensor* st = r2d_opt(a, 4);
+    if (!u || !wl || !rl || !st || !u->data || !wl->data || !rl->data || !st->data)
+        return RAD_E_INVAL;
+    if (u2 && !u2->data) u2 = nullptr;
+    if (u->dtype != RAD_BF16 || st->dtype != RAD_BF16 || (u2 && u2->dtype != RAD_BF16))
+        return RAD_E_DTYPE;
+    if ((wl->dtype != RAD_F32 && wl->dtype != RAD_BF16) ||
+        (rl->dtype != RAD_F32 && rl->dtype != RAD_BF16))
+        return RAD_E_DTYPE;
+    const long long n = r2d_geti_or(a, "n", 0), ns = r2d_geti_or(a, "streams", 0);
+    const double mf = r2d_getf(a, "max_forget", -1.0);
+    if (n <= 0 || (n & 63) || ns < 1 || ns > 8 || !(mf >= 0.0 && mf <= 1.0)) return RAD_E_SHAPE;
+    if (r2d_numel(wl) < ns || r2d_numel(rl) < ns) return RAD_E_SHAPE;
+    const long wst = wl->rank >= 1 && wl->stride[wl->rank - 1] > 0 ? (long)wl->stride[wl->rank - 1] : 1;
+    const long rst = rl->rank >= 1 && rl->stride[rl->rank - 1] > 0 ? (long)rl->stride[rl->rank - 1] : 1;
+    long long M = 0, urows = 0, u2rows = 0;
+    const long long sld = r2d_rows_pitch(st, ns * n, &M);
+    const long long uld = r2d_rows_pitch(u, n, &urows);
+    const long long u2ld = u2 ? r2d_rows_pitch(u2, n, &u2rows) : n;
+    if (sld < 0 || uld < 0 || u2ld < 0) return RAD_E_STRIDE;
+    if (M <= 0 || urows < M || (u2 && u2rows < M)) return RAD_E_SHAPE;
+    if (uld != n || u2ld != n || (sld & 7)) return RAD_E_STRIDE;
+    if (((uintptr_t)u->data & 15u) || ((uintptr_t)st->data & 15u) ||
+        (u2 && ((uintptr_t)u2->data & 15u)))
+        return RAD_E_ALIGN;
+    const long wcap = in->max_numel;
+    if (wcap <= 0) return RAD_E_SHAPE;
+    long rows_w = M;
+    if (M * n > wcap) {
+        rows_w = wcap / n;
+        if (rows_w < 1) return RAD_E_SHAPE;
+    }
+    R2dArCfg cfgv;
+    r2d_cfg_ar(a, &cfgv);
+    const long chain = (long)r2d_geti_or(a, "chain", 0);
+    int nb = cfgv.nblocks > 0 ? cfgv.nblocks : 32;
+    if (nb > in->max_blocks) nb = in->max_blocks;
+    if (nb < 1) nb = 1;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    for (long r0 = 0; r0 < M; r0 += rows_w) {
+        const long mm = (M - r0 < rows_w) ? (M - r0) : rows_w;
+        const long ew = (r0 + mm < M) ? 0L : early;
+        const int* sw = (in->shard_weighted && mm * n >= in->weights_min &&
+                         r2d_ar_twoshot_coded_ok(mm * n, 0, in->world, in->slot16, in->shard_w))
+                            ? in->shard_w : nullptr;
+        R2D_TRY("ar_wres_write_4rank",
+            r2d_ar_wres_write_4rank_coded(
+                in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                r2d_addr(u) + r0 * n * 2,
+                u2 ? r2d_addr(u2) + r0 * n * 2 : 0L,
+                r2d_addr(wl), r2d_addr(rl),
+                r2d_addr(st) + r0 * sld * 2,
+                mm, (long)n, (long)ns, (long)sld,
+                wl->dtype == RAD_BF16 ? 1L : 0L, wst,
+                rl->dtype == RAD_BF16 ? 1L : 0L, rst,
+                mf, in->rank, (long)(uintptr_t)s, nb, 256L,
+                cfgv.drain, cfgv.acq, cfgv.pub, ew,
+                ew ? in->gate_ctr : 0L, sw, chain, in->host ? 1L : 0L));
+        if (ew) return RAD_LINK_ENDED;
+    }
+    return RAD_OK;
+}
+
 extern "C" int r2d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;

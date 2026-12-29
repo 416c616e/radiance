@@ -185,7 +185,7 @@ struct ArInst {
     int       dev = -1;       /* HIP device ordinal owning my_scratch/locpack/my_stage */
     int       parked = 0;     /* 1 while my_scratch/locpack/my_stage are freed by ar_park */
     long      scratch_bytes = 0; /* VRAM bytes of my_scratch (0 when host-backed) */
-    long      locpack_bytes = 0; /* VRAM bytes of locpack (0 for fp32) */
+    long      locpack_bytes = 0; /* VRAM bytes of locpack (0 for fp32 or world != 2) */
     long      stage_bytes = 0;   /* VRAM bytes of my_stage (2-rank host-mailbox only) */
 #endif
     long my_scratch = 0, my_flags = 0, my_seq = 0, locpack = 0;
@@ -652,7 +652,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     const int  nslots     = (world == 2) ? 2 : 2 * world;
     const long flag_words = (long)maxb * ((world == 2) ? 1 : world);
     const long sc_bytes   = host ? 0L : (long)nslots * in->slot_bytes;
-    const long lp_bytes   = in->dtype != 2
+    const long lp_bytes   = (in->dtype != 2 && world == 2)
                                 ? in->slot_bytes / 2 + in->slot_bytes / kLocpackScaleDiv + 4096
                                 : 0L;
 #if RAD_AR_EXTENDED
@@ -721,7 +721,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * it, laid out from half the slot; a row padded to whole 512-element chunks
      * (ar_rmsnorm_quant_fp8) adds up to 7 groups' scales a row, so the scales get a sixteenth
      * (enough for any row of 512 or more) plus a page. ar_rmsnorm_quant checks the fit. */
-    if (in->dtype != 2) {
+    if (lp_bytes > 0) {
         RAD_AR_TRY("ar_ipc_alloc(locpack)",
             lp = RAD_AR_FN(ar_ipc_alloc)(lp_bytes, 0, nullptr, nullptr);
             in->locpack = lp);

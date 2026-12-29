@@ -125,6 +125,15 @@ struct SchedReq {
     /* Prompt lookup's record on this text for the verify gate (lookup.h): it describes the text,
      * so preemption keeps it; a new request starts it over. */
     LookupSeq  look;
+    /* The draft head's record on this text for the hybrid (Scheduler::hybrid_prefers_lookup):
+     * hs[j] = P(the head's first j + 1 drafts all come true), moving like the lookup's, from
+     * the head's own verifies and kept non-increasing in j; n = 0 until the first. Under every
+     * drafting depth policy. */
+    struct HybridHead {
+        float    hs[RAD_SCHED_MAX_SPEC] = {};
+        uint16_t n = 0;
+        int32_t  last = 0;    /* drafts in the head's last verified proposal */
+    } hyb_head;
 
     int32_t  sched_tokens = 0;   /* tokens given to this request in the current step */
     int32_t  entry = -1;         /* its index in the current StepPlan, or -1 */
@@ -922,20 +931,32 @@ private:
     int lookup_into(SchedReq& s, int depth, int32_t* out, int* match, int match_cap) const;
 
     /* The hybrid (--draft-hybrid): beside a draft head, a sequence whose prompt lookup matches at
-     * least hybrid_match_ tokens back verifies the lookup's proposal instead of the head's. A long
-     * match is a copy (an edit re-emitting a region, a quoted block, a repeated structure), where
-     * the lookup's drafts come true far more often than a head's, and cost no head pass. The head
-     * still drafts every sequence; its proposal is the one replaced. The lookup needs the
-     * sequence's text up to the anchor, which the host has only after the commit, so a step issued
-     * ahead (which verifies the card's proposals before the commit) is not issued while a running
-     * sequence's last match was long: that step is planned by step() instead, after the commit,
-     * where the lookup and the head's proposal are both known. hybrid_match_ is
+     * least hybrid_match_ tokens back verifies the lookup's proposal instead of the head's, when
+     * the lookup expects more accepted tokens (hybrid_prefers_lookup: the sequence's lookup record,
+     * lookup.h, against its record of the head, SchedReq::hyb_head). A long match is often a copy
+     * (an edit re-emitting a region, a quoted block, a repeated structure), but a strong head copies
+     * too: on Gemma 4's MTP head, copying a C++ file back, the head's drafts came true 97% of the
+     * time and a long match's 46%. The head still drafts every sequence; its proposal is the one
+     * replaced. The lookup needs the sequence's text up to the anchor, which the host has only
+     * after the commit, so a step issued ahead (which verifies the card's proposals before the
+     * commit) is not issued while a running sequence's last match was long and the lookup could
+     * beat its head (at the width of the head's last verified proposal): that step is planned by step() instead, after the commit, where the lookup
+     * and the head's proposal are both known. hybrid_match_ is
      * --draft-hybrid-match, LookupGate's kLongMatch by default. A lookup proposal is the whole window (next_depth()), not the head's
-     * estimate of the sequence, and stays out of that estimate (commit). Off (the default), none
-     * of this runs: hybrid_on() is false at both sites. */
+     * estimate of the sequence, and stays out of that estimate (commit). The comparison counts
+     * expected accepted tokens only, not verify rows: the lookup's window and the head's chain
+     * are both at most next_depth(), and both are compared as verified, a chain cut to the
+     * verify_rows_ - 1 drafts the program serves. Off, none of this runs: hybrid_on() is false at both
+     * sites. */
     bool    hybrid_ = false;
     int     hybrid_match_ = LookupGate::kLongMatch;
     int64_t hybrid_lookup_ = 0, hybrid_head_ = 0, hybrid_unahead_ = 0;
+    /* Scored long proposals a sequence's lookup record needs before a match the step in flight
+     * might create holds issue-ahead (step_next): with fewer, its expectation is mostly the prior. */
+    static constexpr int kHybridMinRecord = 2;
+    double  head_expect(const SchedReq& s, int n_head) const;
+    void    hybrid_head_observe(SchedReq& s, int drafted, int accepted) const;
+    bool    hybrid_prefers_lookup(SchedReq& s, int k, int n_head) const;
     bool    hybrid_on() const { return hybrid_ && draft_head_ && debug_oracle_.empty(); }
     /* The deployment declares a draft head (serial or block) that drafts chains. Not a tree head:
      * a tree is verified only on a step issued ahead (Engine::step_loop), and the hybrid plans the

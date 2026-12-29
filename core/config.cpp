@@ -1252,7 +1252,8 @@ const std::vector<ConfigOpt>& config_opts() {
                 "on (default) | off -- beside a chain draft head (serial or\n"
                 "block, not a tree), a sequence whose prompt lookup matches at\n"
                 "least --draft-hybrid-match tokens back verifies the lookup's\n"
-                "proposal instead of the head's, and its next step is planned\n"
+                "proposal instead of the head's when, on that sequence's record,\n"
+                "it expects more accepted tokens; its next step is then planned\n"
                 "after the commit. The output is the same",
                 &Config::draft_hybrid, "on", "off", "on or off"),
         opt_int("--draft-hybrid-match", "N",

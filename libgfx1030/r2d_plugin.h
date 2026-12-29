@@ -638,6 +638,7 @@ int  r2d_rad_ar_hc_write(const RadArgs*, RadStream);
 int  r2d_rad_ar_hc_wide_init(const RadParam*, int, int rank, int world, void** out);
 int  r2d_rad_ar_hc_write_3rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_hc_write_4rank(const RadArgs*, RadStream);
+int  r2d_rad_ar_wres_write_4rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_gather_hc_write(const RadArgs*, RadStream);
 int64_t r2d_rad_ar_gather_hc_write_scratch(const RadArgs*);
 /* ar_gather_hc_write at three and four ranks, exact wire only, on an instance from the same init. */
@@ -1209,6 +1210,32 @@ int     r2d_shape_mla_expand_gate_had_quant_i8g(const RadParam*, int, int, RadOp
 int     r2d_shape_mla_kv_split            (const RadParam*, int, int, RadOpdDesc*);
 int     r2d_shape_mla_project_kv          (const RadParam*, int, int, RadOpdDesc*);
 int     r2d_shape_rmsnorm_ihc_junction    (const RadParam*, int, int, RadOpdDesc*);
+
+
+/* mistrallarge5 / NemoChonk-Flash kernels */
+int     r2d_rad_relu2_clamped                (const RadArgs*, RadStream);
+int     r2d_rad_relu2_clamped_quant_fp8      (const RadArgs*, RadStream);
+int     r2d_rad_relu2_clamped_had_quant_i8g  (const RadArgs*, RadStream);
+int     r2d_rad_wres_read                    (const RadArgs*, RadStream);
+int     r2d_rad_wres_write                   (const RadArgs*, RadStream);
+int     r2d_rad_wres_read_had_quant_i8g      (const RadArgs*, RadStream);
+int     r2d_rad_wres_read_had_quant_i8g_dual (const RadArgs*, RadStream);
+int     r2d_rad_gdp_gate_norm_had_quant_i8g  (const RadArgs*, RadStream);
+int     r2d_rad_dsa_quant_pow2               (const RadArgs*, RadStream);
+int     r2d_rad_kv_store_fp8ds               (const RadArgs*, RadStream);
+int     r2d_rad_kv_store_streamed_fp8ds      (const RadArgs*, RadStream);
+int     r2d_rad_gdp_update                   (const RadArgs*, RadStream);
+int     r2d_rad_gdp_chunk                    (const RadArgs*, RadStream);
+int64_t r2d_rad_gdp_chunk_scratch            (const RadArgs*);
+int     r2d_rad_mqa_attn_sparse_h256         (const RadArgs*, RadStream);
+int64_t r2d_rad_mqa_attn_sparse_h256_scratch (const RadArgs*);
+int     r2d_shape_wres_read                  (const RadParam*, int, int, RadOpdDesc*);
+int     r2d_shape_wres_write                 (const RadParam*, int, int, RadOpdDesc*);
+int     r2d_shape_relu2_clamped_quant_fp8    (const RadParam*, int, int, RadOpdDesc*);
+int     r2d_shape_relu2_clamped_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int     r2d_shape_wres_read_had_quant_i8g    (const RadParam*, int, int, RadOpdDesc*);
+int     r2d_shape_wres_read_had_quant_i8g_dual(const RadParam*, int, int, RadOpdDesc*);
+int     r2d_shape_gdp_gate_norm_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
 
 }  /* extern "C" */
 
