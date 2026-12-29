@@ -1838,6 +1838,33 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return (i == 0 ? a8 : (a8 && !down_codebook_fp8)) ? kMoeFmts[f].served8
                                                           : kMoeFmts[f].served;
     };
+    /* The gather rounds the routed sum to BF16 before adding the rounded shared product.
+     * At TP1 a unity gate therefore preserves HYV3's FP32 combine exactly. TP>1 must first
+     * reduce each arm independently, and cannot combine them inside the local gather. */
+    const bool separate_fp32_combine = shared && c.shared_fp32_combine &&
+                                       (g.world > 1 || !c.shared_ungated);
+    /* Declare op_scatter_strip ahead of the routed and protected GEMMs so w.inv_strip's
+     * planned lifetime covers op_gu, gq_exp, op_pgu, gq_prot, op_dn and op_pdn; pass() and
+     * pass_routed_split() run it before all of them, and declaring it after op_pdn lets the
+     * arena packer alias w.inv_strip onto blk.%d.moe_prot_gu / moe_prot_ff on the first layer
+     * that touches it (e.g. TP8 rank 7). */
+    const bool want_strip_dn =
+        w.edn_strip && w.inv_strip && !separate_fp32_combine &&
+        !c.cyclic6 && !c.calib && ncls == 4 && cohorts.size() == 1 &&
+        !src.experts_down_bias && g.n_embd == kDnStrips * kDnStripW &&
+        rad_op_declared(b, "moe_scatter_inv") && rad_op_declared(b, "moe_gather_inv_strip") &&
+        edtype_of(cohorts[0], 1) && !std::strcmp(edtype_of(cohorts[0], 1), "w4nl64a8i8h");
+    const bool want_inv_prot =
+        !want_strip_dn && !prot.empty() && w.inv_strip && !separate_fp32_combine &&
+        !c.cyclic6 && !c.calib &&
+        rad_op_declared(b, "moe_scatter_inv") && rad_op_declared(b, "moe_gather_inv");
+    if (want_strip_dn || want_inv_prot) {
+        const RadParam ps_st[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("n_expert", c.n_expert),
+                                   RAD_INT("top_k", c.top_k), RAD_INT("expert_base", c.expert_base),
+                                   RAD_STR("protect", prot_list) };
+        op_scatter_strip = rw(b, rad_decl_op(b, "moe_scatter_inv", ps_st, 4 + n_prot, RAD_NOWEIGHTS),
+                              {w.ids}, {w.sorted, w.eoff, w.ecnt, w.inv_strip});
+    }
     /* Only plain rotated int8 (fmt == 10) for BOTH gate_up and down is served by the CPU tail;
      * IQR trellis (fmt == 11) also uses served8 = "i8a8h" and must never bind to CPU tail.
      * The decision is per cohort, not per exemplar: a family (fam_i8) lets one cohort stand for
@@ -2251,7 +2278,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
             const int64_t g_per_tok = c.top_k * (fc_max / 128);
             const int64_t m_ctr = g_per_tok > 0 ? (4096 / g_per_tok) : 0;
-            int64_t m_hi = (ncls == 2 && co.len >= 256) ? (c.rows < 8 ? c.rows : 8) : 1;
+            /* EP/whole-expert sharding (c.n_expert < c.n_expert_all) preserves global per-expert
+             * slot density, so gate M<=8 on c.n_expert_all rather than rank-local co.len. */
+            int64_t m_hi = (ncls == 2 && c.n_expert_all >= 256) ? (c.rows < 8 ? c.rows : 8) : 1;
             if (m_hi > m_ctr) m_hi = m_ctr;
             if (m_hi >= 1) {
                 const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
@@ -2372,35 +2401,31 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         co.op[1] = rw(b, h, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff}, {w.edn});
     }
     op_dn = cohorts.empty() ? 0 : cohorts[0].op[1];
-    if (w.edn_strip && w.inv_strip && !c.cyclic6 && ncls == 4 && cohorts.size() == 1 &&
-        !src.experts_down_bias && !c.calib &&
-        g.n_embd == kDnStrips * kDnStripW && rad_op_declared(b, "moe_gather_inv_strip")) {
+    if (want_strip_dn && op_scatter_strip) {
         const Cohort& co = cohorts[0];
         const char* const dn_dt = edtype_of(co, 1);
-        if (dn_dt && !std::strcmp(dn_dt, "w4nl64a8i8h")) {
-            const std::vector<rad_weight> tab = tables(co, w_dn, w_dns);
-            bool all_ok = true;
-            for (int s = 0; s < kDnStrips && all_ok; ++s) {
-                RadParam p4s[18] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
-                                     RAD_INT("K", wq[0]), RAD_INT("n_expert", co.len),
-                                     RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
-                                     RAD_STR("a_order", "sorted"), RAD_STR("dtype", dn_dt),
-                                     RAD_INT("N_1", g.n_embd), RAD_INT("K_1", wq[1]),
-                                     RAD_INT("N_2", g.n_embd), RAD_INT("K_2", wq[2]),
-                                     RAD_INT("N_3", g.n_embd), RAD_INT("K_3", wq[3]),
-                                     RAD_INT("parts", 1), RAD_INT("a_group", dn_g),
-                                     RAD_INT("col_off", s * kDnStripW),
-                                     RAD_INT("col_n", kDnStripW) };
-                std::vector<RadParam> ps(p4s, p4s + 18);
-                if (rad_deterministic_on()) ps.push_back(RAD_INT("dot_wide", 1));
-                rad_op hd = rad_decl_op_optional(b, "moe_gemm_q_mod4", ps.data(), (int)ps.size(),
-                                                 tab.data(), (int)tab.size());
-                if (hd) op_dn_strip[s] = rw(b, hd, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff},
-                                            {w.edn_strip});
-                all_ok = (op_dn_strip[s] != 0);
-            }
-            dn_strip_ok = all_ok;
+        const std::vector<rad_weight> tab = tables(co, w_dn, w_dns);
+        bool all_ok = true;
+        for (int s = 0; s < kDnStrips && all_ok; ++s) {
+            RadParam p4s[18] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
+                                 RAD_INT("K", wq[0]), RAD_INT("n_expert", co.len),
+                                 RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
+                                 RAD_STR("a_order", "sorted"), RAD_STR("dtype", dn_dt),
+                                 RAD_INT("N_1", g.n_embd), RAD_INT("K_1", wq[1]),
+                                 RAD_INT("N_2", g.n_embd), RAD_INT("K_2", wq[2]),
+                                 RAD_INT("N_3", g.n_embd), RAD_INT("K_3", wq[3]),
+                                 RAD_INT("parts", 1), RAD_INT("a_group", dn_g),
+                                 RAD_INT("col_off", s * kDnStripW),
+                                 RAD_INT("col_n", kDnStripW) };
+            std::vector<RadParam> ps(p4s, p4s + 18);
+            if (rad_deterministic_on()) ps.push_back(RAD_INT("dot_wide", 1));
+            rad_op hd = rad_decl_op_optional(b, "moe_gemm_q_mod4", ps.data(), (int)ps.size(),
+                                             tab.data(), (int)tab.size());
+            if (hd) op_dn_strip[s] = rw(b, hd, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff},
+                                        {w.edn_strip});
+            all_ok = (op_dn_strip[s] != 0);
         }
+        dn_strip_ok = all_ok;
     }
     /* ---- The protected experts' own GEMM pair. Their weights belong to the layer group, not to
      * expert slots: each container expert unit has a fixed size and these are four times larger, so
@@ -2595,11 +2620,6 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
 
-    /* The gather rounds the routed sum to BF16 before adding the rounded shared product.
-     * At TP1 a unity gate therefore preserves HYV3's FP32 combine exactly. TP>1 must first
-     * reduce each arm independently, and cannot combine them inside the local gather. */
-    const bool separate_fp32_combine = shared && c.shared_fp32_combine &&
-                                       (g.world > 1 || !c.shared_ungated);
     gfold = shared && !separate_fp32_combine;
     for (int form = scatter_inv ? 0 : 1; form < 2 && !op_gather; ++form) {
         rad_buf grd[5] = { w.edn, w.ew, form ? w.sorted : w.inv, w.sout, w.sgate };
@@ -2634,14 +2654,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
 
-    if (dn_strip_ok && !separate_fp32_combine &&
-        rad_op_declared(b, "moe_scatter_inv") && rad_op_declared(b, "moe_gather_inv_strip")) {
-        const RadParam ps_st[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("n_expert", c.n_expert),
-                                   RAD_INT("top_k", c.top_k), RAD_INT("expert_base", c.expert_base),
-                                   RAD_STR("protect", prot_list) };
-        op_scatter_strip = rw(b, rad_decl_op(b, "moe_scatter_inv", ps_st, 4 + n_prot, RAD_NOWEIGHTS),
-                              {w.ids}, {w.sorted, w.eoff, w.ecnt, w.inv_strip});
-        bool all_ok = (op_scatter_strip != 0);
+    if (dn_strip_ok && op_scatter_strip && !separate_fp32_combine &&
+        rad_op_declared(b, "moe_gather_inv_strip")) {
+        bool all_ok = true;
         for (int s = 0; s < kDnStrips && all_ok; ++s) {
             rad_buf grd_s[5] = { w.edn_strip, w.ew, w.inv_strip, w.sout, w.sgate };
             rad_buf gwr_s[1] = { w.h.x };
@@ -2672,27 +2687,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
         }
         dn_strip_ok = all_ok;
-    } else if (!prot.empty() && w.inv_strip && !separate_fp32_combine &&
-               !c.cyclic6 && !c.calib &&
-               rad_op_declared(b, "moe_scatter_inv") && rad_op_declared(b, "moe_gather_inv")) {
+    } else if (!prot.empty() && op_scatter_strip && !separate_fp32_combine &&
+               !c.cyclic6 && !c.calib && rad_op_declared(b, "moe_gather_inv")) {
         dn_strip_ok = false;
-        const RadParam ps_st[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("n_expert", c.n_expert),
-                                   RAD_INT("top_k", c.top_k), RAD_INT("expert_base", c.expert_base),
-                                   RAD_STR("protect", prot_list) };
-        op_scatter_strip = rw(b, rad_decl_op(b, "moe_scatter_inv", ps_st, 4 + n_prot, RAD_NOWEIGHTS),
-                              {w.ids}, {w.sorted, w.eoff, w.ecnt, w.inv_strip});
-        if (op_scatter_strip) {
-            rad_buf grd_f[5] = { w.edn, w.ew, w.inv_strip, w.sout, w.sgate };
-            rad_buf gwr_f[1] = { w.h.x };
-            op_gather_inv_full = RAD_OP(b, "moe_gather_inv",
-                                        RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
-                                                   RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
-                                                   RAD_STR("act", gfold && !c.shared_ungated ? "sigmoid" : "none")),
-                                        RAD_NOWEIGHTS);
-            if (op_gather_inv_full) {
-                rad_op_reads (b, op_gather_inv_full, grd_f, gfold ? 5 : 3);
-                rad_op_writes(b, op_gather_inv_full, gwr_f, 1);
-            }
+        rad_buf grd_f[5] = { w.edn, w.ew, w.inv_strip, w.sout, w.sgate };
+        rad_buf gwr_f[1] = { w.h.x };
+        op_gather_inv_full = RAD_OP(b, "moe_gather_inv",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                               RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
+                                               RAD_STR("act", gfold && !c.shared_ungated ? "sigmoid" : "none")),
+                                    RAD_NOWEIGHTS);
+        if (op_gather_inv_full) {
+            rad_op_reads (b, op_gather_inv_full, grd_f, gfold ? 5 : 3);
+            rad_op_writes(b, op_gather_inv_full, gwr_f, 1);
         }
     } else {
         dn_strip_ok = false;
