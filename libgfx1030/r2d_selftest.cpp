@@ -8621,8 +8621,9 @@ static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
     st_memcpy(d_as, has.data(), has.size() * 4, hipMemcpyHostToDevice);
     st_memcpy(d_so, sorted.data(), (size_t)Tr * 4, hipMemcpyHostToDevice);
     st_memcpy(d_of, off.data(), (size_t)(E + 1) * 4, hipMemcpyHostToDevice);
+    const uint16_t kPoisonBf16 = h_to_bf16(123.0f);
     {
-        std::vector<uint16_t> poison((size_t)(Tr * N), h_to_bf16(123.0f));
+        std::vector<uint16_t> poison((size_t)(Tr * N), kPoisonBf16);
         st_memcpy(d_y, poison.data(), poison.size() * 2, hipMemcpyHostToDevice);
     }
     auto launch = [&](const RadKernelInfo* k, std::vector<RadTensor> ts, std::vector<RadParam> ps) {
@@ -8701,12 +8702,15 @@ static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
     for (size_t i = 0; i < y.size(); ++i) r2 += (double)want[i] * want[i];
     const float rms = (float)std::sqrt(r2 / (double)std::max<size_t>(1, y.size()));
     int64_t bad = 0, first = -1;
-    const uint16_t poison_bf16 = h_to_bf16(123.0f);
+    int64_t tail_bad = 0, first_tail = -1;
     for (size_t i = 0; i < y.size(); ++i) {
         const float a = h_bf16(y[i]), b = want[i];
         const bool is_tail = (int64_t)(i / (size_t)N) >= off[(size_t)E];
         if (sh.skip_tail && is_tail) {
-            if (y[i] != poison_bf16) { if (first < 0) first = (int64_t)i; ++bad; }
+            if (y[i] != kPoisonBf16) {
+                if (first_tail < 0) first_tail = (int64_t)i;
+                ++tail_bad;
+            }
             continue;
         }
         e2 += (double)(a - b) * (a - b);
@@ -8716,12 +8720,26 @@ static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
         if (offv) { if (first < 0) first = (int64_t)i; ++bad; }
     }
     const double rel = std::sqrt(e2 / (r2 > 0 ? r2 : 1.0));
-    ok(nm, bad == 0, bad ? std::to_string(bad) + " of " + std::to_string(y.size()) +
-                               " outputs differ from the dense row's, first [" +
-                               std::to_string(first / N) + "][" + std::to_string(first % N) + "] " +
-                               std::to_string(h_bf16(y[(size_t)first])) + " vs " +
-                               std::to_string(want[(size_t)first]) + ", rms " + std::to_string(rms)
-                         : "the dense row's to a rounding, rel_l2 " + std::to_string(rel));
+    const std::string tail_msg = tail_bad > 0
+        ? std::to_string(tail_bad) + " skip_tail element(s) overwritten, first [" +
+              std::to_string(first_tail / N) + "][" + std::to_string(first_tail % N) + "] " +
+              std::to_string(h_bf16(y[(size_t)first_tail])) + " vs poison " +
+              std::to_string(h_bf16(kPoisonBf16))
+        : std::string();
+    std::string msg;
+    if (bad > 0) {
+        msg = std::to_string(bad) + " of " + std::to_string(y.size()) +
+              " outputs differ from the dense row's, first [" +
+              std::to_string(first / N) + "][" + std::to_string(first % N) + "] " +
+              std::to_string(h_bf16(y[(size_t)first])) + " vs " +
+              std::to_string(want[(size_t)first]) + ", rms " + std::to_string(rms);
+        if (!tail_msg.empty()) msg += "; " + tail_msg;
+    } else if (tail_bad > 0) {
+        msg = tail_msg;
+    } else {
+        msg = "the dense row's to a rounding, rel_l2 " + std::to_string(rel);
+    }
+    ok(nm, bad == 0 && tail_bad == 0, msg);
     dfree_all();
 }
 
