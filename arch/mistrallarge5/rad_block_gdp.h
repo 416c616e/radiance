@@ -73,6 +73,7 @@
 #define RAD_BLOCK_GDP_H
 
 #include <arch/rad_linear.h>
+#include "rad_gdp_anchor.h"
 
 #include <cmath>
 #include <cstdio>
@@ -80,14 +81,6 @@
 
 namespace rad {
 namespace arch {
-
-/* Records a GDP anchor head holds (matching libref rec_len / rec_tmax): each record takes
- * `1 + householder * (head_k + head_v + 1)` f32 elements inside a `head_v * head_k` plane. */
-inline int64_t rad_gdp_anchor_tmax(int64_t head_k, int64_t head_v, int64_t householder) {
-    if (head_k <= 0 || head_v <= 0 || householder <= 0) return 0;
-    const int64_t r = 1 + householder * (head_k + head_v + 1);
-    return (head_v * head_k) / r;
-}
 
 struct GdpQ {
     /* The release's geometry (params.json `gdp`, §1). Head counts are this rank's. */

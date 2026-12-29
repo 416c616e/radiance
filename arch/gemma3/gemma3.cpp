@@ -102,14 +102,14 @@ struct Gemma3Attn {
     CalibTap    tap_in{}, tap_o{};
     const bool* tap_live = nullptr;
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const ClassGeom& cgeo,
-                 rad_kvgroup group, const Wire& wire, double scale);
+                 rad_kvgroup group, const Wire& wire, double scale, G4ActPool* pool = nullptr);
     void step(RadCtx* c, const RadBatch* batch, bool entry_done = false, bool tail_fused = false,
               bool ar_fused = false) const;
     /* The branch's post-norm alone, for a caller fusing the add and the next norm after it. */
 };
 
 int Gemma3Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const ClassGeom& cgeo,
-                        rad_kvgroup group, const Wire& wire, double scale) {
+                        rad_kvgroup group, const Wire& wire, double scale, G4ActPool* pool) {
     g = geom; cls = cgeo; layer = l; kv = group; w = wire; attn_scale = scale;
     const int64_t qd = cls.q_dim(), kvd = cls.kv_dim();
     const char* pre = kLayers;
@@ -129,14 +129,17 @@ int Gemma3Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
 
     RAD_ARCH_TRY(ln_q.declare(b, nm, g, nm.f("blk.%d.attn_q", l),
                               { nm.ckpt("%s.%lld.self_attn.q_proj.weight", pre, (long long)l) },
-                              qd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.q));
+                              qd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.q, {},
+                              nullptr, pool));
     const G3Linear* qin = &ln_q;   /* k and v read q's int8 pair */
     RAD_ARCH_TRY(ln_k.declare(b, nm, g, nm.f("blk.%d.attn_k", l),
                               { nm.ckpt("%s.%lld.self_attn.k_proj.weight", pre, (long long)l) },
-                              kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.k, {}, qin));
+                              kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.k, {}, qin,
+                              pool));
     RAD_ARCH_TRY(ln_v.declare(b, nm, g, nm.f("blk.%d.attn_v", l),
                               { nm.ckpt("%s.%lld.self_attn.v_proj.weight", pre, (long long)l) },
-                              kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.v, {}, qin));
+                              kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.v, {}, qin,
+                              pool));
     RAD_ARCH_TRY(ln_o.declare(b, nm, g, nm.f("blk.%d.attn_o", l),
                               { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
                               g.n_embd, qd, RAD_SHARD_COL, grp_layer(l), w.attn, w.h));
@@ -288,12 +291,14 @@ struct Gemma3Mlp {
     CalibTap    tap_gu{}, tap_dn{};
     const bool* tap_live = nullptr;
 
-    int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire);
+    int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
+                 G4ActPool* pool = nullptr);
     void step(RadCtx* c, const RadBatch* batch, bool entry_done = false, bool tail_fused = false,
               bool ar_fused = false) const;
 };
 
-int Gemma3Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire) {
+int Gemma3Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
+                       G4ActPool* pool) {
     g = geom; layer = l; w = wire;
     const char* pre = kLayers;
 
@@ -308,7 +313,7 @@ int Gemma3Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
                                { nm.ckpt("%s.%lld.mlp.gate_proj.weight", pre, (long long)l),
                                  nm.ckpt("%s.%lld.mlp.up_proj.weight", pre, (long long)l) },
                                2 * g.n_ff, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.gu,
-                               { g.n_ff, g.n_ff }));
+                               { g.n_ff, g.n_ff }, nullptr, pool));
     RAD_ARCH_TRY(ln_down.declare(b, nm, g, nm.f("blk.%d.ffn_down", l),
                                  { nm.ckpt("%s.%lld.mlp.down_proj.weight", pre, (long long)l) },
                                  g.n_embd, g.n_ff, RAD_SHARD_COL, grp_layer(l), w.ffn, w.h));
@@ -514,7 +519,8 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
+    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
+        rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
 
     Model& m = g_model[rad_build_slot(ctx)];
@@ -640,6 +646,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const rad_buf proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
 
+    G4ActPool pool_embd{};
+    pool_embd.K = g.n_embd;
+
     m.layers.resize((size_t)g.n_layer);
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
@@ -647,8 +656,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const ClassGeom&  cgeo = lay.global ? m.cg : m.cs;
         const rad_kvgroup kg   = lay.global ? m.kv_g : m.kv_s;
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, kg));
-        RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, cgeo, kg, aw, attn_scale));
-        RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw));
+        RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, cgeo, kg, aw, attn_scale, &pool_embd));
+        RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, &pool_embd));
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
                                       proj_on, m.b_x, 1, 0, row_gates));
     }

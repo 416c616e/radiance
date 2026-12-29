@@ -347,7 +347,10 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
         if (w.x.g8 != RAD_SCALE_GROUP) return RAD_E_INVAL;
         wr[n_wr++] = w.x.q8; wr[n_wr++] = w.x.s8;
     } else {
-        if (c.quant)  { wr[n_wr++] = c.codes_i8 ? w.x.q8 : w.x.q; wr[n_wr++] = c.codes_i8 ? w.x.s8 : w.x.s; }
+        if (c.quant)  {
+            if (c.codes_i8 && w.x.g8 != RAD_SCALE_GROUP) return RAD_E_INVAL;
+            wr[n_wr++] = c.codes_i8 ? w.x.q8 : w.x.q; wr[n_wr++] = c.codes_i8 ? w.x.s8 : w.x.s;
+        }
         if (c.rotate) { wr[n_wr++] = w.rq;  wr[n_wr++] = w.rs; }
     }
 
@@ -1363,6 +1366,7 @@ struct HcProject {
                 return RAD_E_INVAL;
             }
         }
+        if (!is_glp && layer <= 0) return RAD_OK;
 
         const int64_t eff_ps = (!widened && cv->per_stream) ? 1 : 0;
         const int64_t per    = eff_ps ? hc_streams : 1;
