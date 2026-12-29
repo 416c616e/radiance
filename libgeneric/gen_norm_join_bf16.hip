@@ -1,5 +1,6 @@
 /* gen_norm_join_bf16.hip -- Gemma 4's sandwich-norm joins, hardware-neutral across gfx9/11/12. */
 #include "gen_common.h"
+#include "gen_chain.h"
 #include "gen_fwht.h"
 #include "gen_plugin.h"
 #include "gen_chain.h"
@@ -85,8 +86,9 @@ struct NormArgs {
     float eps;
 };
 
-template <int PER, int ROUTE>
+template <int PER, int ROUTE, class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void norm_add_norm_kernel(NormArgs A) {
+    if constexpr (CH::on) gen_chain_wait();
     __shared__ float lds[kWaves];
     __shared__ float gmax[ROUTE == 1 ? PER * kWaves : 1];
     __shared__ uint16_t erow[ROUTE == 2 ? PER * kThreads : 1];
@@ -170,10 +172,12 @@ __global__ __launch_bounds__(kThreads) void norm_add_norm_kernel(NormArgs A) {
             if ((tid & 127) == 0) sr[i >> 7] = sc;
         }
     }
+    if constexpr (CH::on) gen_chain_done();
 }
 
-template <int PER, bool NEXT>
+template <int PER, bool NEXT, class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void join_add_scale_kernel(NormArgs A) {
+    if constexpr (CH::on) gen_chain_wait();
     __shared__ float lds[2 * kWaves];
     const int tid = (int)threadIdx.x, n = A.n;
     const long long m = (long long)blockIdx.x;
@@ -240,6 +244,7 @@ __global__ __launch_bounds__(kThreads) void join_add_scale_kernel(NormArgs A) {
             if (i < n) yr[i] = f2bf_j((rv[k] * sn) * wn[k]);
         }
     }
+    if constexpr (CH::on) gen_chain_done();
 }
 
 /* ---- Decode heights: the same kernels at 1024 threads a row, byte for byte.
@@ -545,9 +550,19 @@ int gen_rad_norm_add_norm_bf16(const RadArgs* a, RadStream stream) {
     P.y = (uint16_t*)Y->data;        P.y_ld = ly;
     P.w0 = (const float*)Wa->data;   P.w1 = (const float*)Wy->data;
     P.n = (int)n; P.eps = eps;
-    const bool chain = rad_args_geti_or(a, "chain", 0) != 0;   /* the row resolved chained */
-    JOIN_LAUNCH(norm_add_norm_kernel, norm_add_norm_deep, 0, M, n, chain, stream, P);
-    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(M);
+    int rc;
+    if (n <= (int64_t)kThreads * 12)
+        rc = GEN_EMIT(stream,
+                      (chain ? norm_add_norm_kernel<12, 0, r4dchain>
+                             : norm_add_norm_kernel<12, 0, GenUnchained>),
+                      dim3((unsigned)M), dim3(kThreads), 0, P);
+    else
+        rc = GEN_EMIT(stream,
+                      (chain ? norm_add_norm_kernel<kMaxPer, 0, r4dchain>
+                             : norm_add_norm_kernel<kMaxPer, 0, GenUnchained>),
+                      dim3((unsigned)M), dim3(kThreads), 0, P);
+    return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 }  /* extern "C" */
@@ -585,12 +600,30 @@ static int norm_add_norm_route(const RadArgs* a, RadStream stream, bool i8) {
     P.w2 = (const float*)Wr->data;   P.w3 = (const float*)We->data;
     P.mult = (float)rad_args_getf_or(a, "mult", 1.0);
     P.n = (int)n; P.eps = eps;
-    const bool chain = rad_args_geti_or(a, "chain", 0) != 0;   /* the row resolved chained */
-    if (i8)
-        JOIN_LAUNCH(norm_add_norm_kernel, norm_add_norm_deep, 2, M, n, chain, stream, P);
+    const bool narrow = n <= (int64_t)kThreads * 12;
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(M);
+    int rc;
+    if (narrow && i8)
+        rc = GEN_EMIT(stream,
+                      (chain ? norm_add_norm_kernel<12, 2, r4dchain>
+                             : norm_add_norm_kernel<12, 2, GenUnchained>),
+                      dim3((unsigned)M), dim3(kThreads), 0, P);
+    else if (narrow)
+        rc = GEN_EMIT(stream,
+                      (chain ? norm_add_norm_kernel<12, 1, r4dchain>
+                             : norm_add_norm_kernel<12, 1, GenUnchained>),
+                      dim3((unsigned)M), dim3(kThreads), 0, P);
+    else if (i8)
+        rc = GEN_EMIT(stream,
+                      (chain ? norm_add_norm_kernel<kMaxPer, 2, r4dchain>
+                             : norm_add_norm_kernel<kMaxPer, 2, GenUnchained>),
+                      dim3((unsigned)M), dim3(kThreads), 0, P);
     else
-        JOIN_LAUNCH(norm_add_norm_kernel, norm_add_norm_deep, 1, M, n, chain, stream, P);
-    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+        rc = GEN_EMIT(stream,
+                      (chain ? norm_add_norm_kernel<kMaxPer, 1, r4dchain>
+                             : norm_add_norm_kernel<kMaxPer, 1, GenUnchained>),
+                      dim3((unsigned)M), dim3(kThreads), 0, P);
+    return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 extern "C" {
@@ -633,12 +666,30 @@ int gen_rad_join_add_scale_bf16(const RadArgs* a, RadStream stream) {
     P.s = (const uint16_t*)Sc->data;
     if (Y) { P.w3 = (const float*)Wn->data; P.y = (uint16_t*)Y->data; P.y_ld = ly; }
     P.n = (int)n; P.eps = eps;
-    const bool chain = rad_args_geti_or(a, "chain", 0) != 0;   /* the row resolved chained */
-    if (Y)
-        JOIN_LAUNCH(join_add_scale_kernel, join_add_scale_deep, true, M, n, chain, stream, P);
+    const bool narrow = n <= (int64_t)kThreads * 12;
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(M);
+    int rc;
+    if (narrow && Y)
+        rc = GEN_EMIT(stream,
+                      (chain ? join_add_scale_kernel<12, true, r4dchain>
+                             : join_add_scale_kernel<12, true, GenUnchained>),
+                      dim3((unsigned)M), dim3(kThreads), 0, P);
+    else if (narrow)
+        rc = GEN_EMIT(stream,
+                      (chain ? join_add_scale_kernel<12, false, r4dchain>
+                             : join_add_scale_kernel<12, false, GenUnchained>),
+                      dim3((unsigned)M), dim3(kThreads), 0, P);
+    else if (Y)
+        rc = GEN_EMIT(stream,
+                      (chain ? join_add_scale_kernel<kMaxPer, true, r4dchain>
+                             : join_add_scale_kernel<kMaxPer, true, GenUnchained>),
+                      dim3((unsigned)M), dim3(kThreads), 0, P);
     else
-        JOIN_LAUNCH(join_add_scale_kernel, join_add_scale_deep, false, M, n, chain, stream, P);
-    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+        rc = GEN_EMIT(stream,
+                      (chain ? join_add_scale_kernel<kMaxPer, false, r4dchain>
+                             : join_add_scale_kernel<kMaxPer, false, GenUnchained>),
+                      dim3((unsigned)M), dim3(kThreads), 0, P);
+    return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 }  /* extern "C" */

@@ -450,16 +450,6 @@ TEST(absorbed_mla_shards_complete_heads_and_reads_one_latent_cache) {
     }
 }
 
-/* GLM's MLA from the TP split threshold: each rank runs its run of the step's rows with all 64
- * heads, through q_b, kv_b and o at full width, and an all_gather lays the runs out, instead of
- * its heads over every row and an all-reduce. Runs are ceil(T / world) rows, the last one short;
- * the gather sends whole runs into an output of world runs. Below the threshold, and at TP1, the
- * head form is unchanged, as it is unless the row form is opted into (the default). */
-/* From the split threshold each rank scores its run of the step's query rows (rows past the step
- * included, which score -inf) and selects for the rows of it that exist, against the bounds the
- * scorer rebased to the run's first row; two all_gathers join the runs' page tables and lengths
- * into planes that hold every run. The query side (projection, cast, quantiser, head gates) runs
- * on the run's rows that exist. Below the threshold the indexer stays replicated. */
 /* The engine's arena levels declare again at a smaller max_tok (RadBuildCtx::shape_probe) and
  * must get the real declare's graph: the same ops with the same fixed parameters, only ranged row
  * counts and buffer rows smaller. The 2.x fixture is head-form only: an IQ8R trunk refuses the
@@ -2242,21 +2232,6 @@ TEST(glm53_declares_its_latent_and_index_caches_replicated) {
     }
 }
 
-/* The tower is declared only with an encoder budget, last, its weights replicated in their own
- * groups past the 45 layers and the MTP layer's, its 2-D rotary the axial one at sixteen
- * frequencies an axis, gate and up joined gate first; one scatter over the trunk's embedding and
- * one over the draft head's. */
-/* What the tower does not serve is refused by name at declare, not computed as another model. */
-/* An encoder pass issues the tower and nothing else: the stem, two blocks, the post-norm, the
- * downsample's unfold and GEMM, and the merger, over two pictures of 8 x 8 patches. The rotary
- * reads the row and column planes, attention and the unfold the segment bounds. */
-/* A prefill chunk whose tokens 1..4 are a picture's rows: the trunk writes them over the lookup
- * before the embedding's all-reduce, and so does the draft head's history pass over its own
- * lookup; a text-only step on the same program issues no scatter. */
-/* A sizing declare with the tower is the real graph at fewer rows: the same ops with the same
- * fixed parameters (the attention's longest segment included), and nothing declared to the core. */
-RAD_TEST_MAIN()
-
 /* ==================================================================== the row rule */
 
 /* GlmTp::run_rows is the one rule the MLA's and the indexer's runs follow: ceil(T / world) for
@@ -2649,3 +2624,5 @@ TEST(glm5next_probe_guards_enc_merge_overflow) {
         CHECK_EQ(q.enc_merge, 0);
     }
 }
+
+RAD_TEST_MAIN()

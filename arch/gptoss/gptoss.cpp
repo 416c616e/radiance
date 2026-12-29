@@ -18,7 +18,6 @@
 #include <arch/rad_block_hc.h>
 #include "rad_abi_layout.h"
 
-#include <climits>
 #include <cstdio>
 #include <vector>
 
@@ -89,9 +88,10 @@ static int check_model(const RadModelMeta* meta, const Geom& g, Model& m) {
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
-        rad_build_slot(ctx) >= MAX_SLOTS)
+        rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
-    Model& m = g_model[rad_build_slot(ctx)];
+    static thread_local Model probe_model;
+    Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
     m = Model{};
     m.nm = Names(ctx->scope);
 
@@ -234,6 +234,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.lm_head = decl_w(b, nm.f("output.weight"),
                        weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
                        {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    if (!m.token || !m.final_norm || !m.lm_head) return RAD_E_INVAL;
+    if (g.world > 1 && g.n_vocab_all % g.world) {
+        RAD_ARCH_TRY(rad_weight_shard_span(b, m.token, g.vocab_off, g.vocab_off + g.n_vocab));
+        RAD_ARCH_TRY(rad_weight_shard_span(b, m.lm_head, g.vocab_off, g.vocab_off + g.n_vocab));
+    }
     m.embed = rw(b, RAD_OP(b, "embed_lookup",
                     RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
                                RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
@@ -315,17 +320,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int64_t l = 0; l + 1 < g.n_layer; ++l)
         m.layers[(size_t)l].moe.xp_next = &m.layers[(size_t)(l + 1)].moe;
 
-    m.final_rms = rw(b, RAD_OP(b, "rmsnorm",
-                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
-                                   RAD_F64("eps", g.eps), RAD_F64("wadd", 0.0),
-                                   RAD_STR("dtype", g.dtype)),
-                        RAD_WEIGHTS(m.final_norm)),
-                     {m.x}, {m.h.x});
     m.gather = rw(b, RAD_OP(b, "gather_rows",
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_embd),
                                 RAD_STR("dtype", g.dtype)),
                      RAD_NOWEIGHTS),
-                  {m.h.x}, {m.h_out});
+                  {m.x}, {m.h_out});
+    m.final_rms = rw(b, RAD_OP(b, "rmsnorm",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_embd),
+                                   RAD_F64("eps", g.eps), RAD_F64("wadd", 0.0),
+                                   RAD_STR("dtype", g.dtype)),
+                        RAD_WEIGHTS(m.final_norm)),
+                     {m.h_out}, {m.h_out});
     m.logits_op = rw(b, RAD_OP(b, "logits_gemm",
                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
                                    RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
@@ -360,11 +365,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
         layer.proj.step(c, batch, 0, batch->n_tok);
     }
 
-    RAD_ISSUE(c, m.final_rms, brows(m.x, batch->n_tok), RAD_W(m.final_norm),
-              brows(m.h.x, batch->n_tok));
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.gather, batch->n_out,
-                    brows(m.h.x, batch->n_tok), praw(batch->out_ids, RAD_I32, batch->n_out),
+                    brows(m.x, batch->n_tok), praw(batch->out_ids, RAD_I32, batch->n_out),
+                    brows(m.h_out, batch->n_out));
+        RAD_ISSUE_N(c, m.final_rms, batch->n_out,
+                    brows(m.h_out, batch->n_out), RAD_W(m.final_norm),
                     brows(m.h_out, batch->n_out));
         RAD_ISSUE_N(c, m.logits_op, batch->n_out,
                     brows(m.h_out, batch->n_out), RAD_W(m.lm_head),
@@ -376,6 +382,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->draft_depth = 0;
     out->control_vector_ok = 1;
+    out->shape_probe_ok = 1;
     return RAD_OK;
 }
 

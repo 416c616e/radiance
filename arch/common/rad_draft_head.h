@@ -26,14 +26,16 @@ namespace rad { namespace arch {
  * The codes' dtype alone does not say the head is servable: the caller checks the whole encoding
  * (DraftHeadQ2::low_bit_codes), records its decision, and declares the head's buffers only when
  * the low-bit head is used. Called once by the plugin, before anything of the head. */
-inline uint32_t mtp_draft_head_codes(RadBuilder* b, const char* head, const char* lm) {
+inline uint32_t mtp_draft_head_codes(RadBuilder* b, const char* head, const char* lm,
+                                     const char* tied = nullptr) {
     if (!head || !lm) return 0;
-    if (map_copy(b, head, lm) < 0) return 0;
+    if ((tied ? map_copy_alt(b, head, lm, tied) : map_copy(b, head, lm)) < 0) return 0;
     RadEncoding e{};
     return weight_enc(b, head, &e) && e.n_planes > 0 ? e.plane[0].dtype : 0;
 }
-inline bool mtp_draft_head_q2(RadBuilder* b, const char* head, const char* lm) {
-    return mtp_draft_head_codes(b, head, lm) == RAD_U2;
+inline bool mtp_draft_head_q2(RadBuilder* b, const char* head, const char* lm,
+                              const char* tied = nullptr) {
+    return mtp_draft_head_codes(b, head, lm, tied) == RAD_U2;
 }
 
 /* ================================================================== DraftTopK */
