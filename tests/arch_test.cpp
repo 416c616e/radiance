@@ -17276,6 +17276,72 @@ TEST(qwen4exp_flashnext_tp8_reserves_wgp_headroom_in_decode_prefetches) {
     check_world(8, 5120, 10, 16, 18);
 }
 
+TEST(qwen4exp_flashnext_tp8_unlocks_moe_iqr_gated_m8) {
+    RadModelMeta fn = qwen4exp_meta();
+    const RadEncoding tq = [] {
+        RadEncoding e{};
+        rad_enc_clear(&e);
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << 16, 1);
+        e.plane[t].block[0] = 128;
+        rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(e.transform, "fwht128");
+        return e;
+    }();
+    const RadEncoding r8 = fwht_enc(RAD_I8);
+
+    RadBuilder graph;
+    graph.kv_block = 4;
+    graph.encs = {
+        { "ffn_gate_up_exps", tq },
+        { "ffn_down_exps", tq },
+    };
+    add_q4_trunk_encs(graph, r8);
+
+    RadBuildCtx build = qwen4exp_ctx(0, 8, 64, 32, 11, 262144);
+    build.max_mixed_tok = 64;
+    build.tp_wire_lossy = 0;
+    build.kv_dtype = RAD_I8;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&graph, &fn, &build), RAD_OK);
+
+    const auto& gm = qwen4exp_fp8::g_model[rad_build_slot(&build)];
+    REQUIRE(!gm.layers.empty());
+    const auto& mlp = gm.layers[0].mlp;
+    CHECK_EQ(mlp.gu_gated_m1_rows, (int64_t)8);
+    const RecOp* gated = graph.op_of(mlp.op_gu_gated_m1);
+    REQUIRE(gated != nullptr);
+    CHECK_EQ(gated->op, std::string("moe_gemm_q_iqr_gated"));
+    bool saw_nexp = false, saw_m_range = false;
+    for (const RecParam& p : gated->p) {
+        if (p.key == "n_expert") {
+            CHECK_EQ(p.ival, (int64_t)64);
+            saw_nexp = true;
+        } else if (p.key == "M") {
+            CHECK_EQ(p.kind, (int)RAD_P_RANGE);
+            CHECK_EQ(p.ival, (long long)1);
+            CHECK_EQ(p.ihi, (long long)8);
+            saw_m_range = true;
+        }
+    }
+    CHECK(saw_nexp);
+    CHECK(saw_m_range);
+
+    const RecOp* dn = graph.op_of(mlp.op_dn);
+    REQUIRE(dn != nullptr);
+    CHECK_EQ(dn->op, std::string("moe_gemm_q"));
+    bool saw_no_zero_tail = false;
+    for (const RecParam& p : dn->p) {
+        if (p.key == "no_zero_tail") {
+            CHECK_EQ(p.ival, (int64_t)1);
+            saw_no_zero_tail = true;
+        }
+    }
+    CHECK(saw_no_zero_tail);
+}
+
 /* Where gated_had_quant_fp8 is not served, a four-bit routed down projection's input is made by
  * silu_mul into the bf16 plane and had_quant_act_fp8 from it, into the rotated codes the fused op
  * writes. */

@@ -2278,7 +2278,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
             const int64_t g_per_tok = c.top_k * (fc_max / 128);
             const int64_t m_ctr = g_per_tok > 0 ? (4096 / g_per_tok) : 0;
-            int64_t m_hi = (ncls == 2 && co.len >= 256) ? (c.rows < 8 ? c.rows : 8) : 1;
+            /* EP/whole-expert sharding (c.n_expert < c.n_expert_all) preserves global per-expert
+             * slot density, so gate M<=8 on c.n_expert_all rather than rank-local co.len. */
+            int64_t m_hi = (ncls == 2 && c.n_expert_all >= 256) ? (c.rows < 8 ? c.rows : 8) : 1;
             if (m_hi > m_ctr) m_hi = m_ctr;
             if (m_hi >= 1) {
                 const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);

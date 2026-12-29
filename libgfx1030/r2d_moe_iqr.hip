@@ -2131,7 +2131,9 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         g.gx = (uint32_t)T;
         g.dot_only = (T <= 16LL * top_k);
         g.low_t = (T <= 8LL * top_k);
-        g.m1_fast = (T <= top_k) || (n_expert >= 256 && T <= 8LL * top_k);
+        /* skip_tail is set only on EP-sharded ranks where live = off[n_expert] is sparse
+         * (~T / world) and moe_iqr_m1_kernel skips sr >= live immediately. */
+        g.m1_fast = (T <= top_k) || ((n_expert >= 256 || skip_tail) && T <= 8LL * top_k);
         /* The band's one launch has a chained form; the run map's two launches stay plain. */
         g.chain = r2d_geti_or(a, "chain", 0) != 0;
     } else {

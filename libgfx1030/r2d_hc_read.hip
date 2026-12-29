@@ -1575,19 +1575,7 @@ static inline bool hc_wcache_enabled() {
     return !(e && e[0] == '0');
 }
 
-static inline size_t hc_wcache_headroom_bytes() {
-    static const size_t bytes = []() -> size_t {
-        const char* e = std::getenv("RADIANCE_HC_W_CACHE_HEADROOM_MIB");
-        if (e && *e) {
-            char* end = nullptr;
-            unsigned long long mib = std::strtoull(e, &end, 10);
-            if (end && end != e && *end == '\0' && mib <= (1ull << 20))
-                return (size_t)mib << 20;
-        }
-        return 128ull << 20;
-    }();
-    return bytes;
-}
+constexpr size_t kHcWCacheHeadroomBytes = 128ull << 20;
 
 static std::atomic<uint64_t> g_hc_wcache_warned_mask{0};
 
@@ -4282,7 +4270,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                     const size_t o_wdn_s = woff; woff = up256(woff + (size_t)(HN >> 7) * lr * 4);
                     const size_t o_done  = woff; woff = up256(woff + 2 * sizeof(uint32_t));
                     const size_t alloc_bytes = woff;
-                    const size_t headroom = hc_wcache_headroom_bytes();
+                    const size_t headroom = kHcWCacheHeadroomBytes;
                     int cur_dev = 0;
                     if (hipGetDevice(&cur_dev) == hipSuccess) {
                         size_t free_b = 0, tot_b = 0;
