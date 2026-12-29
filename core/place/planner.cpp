@@ -1309,6 +1309,12 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
     return RAD_OK;
 }
 
+static void pin_resident(MoveUnit& mu) {
+    mu.pinned = true;
+    mu.movable = false;
+    mu.copy = false;
+}
+
 /* --expert-pin-top F: the hottest fraction of the routed experts, ranked by the profile the planner
  * was given (the container's, or --expert-profile's decode counts), stay resident. They are marked
  * unmovable, so the heat engine never demotes them and the decode-hot set never pays the host
@@ -1317,12 +1323,6 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
  * after the strategy, which has already put the hot set in VRAM; a hot unit the strategy had to
  * leave on the host stays there and is counted, since pinning it would need VRAM the card does
  * not have. */
-static void pin_resident(MoveUnit& mu) {
-    mu.pinned = true;
-    mu.movable = false;
-    mu.copy = false;
-}
-
 void Planner::pin_hot(const Config& cfg, Plan* p) const {
     if (cfg.expert_pin_top <= 0.0f) return;
     std::vector<float> shares;
