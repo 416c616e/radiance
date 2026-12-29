@@ -283,8 +283,12 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
         for (uint32_t j = 0; j < MAX_SLOTS; j += 2) {
             const bool lv0 = (j < top_k) && (si[j] >= 0);
             const bool lv1 = (j + 1 < top_k) && (si[j + 1] >= 0);
-            const uint4 y0 = lv0 ? ld(ye + (size_t)si[j] * ye_ld + c) : make_uint4(0, 0, 0, 0);
-            const uint4 y1 = lv1 ? ld(ye + (size_t)si[j + 1] * ye_ld + c) : make_uint4(0, 0, 0, 0);
+            const uint32_t r0 = lv0 ? (uint32_t)si[j] : 0u;
+            const uint32_t r1 = lv1 ? (uint32_t)si[j + 1] : 0u;
+            uint4 y0 = make_uint4(0, 0, 0, 0);
+            uint4 y1 = make_uint4(0, 0, 0, 0);
+            if (lv0) y0 = ld(ye + (size_t)r0 * ye_ld + c);
+            if (lv1) y1 = ld(ye + (size_t)r1 * ye_ld + c);
             if (lv0) {
                 const float wj = sw[j];
                 const uint32_t d[4] = { y0.x, y0.y, y0.z, y0.w };
@@ -314,8 +318,9 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
             lv[j] = j < top_k && si[j] >= 0;
             yv[j] = make_uint4(0, 0, 0, 0);
             if (lv[j]) {
-                yv[j] = USE_NT ? mg_load_u4_nt((const uint4*)(ye + (size_t)si[j] * ye_ld + c))
-                               : *(const uint4*)(ye + (size_t)si[j] * ye_ld + c);
+                const uint32_t rj = (uint32_t)si[j];
+                yv[j] = USE_NT ? mg_load_u4_nt((const uint4*)(ye + (size_t)rj * ye_ld + c))
+                               : *(const uint4*)(ye + (size_t)rj * ye_ld + c);
             }
         }
         /* The shared arm after the slots, so its loads do not delay theirs. */

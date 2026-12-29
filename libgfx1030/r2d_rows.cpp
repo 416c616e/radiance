@@ -8091,6 +8091,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_window_h64_gqa7_bf16kv", "attn_window_h64_gqa7_i8kv",
         "token_map_i32", "ds41_rope_rows_bf16",
         "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
+        "ar_oneshot_8rank_exact", "ar_twoshot_8rank_exact",
         /* the two-rank one-shot at a decode-sized message, and the rotated wire's row for the
          * messages under its size floor, which the exact kernel carries */
         "ar_oneshot_2rank_wht6",

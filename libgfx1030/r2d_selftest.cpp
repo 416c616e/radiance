@@ -4559,7 +4559,8 @@ static void moe_gather_case(const Plugin& pl) {
         {   40, 2560, 10, "sigmoid", false },   /* a decode step: the self-scan form */
         {  100,  512, 20, "sigmoid", false },   /* top_k past the wide form's registers */
         {  100,  260, 10, nullptr,   false },   /* a width sixteen-byte pieces do not tile */
-        {  115, 2560, 10, nullptr,   true  },   /* TP8 c=2 geometry: gather_wide without shared arm */
+        {  113, 2560, 10, nullptr,   true  },   /* TP8 c=2 geometry (PR #109): gather_wide without shared arm */
+        {  115, 2560, 10, nullptr,   true  },   /* TP8 c=2 geometry (PR #93): gather_wide without shared arm */
         { 2048, 2560, 10, "sigmoid", true  },   /* Qwen3.8-Flash-Next's chunk, timed */
     };
     for (const MoeGatherShape& sh : kSh) moe_gather_at(pl, r, sh);
@@ -8482,6 +8483,7 @@ struct MoeIqrShape {
     int64_t run, E, top_k, Mtok, n0, n1, k0, k1, parts;
     bool sorted;
     int64_t drop;
+    bool skip_tail = false;
 };
 
 static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
@@ -8619,8 +8621,9 @@ static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
     st_memcpy(d_as, has.data(), has.size() * 4, hipMemcpyHostToDevice);
     st_memcpy(d_so, sorted.data(), (size_t)Tr * 4, hipMemcpyHostToDevice);
     st_memcpy(d_of, off.data(), (size_t)(E + 1) * 4, hipMemcpyHostToDevice);
+    const uint16_t kPoisonBf16 = h_to_bf16(123.0f);
     {
-        std::vector<uint16_t> poison((size_t)(Tr * N), h_to_bf16(123.0f));
+        std::vector<uint16_t> poison((size_t)(Tr * N), kPoisonBf16);
         st_memcpy(d_y, poison.data(), poison.size() * 2, hipMemcpyHostToDevice);
     }
     auto launch = [&](const RadKernelInfo* k, std::vector<RadTensor> ts, std::vector<RadParam> ps) {
@@ -8648,6 +8651,7 @@ static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
         PI("n_expert", E), PI("top_k", top_k), PI("group", 128),
         PS("a_order", sh.sorted ? "sorted" : "token"), PS("dtype", "i8a8h"),
         PI("N_odd", Nc[1]), PI("K_odd", Kc[1]), PI("parts", sh.parts), PI("a_group", 128) };
+    if (sh.skip_tail) ps.push_back(PI("no_zero_tail", 1));
     const int rq = launch(r, ts, ps);
     if (rq != RAD_OK) { ok(nm, false, "rc " + std::to_string(rq)); dfree_all(); return; }
     std::vector<uint16_t> y((size_t)(Tr * N));
@@ -8698,8 +8702,17 @@ static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
     for (size_t i = 0; i < y.size(); ++i) r2 += (double)want[i] * want[i];
     const float rms = (float)std::sqrt(r2 / (double)std::max<size_t>(1, y.size()));
     int64_t bad = 0, first = -1;
+    int64_t tail_bad = 0, first_tail = -1;
     for (size_t i = 0; i < y.size(); ++i) {
         const float a = h_bf16(y[i]), b = want[i];
+        const bool is_tail = (int64_t)(i / (size_t)N) >= off[(size_t)E];
+        if (sh.skip_tail && is_tail) {
+            if (y[i] != kPoisonBf16) {
+                if (first_tail < 0) first_tail = (int64_t)i;
+                ++tail_bad;
+            }
+            continue;
+        }
         e2 += (double)(a - b) * (a - b);
         /* a padding column and a dropped row are exactly zero */
         const bool offv = !live[i] ? y[i] != 0
@@ -8707,12 +8720,26 @@ static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
         if (offv) { if (first < 0) first = (int64_t)i; ++bad; }
     }
     const double rel = std::sqrt(e2 / (r2 > 0 ? r2 : 1.0));
-    ok(nm, bad == 0, bad ? std::to_string(bad) + " of " + std::to_string(y.size()) +
-                               " outputs differ from the dense row's, first [" +
-                               std::to_string(first / N) + "][" + std::to_string(first % N) + "] " +
-                               std::to_string(h_bf16(y[(size_t)first])) + " vs " +
-                               std::to_string(want[(size_t)first]) + ", rms " + std::to_string(rms)
-                         : "the dense row's to a rounding, rel_l2 " + std::to_string(rel));
+    const std::string tail_msg = tail_bad > 0
+        ? std::to_string(tail_bad) + " skip_tail element(s) overwritten, first [" +
+              std::to_string(first_tail / N) + "][" + std::to_string(first_tail % N) + "] " +
+              std::to_string(h_bf16(y[(size_t)first_tail])) + " vs poison " +
+              std::to_string(h_bf16(kPoisonBf16))
+        : std::string();
+    std::string msg;
+    if (bad > 0) {
+        msg = std::to_string(bad) + " of " + std::to_string(y.size()) +
+              " outputs differ from the dense row's, first [" +
+              std::to_string(first / N) + "][" + std::to_string(first % N) + "] " +
+              std::to_string(h_bf16(y[(size_t)first])) + " vs " +
+              std::to_string(want[(size_t)first]) + ", rms " + std::to_string(rms);
+        if (!tail_msg.empty()) msg += "; " + tail_msg;
+    } else if (tail_bad > 0) {
+        msg = tail_msg;
+    } else {
+        msg = "the dense row's to a rounding, rel_l2 " + std::to_string(rel);
+    }
+    ok(nm, bad == 0 && tail_bad == 0, msg);
     dfree_all();
 }
 
@@ -46696,6 +46723,9 @@ static void device_phase(const Plugin& pl) {
             /* odd n_expert (EP8 with 1 protected BF16 expert on a 32-expert shard) */
             { "decode gate/up, odd n_expert", 4, 16, 128, 31, 8, 3, 1024, 1024, 2048, 2048, 2, false, 0 },
             { "prefill down, odd n_expert", 4, 16, 256, 31, 8, 32, 2048, 2048, 512, 512, 1, true, 0 },
+            /* TP8 whole_ep M=2..8 sparse m1_fast via skip_tail / no_zero_tail */
+            { "tp8 whole_ep skip_tail M=4", 4, 16, 128, 64, 10, 4, 1280, 1280, 2560, 2560, 2, false, 35, true },
+            { "tp8 whole_ep skip_tail M=8", 4, 16, 256, 64, 10, 8, 2560, 2560, 512, 512, 1, true, 70, true },
         };
         for (const MoeIqrShape& sh : kIqr) moe_iqr_case(pl, sh);
     }
@@ -46710,11 +46740,13 @@ static void device_phase(const Plugin& pl) {
         if (!rg || !ru || !rsw || !rgh) {
             ok("moe_gemm_iqr_gated", false, "row absent");
         } else {
-            struct GatedCase { int64_t E, M, top_k, fc0, fc1, K; double limit; };
+            struct GatedCase { int64_t E, M, top_k, fc0, fc1, K; double limit; int64_t drop = 0; };
             const GatedCase gcs[] = {
                 { 31,  1, 8, 512, 512, 1024, 10.0 },
                 { 31,  4, 8, 512, 512, 1024, 10.0 },
                 { 31,  4, 8, 512, 256, 1024,  0.0 },
+                { 64,  4, 10, 640, 640, 1024, 10.0, 35 },
+                { 64,  8, 10, 640, 640, 1024, 10.0, 70 },
                 { 256, 8, 8, 512, 512, 1024, 10.0 },
             };
             for (const GatedCase& gc : gcs) {
@@ -46727,11 +46759,13 @@ static void device_phase(const Plugin& pl) {
                 for (int64_t t = 0; t < M; ++t) {
                     std::vector<int64_t> used;
                     for (int64_t k = 0; k < top_k; ++k) {
+                        const int64_t flat = t * top_k + k;
+                        if (flat >= Ttot - gc.drop) continue;
                         int64_t e;
                         do { e = (int64_t)(rnd() % (uint64_t)E); }
                         while (std::find(used.begin(), used.end(), e) != used.end());
                         used.push_back(e);
-                        rows_of[(size_t)e].push_back((int32_t)(t * top_k + k));
+                        rows_of[(size_t)e].push_back((int32_t)flat);
                     }
                 }
                 std::vector<int32_t> sorted((size_t)Ttot, -1), off((size_t)(E + 1), 0);
