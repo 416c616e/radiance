@@ -336,12 +336,22 @@ static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, 
 
   hipStream_t st = (hipStream_t)stream_i;
 #define R2D_AR_TS_LAUNCH_FB(T, LN, P, F, HB)                                           \
-  (chain ? r2d_r4dchain_ar_twoshot_wide_exact<T, LN, WS, P, F, HB>                     \
-         : r2d_ar_twoshot_wide_exact_kernel<T, LN, WS, P, F, HB>)<<<nb, nt, 0, st>>>(  \
-      (const int4*)inp, peers, (int4*)my_scratch, (unsigned int*)my_flags,             \
-      (int4*)out, (unsigned int*)seq_ctrs, sh, (int)slot_stride16,                    \
-      (int)rank, (int)drain, (int)acq, (int)pub, (long long*)gate,                    \
-      (unsigned int*)gate_ctr, np, (long long*)timeline)
+  do {                                                                                 \
+    if (chain) {                                                                       \
+      r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);                                    \
+      r2d_r4dchain_ar_twoshot_wide_exact<T, LN, WS, P, F, HB><<<nb, nt, 0, st>>>(      \
+          (const int4*)inp, peers, (int4*)my_scratch, (unsigned int*)my_flags,         \
+          (int4*)out, (unsigned int*)seq_ctrs, sh, (int)slot_stride16,                \
+          (int)rank, (int)drain, (int)acq, (int)pub, (long long*)gate,                \
+          (unsigned int*)gate_ctr, np, (long long*)timeline);                          \
+    } else {                                                                           \
+      r2d_ar_twoshot_wide_exact_kernel<T, LN, WS, P, F, HB><<<nb, nt, 0, st>>>(        \
+          (const int4*)inp, peers, (int4*)my_scratch, (unsigned int*)my_flags,         \
+          (int4*)out, (unsigned int*)seq_ctrs, sh, (int)slot_stride16,                \
+          (int)rank, (int)drain, (int)acq, (int)pub, (long long*)gate,                \
+          (unsigned int*)gate_ctr, np, (long long*)timeline);                          \
+    }                                                                                  \
+  } while (0)
 #define R2D_AR_TS_LAUNCH_F(T, LN, P, F)                                                \
   do {                                                                                 \
     if constexpr (WS == 4) {                                                           \

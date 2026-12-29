@@ -46581,7 +46581,7 @@ static void device_phase(const Plugin& pl) {
             { "prefill down, odd n_expert", 4, 16, 256, 31, 8, 32, 2048, 2048, 512, 512, 1, true, 0 },
             /* TP8 whole_ep M=2..8 sparse m1_fast via skip_tail / no_zero_tail */
             { "tp8 whole_ep skip_tail M=4", 4, 16, 128, 64, 10, 4, 1280, 1280, 2560, 2560, 2, false, 35, true },
-            { "tp8 whole_ep skip_tail M=8", 4, 16, 256, 64, 10, 8, 2560, 2560, 640, 640, 1, true, 70, true },
+            { "tp8 whole_ep skip_tail M=8", 4, 16, 256, 64, 10, 8, 2560, 2560, 512, 512, 1, true, 70, true },
         };
         for (const MoeIqrShape& sh : kIqr) moe_iqr_case(pl, sh);
     }

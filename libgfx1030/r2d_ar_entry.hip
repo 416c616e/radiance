@@ -803,7 +803,9 @@ struct ArCall {
 
 /* Block count. PCIe saturates with very few blocks and more only help the local reduce, so the
  * count scales with the message and then stops: 1400 sixteen-byte words per block, floor 4,
- * ceiling max_nb. A tuned `nblocks` overrides it. */
+ * ceiling max_nb. A tuned `nblocks` overrides it.
+ * Note: arch/qwen4exp_fp8/qwen4exp_fp8.cpp's `ar8_nb` mirrors these constants (1400 words/block,
+ * floor 4, ceiling R2D_AR_NB_DESIGN = 16) for TP8 decode prefetch WGP budgeting; keep them in sync. */
 static int nb_for(long words16, int max_nb) {
     long nb = words16 / 1400;
     if (nb < 4) nb = 4;
@@ -1494,7 +1496,7 @@ extern "C" int r2d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
             c.inp, c.out, c.numel, in->dtype, in->rank,
             (long)(uintptr_t)s, nb, nt, c.drain, use_host ? 2 : c.acq,
             c.pub, early, early ? in->gate_ctr : 0L,
-            r2d_geti_or(a, "chain", 0)));
+            ar_chain(a, c.numel)));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
@@ -1514,7 +1516,7 @@ extern "C" int r2d_rad_ar_oneshot_8rank_exact(const RadArgs* a, RadStream s) {
                                    in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                    c.inp, c.out, c.numel, in->dtype, in->rank,
                                    (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                   c.pub, r2d_geti_or(a, "chain", 0)));
+                                   c.pub, ar_chain(a, c.numel)));
     return RAD_OK;
 }
 

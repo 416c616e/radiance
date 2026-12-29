@@ -41,6 +41,7 @@ extern "C" void r2d_rad_ar_fini(void*);
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -1616,7 +1617,7 @@ struct HcWCacheEntry {
 struct HcWCacheInst {
     std::mutex mu;
     int rank = -1;
-    bool starved = false;
+    std::unordered_set<HcWCacheKey, HcWCacheHash> failed;
     void* ar_inst = nullptr;
     std::unordered_map<HcWCacheKey, HcWCacheEntry, HcWCacheHash> map;
 };
@@ -4262,7 +4263,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                                 dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
                                 (int)HN, (int)lr, pd, nup_blk, it->second.done_flag);
                     }
-                } else if (!cache_inst->starved) {
+                } else if (cache_inst->failed.find(cache_key) == cache_inst->failed.end()) {
                     size_t woff = 0;
                     const size_t o_wup_q = woff; woff = up256(woff + (size_t)HN * lr);
                     const size_t o_wup_s = woff; woff = up256(woff + (size_t)HN * 4);
@@ -4271,10 +4272,18 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                     const size_t o_done  = woff; woff = up256(woff + 2 * sizeof(uint32_t));
                     const size_t alloc_bytes = woff;
                     const size_t headroom = kHcWCacheHeadroomBytes;
+                    auto warn_once = [](int dev) -> bool {
+                        return (dev >= 0 && dev < 64)
+                            ? ((g_hc_wcache_warned_mask.fetch_or(1ull << (unsigned)dev,
+                                                                 std::memory_order_relaxed) &
+                                (1ull << (unsigned)dev)) == 0)
+                            : true;
+                    };
                     int cur_dev = 0;
                     if (hipGetDevice(&cur_dev) == hipSuccess) {
                         size_t free_b = 0, tot_b = 0;
-                        if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
+                        const hipError_t mem_err = hipMemGetInfo(&free_b, &tot_b);
+                        if (mem_err == hipSuccess &&
                             free_b >= alloc_bytes + headroom) {
                             uint8_t* ptr = nullptr;
                             if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
@@ -4317,16 +4326,17 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                                     return R2D_NO(RAD_E_DEVICE);
                                 }
                             } else {
-                                cache_inst->starved = true;
+                                (void)hipGetLastError();
+                                cache_inst->failed.insert(cache_key);
+                                if (warn_once(cur_dev))
+                                    std::fprintf(stderr, "r2d_hc_read: HcWCache hipMalloc failed on dev %d (free=%.1f MiB, need=%.1f MiB); using scratch decode\n",
+                                                 cur_dev, (double)free_b / (1024*1024),
+                                                 (double)alloc_bytes / (1024*1024));
                             }
                         } else {
-                            cache_inst->starved = true;
-                            const bool should_warn = (cur_dev >= 0 && cur_dev < 64)
-                                ? ((g_hc_wcache_warned_mask.fetch_or(1ull << (unsigned)cur_dev,
-                                                                     std::memory_order_relaxed) &
-                                    (1ull << (unsigned)cur_dev)) == 0)
-                                : true;
-                            if (should_warn)
+                            if (mem_err != hipSuccess) (void)hipGetLastError();
+                            cache_inst->failed.insert(cache_key);
+                            if (warn_once(cur_dev))
                                 std::fprintf(stderr, "r2d_hc_read: HcWCache headroom guard on dev %d (free=%.1f MiB, need=%.1f MiB); using scratch decode\n",
                                              cur_dev, (double)free_b / (1024*1024),
                                              (double)(alloc_bytes + headroom) / (1024*1024));
