@@ -4270,7 +4270,7 @@ unsigned* gdp_pair_ctr(RadStream s, const void* out, int64_t npairs) {
   const size_t bytes = (size_t)want * sizeof(unsigned);
   void* p = nullptr;
   if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
-  if (hipMemset(p, 0, bytes) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
+  if (hipMemsetAsync(p, 0, bytes, (hipStream_t)s) != hipSuccess) {
     (void)hipFree(p);
     return nullptr;
   }
@@ -4282,7 +4282,7 @@ unsigned* gdp_pair_ctr(RadStream s, const void* out, int64_t npairs) {
       kept = b.all.back();
     } else {
       b.all.push_back((unsigned*)p);
-      b.cap = want;
+      if (want > b.cap) b.cap = want;
       return (unsigned*)p;
     }
   }

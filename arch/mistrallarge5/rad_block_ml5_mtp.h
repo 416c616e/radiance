@@ -471,7 +471,12 @@ struct Ml5Mtp {
                 if (const char* qt = std::getenv("RADIANCE_ML5_MTP_QTEMP"); qt && *qt) {
                     char* end = nullptr;
                     const double v = std::strtod(qt, &end);
-                    if (end && end != qt && *end == '\0' && v > 0.0 && v <= 1e6) q_temp = v;
+                    if (end && end != qt && *end == '\0' && std::isfinite(v) &&
+                        v >= 0.05 && v <= 20.0)
+                        q_temp = v;
+                    else
+                        fprintf(stderr, "radiance: mistrallarge5: RADIANCE_ML5_MTP_QTEMP '%s' "
+                                        "ignored (expected [0.05, 20.0])\n", qt);
                 }
                 for (int rd = 1; rd <= g.max_spec; ++rd) {
                     op_couple[rd - 1] = rw(

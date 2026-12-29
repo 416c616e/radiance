@@ -1067,10 +1067,6 @@ static const RadConstraint cGdnKktSolve[] = {
 static const RadConstraint cGdnRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128),
 };
-/* q_len <= 16: the fold preloads a sequence's tokens into registers (CV=1 at T<=8, CV=2 at
- * T=9..16; selected dynamically in r2d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip). The
- * entry point checks the conv cache's depth against the same bound. */
-
 static const RadConstraint cGdpUpdate[] = {
     C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
     C_GE("householder", 1), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
@@ -1085,7 +1081,7 @@ static const RadConstraint cRelu2Clamped[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cQuantActFp8G32[] = {
-    C_GE("M", 1), C_GE("n", 1), C_EQ("group", 32), C_IN("dtype", "bf16"),
+    C_GE("M", 1), C_GE("n", 1), C_DIV("n", 32), C_EQ("group", 32), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cRelu2HadQuantI8g[] = {
     C_GE("M", 1), C_DIV("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"),
@@ -1122,9 +1118,12 @@ static const RadConstraint cKvStoreFp8ds[] = {
 };
 static const RadConstraint cKvStoreStreamedFp8ds[] = {
     C_GE("M", 1), C_GE("head_dim", 128), C_LE("head_dim", 4096), C_DIV("head_dim", 128),
-    C_GE("block_size", 1), C_IN("kv_dtype", "fp8_ds"),
+    C_GE("block_size", 1), C_EQ("n_head_kv", 1), C_IN("kv_dtype", "fp8_ds"),
 };
 
+/* q_len <= 16: the fold preloads a sequence's tokens into registers (CV=1 at T<=8, CV=2 at
+ * T=9..16; selected dynamically in r2d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip). The
+ * entry point checks the conv cache's depth against the same bound. */
 static const RadConstraint cGdnConvRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4), C_GE("q_len", 1),
     C_LE("q_len", 16),
@@ -1844,14 +1843,15 @@ static const RadConstraint cArHcWrite3[] = {
  * four-rank lossy wire is the ti8 two-shot, which has no fused form, so `wire` 6 misses selection
  * and the caller keeps the unfused pair. Callers must state `wire` 0, since a constraint on an
  * absent key does not hold; init and the entry refuse other wires. */
-static const RadConstraint cArWresWrite4[] = {
-    C_GE("M", 1), C_DIV("n", 64), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
-    C_EQ("world_size", 4),
-    C_P2P,
-};
 static const RadConstraint cArHcWrite4[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
     C_EQ("world_size", 4), C_EQ("wire", 0),
+    C_P2P,
+};
+/* Four-rank wide-residual fused all-reduce + write (r2d_ar_wres.h). */
+static const RadConstraint cArWresWrite4[] = {
+    C_GE("M", 1), C_DIV("n", 64), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 4),
     C_P2P,
 };
 /* ar_hc_write's bounds and the gather's: top_k up to the 64 slots a row's table holds in LDS. */

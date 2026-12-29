@@ -1360,8 +1360,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     else if (m.want_mtp) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
     rad_note(b,
              "NemoChonk-Nano (mistrallarge5): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
-             "sparse attention, %d dense FFN, %d shortcut MoE (%zu pruned override(s), %zu local "
-             "expert width scratch pair(s)); a %lld-stream wide residual; %s trunk; MTP draft head "
+             "sparse attention, %d dense FFN, %d shortcut MoE (%zu pruned override(s), %zu distinct "
+             "local expert width(s)); a %lld-stream wide residual; %s trunk; MTP draft head "
              "%s; Pixtral tower %s",
              world, s.blocks.size(), (long long)s.n_sub, s.n_gdp, s.n_sdsa, s.n_dense, s.n_moe,
              s.expert_ff_by_layer.size(), m.uniq_eff_w_count, (long long)s.wr.streams,

@@ -1427,6 +1427,7 @@ int Planner::plan(Plan* out) {
             if (mu.draft_head && mu.expert >= 0 && mu.tier == Tier::VRAM && !mu.host_forced && !mu.pinned) {
                 mu.pinned = true;
                 mu.movable = false;
+                mu.copy = false;
                 ++dp;
             }
         }

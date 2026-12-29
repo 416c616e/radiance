@@ -2110,7 +2110,8 @@ extern "C" int r2d_rad_dsa_index_store(const RadArgs* a, RadStream stream) {
             k_t->rank != 2 || k_t->shape[0] < M || k_t->shape[1] < 128 ||
             k_t->stride[1] != 1 || k_t->stride[0] < 128 ||
             sm_t->rank != 1 || sm_t->shape[0] < M || sm_t->stride[0] < 1 ||
-            r2d_numel(nw_t) < 128 || (nb_t && r2d_numel(nb_t) < 128) ||
+            nw_t->rank != 1 || nw_t->shape[0] < 128 || nw_t->stride[0] != 1 ||
+            (nb_t && (nb_t->rank != 1 || nb_t->shape[0] < 128 || nb_t->stride[0] != 1)) ||
             ca_t->rank != 4 || ca_t->shape[0] < 1 || ca_t->shape[1] != 1 ||
             ca_t->shape[2] != bs || ca_t->shape[3] < 132 || (ca_t->shape[3] % 4) != 0 ||
             ca_t->stride[3] != 1 || ca_t->stride[2] < 132 || (ca_t->stride[2] % 4) != 0 ||

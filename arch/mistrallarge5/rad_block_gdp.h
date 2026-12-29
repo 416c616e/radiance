@@ -280,7 +280,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     const double scale = 1.0 / std::sqrt((double)cfg.head_k);   /* §4: 128^-0.5 on q^ */
     const char* sf = g.max_spec > 0 ? "anchor" : "per_candidate";
     fuse_conv = cfg.head_k == 128 && cfg.head_v == 64 && cfg.conv_width == 4;
-    fuse_ab = fuse_conv && g.n_embd >= 8 && (g.n_embd & 7) == 0 &&
+    fuse_ab = fuse_conv && g.max_spec + 1 <= 48 && g.n_embd >= 8 && (g.n_embd & 7) == 0 &&
               (!g.dtype || !std::strcmp(g.dtype, "bf16"));
     fuse_gate = fuse_ab && op_gate_fused != 0 && (H % 2 == 0);
     const bool has_lb = std::isfinite(cfg.lower_bound);

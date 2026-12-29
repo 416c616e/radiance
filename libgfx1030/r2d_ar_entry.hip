@@ -2737,7 +2737,9 @@ extern "C" int r2d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     for (long r0 = 0; r0 < M; r0 += rows_w) {
         const long mm = (M - r0 < rows_w) ? (M - r0) : rows_w;
         const long ew = (r0 + mm < M) ? 0L : early;
-        const int* sw = (in->shard_weighted && mm * n >= in->weights_min) ? in->shard_w : nullptr;
+        const int* sw = (in->shard_weighted && mm * n >= in->weights_min &&
+                         r2d_ar_twoshot_coded_ok(mm * n, 0, in->world, in->slot16, in->shard_w))
+                            ? in->shard_w : nullptr;
         R2D_TRY("ar_wres_write_4rank",
             r2d_ar_wres_write_4rank_coded(
                 in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],

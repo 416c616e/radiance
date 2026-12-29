@@ -415,19 +415,36 @@ struct NemoChonkMoe {
 
     static bool parse_width_weights(int world, std::vector<double>* out) {
         const char* env = std::getenv("RADIANCE_ML5_WIDTH_WEIGHTS");
-        if (!env || !env[0] || world <= 1) return false;
+        if (!env || !env[0]) return false;
+        if (world <= 1) {
+            fprintf(stderr, "radiance: mistrallarge5: RADIANCE_ML5_WIDTH_WEIGHTS '%s' ignored "
+                            "(world=%d <= 1)\n", env, world);
+            return false;
+        }
         std::vector<double> w;
         const char* p = env;
         while (*p) {
             char* end = nullptr;
             const double v = std::strtod(p, &end);
-            if (!end || end == p || !(v > 0.0)) return false;
+            if (!end || end == p || !std::isfinite(v) || !(v > 0.0) || v > 1e6) {
+                fprintf(stderr, "radiance: mistrallarge5: RADIANCE_ML5_WIDTH_WEIGHTS '%s' ignored "
+                                "(expected positive finite weights <= 1e6)\n", env);
+                return false;
+            }
             w.push_back(v);
             if (*end == ',' || *end == ':') p = end + 1;
             else if (*end == '\0') break;
-            else return false;
+            else {
+                fprintf(stderr, "radiance: mistrallarge5: RADIANCE_ML5_WIDTH_WEIGHTS '%s' ignored "
+                                "(unexpected separator)\n", env);
+                return false;
+            }
         }
-        if ((int)w.size() != world) return false;
+        if ((int)w.size() != world) {
+            fprintf(stderr, "radiance: mistrallarge5: RADIANCE_ML5_WIDTH_WEIGHTS '%s' ignored "
+                            "(expected %d weights, got %zu)\n", env, world, w.size());
+            return false;
+        }
         *out = std::move(w);
         return true;
     }

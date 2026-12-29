@@ -708,11 +708,14 @@ __global__ void twoshot_4rank_q6_kernel(
           }
         }
         const int4 o = live ? pack_bf16_f32(acc) : make_int4(0, 0, 0, 0);
-        if (live) {
-          if constexpr (WRES) wres_store((size_t)(sh.off[rank] + g) * kLpg + lig, o);
-          else                my_out[(size_t)g * kLpg + lig] = o;
-        }
         Q6Enc e = q6_enc_dpp(o, live);
+        const int4 od = live
+            ? q6_dec_bf16(e.lo32, e.hi16, __half2float(__ushort_as_half((unsigned short)e.scale_h)))
+            : make_int4(0, 0, 0, 0);
+        if (live) {
+          if constexpr (WRES) wres_store((size_t)(sh.off[rank] + g) * kLpg + lig, od);
+          else                my_out[(size_t)g * kLpg + lig] = od;
+        }
         s64_out = pack_wave_scales_q6(e.scale_h);
         return e;
       };
@@ -1003,11 +1006,14 @@ __global__ void twoshot_4rank_q4_kernel(
           }
         }
         const int4 o = live ? pack_bf16_f32(acc) : make_int4(0, 0, 0, 0);
-        if (live) {
-          if constexpr (WRES) wres_store((size_t)(sh.off[rank] + g) * kLpg + lig, o);
-          else                my_out[(size_t)g * kLpg + lig] = o;
-        }
         Q4Enc e = q4_enc_dpp(o, live);
+        const int4 od = live
+            ? q4_dec_bf16(e.w32, __half2float(__ushort_as_half((unsigned short)e.scale_h)))
+            : make_int4(0, 0, 0, 0);
+        if (live) {
+          if constexpr (WRES) wres_store((size_t)(sh.off[rank] + g) * kLpg + lig, od);
+          else                my_out[(size_t)g * kLpg + lig] = od;
+        }
         s64_out = pack_wave_scales_q6(e.scale_h);
         return e.w32;
       };
@@ -1178,7 +1184,7 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
   }
 
   RadStream st = (RadStream)(uintptr_t)stream_i;
-  if (q4_prefill_enabled() && n_elem >= 131072L) {
+  if (use_wres && q4_prefill_enabled() && n_elem >= 131072L) {
     const long q4_sc_off = (long)sh.sc_max * kQ4PayBytes;
     const long q4_b_off  = (q4_sc_off + (long)sh.sc_max * kQ4ScaleBytes + 255L) & ~255L;
     if (2 * q4_b_off <= slot_stride_bytes) {
@@ -1204,7 +1210,7 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
       return;
     }
   }
-  if (q6_prefill_enabled() && n_elem >= 131072L) {
+  if (use_wres && q6_prefill_enabled() && n_elem >= 131072L) {
     const long q6_hi_off = (long)sh.sc_max * kQ6PayLoBytes;
     const long q6_sc_off = q6_hi_off + (long)sh.sc_max * kQ6PayHiBytes;
     const long q6_b_off  = (q6_sc_off + (long)sh.sc_max * kQ6ScaleBytes + 255L) & ~255L;
