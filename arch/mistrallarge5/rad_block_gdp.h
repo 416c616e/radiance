@@ -81,13 +81,12 @@
 namespace rad {
 namespace arch {
 
-/* Records a GDP anchor head holds (abi/rad_gdp_anchor.h): 4 counts past, then records each of
- * `groups` * (8 + householder*head_k) + householder*head_v f32 elements, at most 16. */
+/* Records a GDP anchor head holds (matching libref rec_len / rec_tmax): each record takes
+ * `1 + householder * (head_k + head_v + 1)` f32 elements inside a `head_v * head_k` plane. */
 inline int64_t rad_gdp_anchor_tmax(int64_t head_k, int64_t head_v, int64_t householder) {
-    const int64_t groups = (head_v + 31) / 32;
-    const int64_t f = groups * (8 + householder * head_k) + householder * head_v;
-    const int64_t fit = f > 0 ? (head_v * head_k - 4) / f : 0;
-    return fit < 16 ? fit : 16;
+    if (head_k <= 0 || head_v <= 0 || householder <= 0) return 0;
+    const int64_t r = 1 + householder * (head_k + head_v + 1);
+    return (head_v * head_k) / r;
 }
 
 struct GdpQ {
@@ -280,7 +279,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     const double scale = 1.0 / std::sqrt((double)cfg.head_k);   /* §4: 128^-0.5 on q^ */
     const char* sf = g.max_spec > 0 ? "anchor" : "per_candidate";
     fuse_conv = cfg.head_k == 128 && cfg.head_v == 64 && cfg.conv_width == 4;
-    fuse_ab = fuse_conv && g.n_embd >= 8 && (g.n_embd & 7) == 0 &&
+    fuse_ab = fuse_conv && g.max_spec + 1 <= 48 && g.n_embd >= 8 && (g.n_embd & 7) == 0 &&
               (!g.dtype || !std::strcmp(g.dtype, "bf16"));
     fuse_gate = fuse_ab && op_gate_fused != 0 && (H % 2 == 0);
     const bool has_lb = std::isfinite(cfg.lower_bound);

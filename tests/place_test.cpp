@@ -4992,6 +4992,44 @@ TEST(draft_experts_pin_to_the_host_pool) {
     CHECK(wf.draft_experts < wf.experts);
 }
 
+TEST(draft_experts_auto_pin_in_vram_without_affecting_host_or_trunk) {
+    {
+        Fixture f;
+        build_drafted(f, 2, 1, 4, 1 * MiB);
+        Config c = make_config("expert_tiered", 1024, 64);
+        Plan p;
+        CHECK_OK(run_plan(f.prog, c, &p));
+        int vram_draft = 0;
+        for (const MoveUnit& mu : p.units) {
+            if (mu.expert < 0) continue;
+            if (mu.draft_head && mu.tier == Tier::VRAM) {
+                CHECK(mu.pinned);
+                CHECK(!mu.movable);
+                CHECK(!mu.copy);
+                ++vram_draft;
+            } else if (!mu.draft_head && mu.tier == Tier::VRAM) {
+                CHECK(!mu.pinned);
+            }
+        }
+        CHECK(vram_draft > 0);
+    }
+    {
+        Fixture f;
+        build_drafted(f, 2, 1, 4, 1 * MiB);
+        Config c = make_config("expert_tiered", 1024, 64);
+        c.draft_expert_placement = "host";
+        c.draft_expert_placement_given = true;
+        Plan p;
+        CHECK_OK(run_plan(f.prog, c, &p));
+        for (const MoveUnit& mu : p.units) {
+            if (mu.expert >= 0 && mu.draft_head) {
+                CHECK(mu.tier == Tier::HostPinned);
+                CHECK(!mu.pinned);
+            }
+        }
+    }
+}
+
 TEST(draft_placement_auto_leaves_the_head_to_the_strategy) {
     Fixture f;
     build_drafted(f, 2, 1, 4, 1 * MiB);
@@ -5098,6 +5136,7 @@ TEST(expert_pin_top_keeps_the_hottest_resident) {
         if (mu.pinned) {
             CHECK(mu.tier == Tier::VRAM);
             CHECK(!mu.movable);
+            CHECK(!mu.copy);
             ++pinned;
             if (mu.expert >= 6) ++hot_pinned;
         }

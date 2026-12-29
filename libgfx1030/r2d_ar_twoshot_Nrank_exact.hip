@@ -628,6 +628,40 @@ void r2d_ar_twoshot_4rank_exact_coarse(long peer_scratch0, long peer_scratch1, l
 #undef R2D_TS4_EXACT_C_LAUNCH
 }
 
+extern "C" void r2d_ar_wres_write_4rank_coded(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long u, long u2, long wl, long rl, long s_buf,
+    long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
+    double mf, long rank, long stream, long nblocks, long nthreads,
+    long drain, long acq, long pub, long gate, long gate_ctr,
+    const int* shard_weights, long chain, long host_bcast) {
+  const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
+  const long n_elem = M * n;
+  const long pieces = (n_elem >= 4000000L) ? 2L : 1L;
+  r2d_coded4::Wres4Args wres{};
+  wres.u2_4   = (const int4*)u2;
+  wres.s_buf  = (unsigned short*)s_buf;
+  wres.wl     = (const void*)wl;
+  wres.rl     = (const void*)rl;
+  wres.sld    = sld;
+  wres.wst    = wst;
+  wres.rst    = rst;
+  wres.n      = (int)n;
+  wres.n8     = (int)(n >> 3);
+  wres.inv_n8 = (uint32_t)(((uint64_t)1 << 32) / (uint64_t)(n >> 3));
+  wres.ns     = (int)ns;
+  wres.wbf16  = (int)wbf16;
+  wres.rbf16  = (int)rbf16;
+  wres.mf     = (float)mf;
+  r2d_coded4::launch_4rank_coded_u4(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16 * 16,
+                                    u, u, n_elem, 0L, rank, stream, nblocks, nthreads, drain,
+                                    acq, pub, gate, gate_ctr, shard_weights, pieces, chain != 0,
+                                    host_bcast != 0, true, wres);
+}
+
 /* The coded form's conditions: bf16, a message that shards into whole waves' 32 chunks (256
  * values) a rank when even (or 64-elem groups when weighted), and a slot holding two coded_u4
  * regions. */

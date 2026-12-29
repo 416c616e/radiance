@@ -312,6 +312,15 @@ struct Dec {
                 } else {
                     r.p[0] = r.p[1] = r.p[2] = r.p[3] = 0u;
                 }
+            } else if constexpr (B == 3u) {
+                if (live) {
+                    typedef uint32_t u32x4_a4 __attribute__((ext_vector_type(4), aligned(4)));
+                    const u32x4_a4 v0 = *r2d_gptr<u32x4_a4>(up);
+                    r.p[0] = v0[0]; r.p[1] = v0[1]; r.p[2] = v0[3];
+                    r.p[3] = up[4];
+                } else {
+                    r.p[0] = r.p[1] = r.p[2] = r.p[3] = 0u;
+                }
             } else if constexpr (B == 4u || B == 5u) {
                 if (live) {
                     typedef uint32_t u32x4_a4 __attribute__((ext_vector_type(4), aligned(4)));
