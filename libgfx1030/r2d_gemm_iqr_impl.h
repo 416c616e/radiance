@@ -157,6 +157,7 @@ struct IqrWSlot {
     IqrWCacheKey key{};
     IqrWCacheEntry pending{};
     bool cache_miss = false;
+    bool device_error = false;
     std::unique_lock<std::mutex> lk;
 };
 
@@ -170,17 +171,16 @@ inline IqrWSlot iqr_wcache_get_locked(IqrWCacheInst* inst, std::unique_lock<std:
     const IqrWCacheKey key{ c.W, c.S, N, (uint32_t)K, word, c.N, c.w_row };
     auto it = inst->map.find(key);
     if (it != inst->map.end()) {
-        bool sync_ok = true;
         if (!it->second.host_synced && it->second.first_stream != (void*)stream) {
-            if (hipDeviceSynchronize() == hipSuccess)
-                it->second.host_synced = true;
-            else
-                sync_ok = false;
+            if (hipDeviceSynchronize() != hipSuccess) {
+                (void)hipGetLastError();
+                out.device_error = true;
+                return out;
+            }
+            it->second.host_synced = true;
         }
-        if (sync_ok) {
-            out.ptr = it->second.ptr;
-            out.flag = it->second.done_flag;
-        }
+        out.ptr = it->second.ptr;
+        out.flag = it->second.done_flag;
         return out;
     }
     /* Intentional: check `failed` before the shared map so an instance that fell back to scratch
@@ -240,6 +240,7 @@ inline IqrWSlot iqr_wcache_get_locked(IqrWCacheInst* inst, std::unique_lock<std:
             out.ptr = out.pending.ptr;
             out.flag = out.pending.done_flag;
         } else {
+            (void)hipGetLastError();
             int8_t* orphan = nullptr;
             {
                 std::lock_guard<std::mutex> slk(iqr_wcache_shared_mu());
@@ -254,13 +255,21 @@ inline IqrWSlot iqr_wcache_get_locked(IqrWCacheInst* inst, std::unique_lock<std:
                     }
                 }
             }
-            if (orphan) (void)hipFree(orphan);
+            if (orphan) {
+                (void)hipFree(orphan);
+                (void)hipGetLastError();
+            }
             inst->failed.insert(key);
             out.ptr = nullptr;
             out.flag = nullptr;
-            /* Leave the sticky HIP error pending so the caller surfaces RAD_E_DEVICE. */
+            /* Signal the caller via out.device_error so it returns RAD_E_DEVICE cleanly
+             * after we restore the previous HIP device below. */
+            out.device_error = true;
         }
-        if (target_dev != prev_dev) (void)hipSetDevice(prev_dev);
+        if (target_dev != prev_dev) {
+            (void)hipSetDevice(prev_dev);
+            if (!ok) (void)hipGetLastError();
+        }
         out.pending = IqrWCacheEntry{};
         return out;
     }
@@ -1844,6 +1853,7 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
     if (M >= 33u && (N % 128u) == 0u && g.K >= kFK && (g.K % kFK) == 0 &&
         g.scratch && g.scratch_bytes >= (long long)align256(128LL * g.K)) {
         IqrWSlot slot = iqr_wcache_get(g.instance, c, stream, N, g.K, g.word);
+        if (slot.device_error) return R2D_NO(RAD_E_DEVICE);
         int8_t* cached_w = slot.ptr;
         uint32_t* cached_flag = slot.flag;
         if (cached_w) {

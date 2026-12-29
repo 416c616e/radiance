@@ -119,6 +119,11 @@ int multi_launch(const RadArgs* a, RadStream stream) {
                 slots[i] = iqr_wcache_get_locked(static_cast<IqrWCacheInst*>(op[i].instance),
                                                  nullptr, c, stream, (uint32_t)op[i].N, op[i].K,
                                                  op[i].word);
+                if (slots[i].device_error) {
+                    for (uint32_t j = 0; j < i; ++j)
+                        iqr_wcache_finish_locked(slots[j], RAD_E_DEVICE);
+                    return R2D_NO(RAD_E_DEVICE);
+                }
                 if (!slots[i].ptr) { ok = false; break; }
                 const uint32_t s = S.n++;
                 S.c[s] = c;

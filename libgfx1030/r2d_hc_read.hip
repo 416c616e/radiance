@@ -4268,28 +4268,24 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                 std::unique_lock<std::mutex> cache_lk(cache_inst->mu);
                 auto it = cache_inst->map.find(cache_key);
                 if (it != cache_inst->map.end()) {
-                    bool sync_ok = true;
                     if (!it->second.host_synced && it->second.first_stream != (void*)st) {
-                        if (hipDeviceSynchronize() == hipSuccess)
-                            it->second.host_synced = true;
-                        else
+                        if (hipDeviceSynchronize() != hipSuccess)
                             return R2D_NO(RAD_E_DEVICE);
+                        it->second.host_synced = true;
                     }
-                    if (sync_ok) {
-                        pf_Wup_q  = it->second.wup_q;
-                        pf_Wup_s  = it->second.wup_s;
-                        pf_Wdn_q  = it->second.wdn_q;
-                        pf_Wdn_s  = it->second.wdn_s;
-                        cache_hit = true;
-                        /* Same launch as the miss path, so a recorded pass issues the same
-                         * dispatches whether or not the cache was filled during its recording;
-                         * the kernel returns at once once done_flag is set. */
-                        if (it->second.done_flag)
-                            hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
-                                upp, uld, pf_Wup_q, pf_Wup_s, (int)r2d_hc8::up_group(lr),
-                                dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
-                                (int)HN, (int)lr, pd, nup_blk, it->second.done_flag);
-                    }
+                    pf_Wup_q  = it->second.wup_q;
+                    pf_Wup_s  = it->second.wup_s;
+                    pf_Wdn_q  = it->second.wdn_q;
+                    pf_Wdn_s  = it->second.wdn_s;
+                    cache_hit = true;
+                    /* Same launch as the miss path, so a recorded pass issues the same
+                     * dispatches whether or not the cache was filled during its recording;
+                     * the kernel returns at once once done_flag is set. */
+                    if (it->second.done_flag)
+                        hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
+                            upp, uld, pf_Wup_q, pf_Wup_s, (int)r2d_hc8::up_group(lr),
+                            dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
+                            (int)HN, (int)lr, pd, nup_blk, it->second.done_flag);
                 } else if (cache_inst->failed.find(cache_key) == cache_inst->failed.end()) {
                     size_t woff = 0;
                     const size_t o_wup_q = woff; woff = up256(woff + (size_t)HN * lr);
@@ -4389,35 +4385,30 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                             }
                         }
                         if (shared_hit) {
-                            bool sync_ok = true;
                             if (!ent.host_synced && ent.first_stream != (void*)st) {
-                                if (hipDeviceSynchronize() == hipSuccess) {
-                                    ent.host_synced = true;
-                                    auto mit = cache_inst->map.find(cache_key);
-                                    if (mit != cache_inst->map.end())
-                                        mit->second.host_synced = true;
-                                    std::lock_guard<std::mutex> slk(g_hc_wcache_mu);
-                                    auto sit = g_hc_wcache_shared.find(skey);
-                                    if (sit != g_hc_wcache_shared.end() &&
-                                        sit->second.ent.base == ent.base) {
-                                        sit->second.ent.host_synced = true;
-                                    }
-                                } else {
+                                if (hipDeviceSynchronize() != hipSuccess)
                                     return R2D_NO(RAD_E_DEVICE);
+                                ent.host_synced = true;
+                                auto mit = cache_inst->map.find(cache_key);
+                                if (mit != cache_inst->map.end())
+                                    mit->second.host_synced = true;
+                                std::lock_guard<std::mutex> slk(g_hc_wcache_mu);
+                                auto sit = g_hc_wcache_shared.find(skey);
+                                if (sit != g_hc_wcache_shared.end() &&
+                                    sit->second.ent.base == ent.base) {
+                                    sit->second.ent.host_synced = true;
                                 }
                             }
-                            if (sync_ok) {
-                                pf_Wup_q  = ent.wup_q;
-                                pf_Wup_s  = ent.wup_s;
-                                pf_Wdn_q  = ent.wdn_q;
-                                pf_Wdn_s  = ent.wdn_s;
-                                cache_hit = true;
-                                if (ent.done_flag)
-                                    hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
-                                        upp, uld, pf_Wup_q, pf_Wup_s, (int)r2d_hc8::up_group(lr),
-                                        dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
-                                        (int)HN, (int)lr, pd, nup_blk, ent.done_flag);
-                            }
+                            pf_Wup_q  = ent.wup_q;
+                            pf_Wup_s  = ent.wup_s;
+                            pf_Wdn_q  = ent.wdn_q;
+                            pf_Wdn_s  = ent.wdn_s;
+                            cache_hit = true;
+                            if (ent.done_flag)
+                                hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
+                                    upp, uld, pf_Wup_q, pf_Wup_s, (int)r2d_hc8::up_group(lr),
+                                    dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
+                                    (int)HN, (int)lr, pd, nup_blk, ent.done_flag);
                         }
                     }
                 }

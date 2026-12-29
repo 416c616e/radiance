@@ -639,14 +639,16 @@ bool row_lifecycle_case(const Lib& lib, const std::string& dir, bool verbose) {
  *            pointing to the next chunk on calls 0..2 and nullptr on call 3.
  *   Phase B: 8 back-to-back 100%-hit calls (M=16384, ahead=nullptr) over chunk 0, exercising the
  *            ReaderEpoch Dekker fast path and DecodePool::run_parallel under 8-rank contention.
- *   Phase C: 48 calls (M=1024, ahead=nullptr) where ranks 0..3 read a 4096-ID hot set while ranks
- *            4..7 stream fresh pseudo-random IDs across V=2^21 to force concurrent evictions under
- *            active ReaderEpoch readers. */
+ *   Phase C: 48 calls where ranks 0..3 read M=8192 from a 256-ID hot set and ranks 4..7 stream
+ *            M=1024 from a set-colliding eviction pool (>= 1024 distinct IDs mapped onto the same
+ *            64 RowCache sets, 512 total slots) so CLOCK evictions race active ReaderEpoch readers
+ *            and DecodePool::run_parallel. Asserts phase_c_reads > 2 * pool_distinct. */
 bool row_tp8_stress_case(const Lib& lib, const std::string& dir, bool verbose) {
     const char* what = "embed_lookup_q TP8 8-rank stress";
     const RadKernelInfo* r = lib.row("embed_lookup_q");
-    if (!r || !r->launch || !r->init || !r->fini) {
-        std::printf("  %s: no row or init/fini\n", what);
+    auto reads = (uint64_t (*)())dlsym(lib.h, "avx_ngram_reads");
+    if (!r || !r->launch || !r->init || !r->fini || !reads) {
+        std::printf("  %s: %s\n", what, !reads ? "no avx_ngram_reads export" : "no row or init/fini");
         return false;
     }
     if (const int e = ring_probe()) {
@@ -719,13 +721,55 @@ bool row_tp8_stress_case(const Lib& lib, const std::string& dir, bool verbose) {
             chunks[(size_t)(c * kPrefillM + m)] =
                 (m % 67 == 0) ? -1 : (int32_t)((0x100000 + c * kPrefillM + m) % V);
 
-    /* Phase C hot set (ranks 0..3) and streaming eviction ids (ranks 4..7). */
-    constexpr int64_t kEvictCalls = 48, kEvictM = 1024, kHotN = 4096;
-    std::vector<int32_t> hotset((size_t)kHotN);
+    /* Phase C set-colliding hot set (ranks 0..3) and eviction pool (ranks 4..7). */
+    constexpr int64_t kEvictCalls = 48, kHotM = 8192, kEvictM = 1024;
+    auto mix64 = [](uint64_t x) {
+        x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
+        x ^= x >> 27; x *= 0x94d049bb133111ebull;
+        return x ^ (x >> 31);
+    };
+    constexpr uint64_t kRowCacheRows = 1ull << 21;
+    constexpr uint64_t kRowCacheWays = 8;
+    constexpr uint64_t kSetMask      = kRowCacheRows / kRowCacheWays - 1;
+    constexpr int64_t  kTargetSets   = 64; /* 64 sets x 8 ways = 512 cache slots */
+    constexpr int64_t  kMinPerSet    = 16; /* >= 2x kWays keys per set */
+    constexpr int64_t  kHotPerSet    = 4;  /* 256 hot keys sharing the same 64 sets */
+    std::vector<int32_t> hotset;
+    std::vector<int32_t> evict_pool;
     {
-        uint64_t x = 0x517cc1b727220a95ull;
-        for (auto& h : hotset) h = (int32_t)(xorshift64(x) % (uint64_t)V);
+        std::vector<uint8_t> set_cnt((size_t)(kSetMask + 1), 0);
+        for (int64_t id = 0; id < V; ++id) {
+            const uint64_t s = mix64((uint64_t)id * (uint64_t)n) & kSetMask;
+            if (set_cnt[(size_t)s] < 255) ++set_cnt[(size_t)s];
+        }
+        std::vector<int16_t> set_slot((size_t)(kSetMask + 1), -1);
+        int64_t picked = 0;
+        for (uint64_t s = 0; s <= kSetMask && picked < kTargetSets; ++s) {
+            if (set_cnt[(size_t)s] >= kMinPerSet)
+                set_slot[(size_t)s] = (int16_t)(picked++);
+        }
+        if (picked < kTargetSets) {
+            ::munmap(map, bytes);
+            ::unlink(path.c_str());
+            std::printf("  %s: only %lld/%lld sets with >=%lld colliding keys\n",
+                        what, (long long)picked, (long long)kTargetSets, (long long)kMinPerSet);
+            return false;
+        }
+        std::vector<int32_t> per_set_hot((size_t)kTargetSets, 0);
+        for (int64_t id = 0; id < V; ++id) {
+            const uint64_t s = mix64((uint64_t)id * (uint64_t)n) & kSetMask;
+            const int16_t t = set_slot[(size_t)s];
+            if (t < 0) continue;
+            if (per_set_hot[(size_t)t] < kHotPerSet) {
+                ++per_set_hot[(size_t)t];
+                hotset.push_back((int32_t)id);
+            } else {
+                evict_pool.push_back((int32_t)id);
+            }
+        }
     }
+    const size_t pool_distinct = hotset.size() + evict_pool.size();
+    uint64_t reads_before_c = 0, phase_c_reads = 0;
 
     RadParam init_p[2]{};
     init_p[0].key = "n_embd"; init_p[0].kind = RAD_P_INT; init_p[0].ival = n;
@@ -801,22 +845,28 @@ bool row_tp8_stress_case(const Lib& lib, const std::string& dir, bool verbose) {
                     launch_checked(chunks.data(), nullptr, kPrefillM);
                 }
 
-                /* Phase C: concurrent eviction (ranks 4..7) vs hot-set readers (ranks 0..3). */
-                std::vector<int32_t> c_ids((size_t)kEvictM);
+                /* Phase C: concurrent eviction (ranks 4..7) vs hot-set readers (ranks 0..3)
+                 * over the same 64 colliding RowCache sets. */
+                go.arrive_and_wait();
+                if (rk == 0) reads_before_c = reads();
+                go.arrive_and_wait();
+                const int64_t c_M = (rk < 4) ? kHotM : kEvictM;
+                std::vector<int32_t> c_ids((size_t)c_M);
                 uint64_t x = 0x9e3779b97f4a7c15ull ^ ((uint64_t)(rk + 1) * 0xbf58476d1ce4e5b9ull);
                 for (int64_t c = 0; c < kEvictCalls; ++c) {
-                    for (int64_t m = 0; m < kEvictM; ++m) {
+                    for (int64_t m = 0; m < c_M; ++m) {
                         const uint64_t v = xorshift64(x);
-                        if (v % 32 == 0)     c_ids[(size_t)m] = -1;
-                        else if (rk < 4)     c_ids[(size_t)m] = hotset[(v >> 8) % (uint64_t)kHotN];
-                        else                 c_ids[(size_t)m] = (int32_t)((v >> 8) % (uint64_t)V);
+                        if (v % 32 == 0) c_ids[(size_t)m] = -1;
+                        else if (rk < 4) c_ids[(size_t)m] = hotset[(v >> 8) % (uint64_t)hotset.size()];
+                        else             c_ids[(size_t)m] = evict_pool[(v >> 8) % (uint64_t)evict_pool.size()];
                     }
                     go.arrive_and_wait();
-                    launch_checked(c_ids.data(), nullptr, kEvictM);
+                    launch_checked(c_ids.data(), nullptr, c_M);
                 }
             });
         }
         for (auto& t : threads) t.join();
+        phase_c_reads = reads() - reads_before_c;
         for (int rk = 0; rk < W; ++rk)
             if (inst[rk]) r->fini(inst[rk]);
     };
@@ -841,21 +891,26 @@ bool row_tp8_stress_case(const Lib& lib, const std::string& dir, bool verbose) {
         std::printf("  %s: SKIPPED -- %s\n", what, kRingMemory);
         return true;
     }
-    const bool pass = tot_bad == 0 && tot_ref == 0 && tot_fail == 0;
+    const bool evicted = phase_c_reads > (uint64_t)pool_distinct * 2;
+    const bool pass = tot_bad == 0 && tot_ref == 0 && tot_fail == 0 && evicted;
     if (verbose || !pass)
-        std::printf("  %s in %s: 8 ranks (A:%lldx%lld B:%lldx%lld C:%lldx%lld), "
+        std::printf("  %s in %s: 8 ranks (A:%lldx%lld B:%lldx%lld C:%lldx%lld/%lld, "
+                    "phase_c_reads=%llu pool_distinct=%zu), "
                     "rows wrong %lld, refused %lld, failed %lld %s\n",
                     what, dir.c_str(),
                     (long long)kPrefillCalls, (long long)kPrefillM,
                     (long long)kHitCalls, (long long)kPrefillM,
-                    (long long)kEvictCalls, (long long)kEvictM,
+                    (long long)kEvictCalls, (long long)kHotM, (long long)kEvictM,
+                    (unsigned long long)phase_c_reads, pool_distinct,
                     (long long)tot_bad, (long long)tot_ref, (long long)tot_fail,
                     pass ? "ok" : "FAIL");
     else
-        std::printf("  %s in %s: 8 ranks (A:%lldx%lld B:%lldx%lld C:%lldx%lld), every row exact\n",
+        std::printf("  %s in %s: 8 ranks (A:%lldx%lld B:%lldx%lld C:%lldx%lld/%lld, "
+                    "phase_c_reads=%llu pool_distinct=%zu), every row exact\n",
                     what, dir.c_str(),
                     (long long)kPrefillCalls, (long long)kPrefillM,
                     (long long)kHitCalls, (long long)kPrefillM,
-                    (long long)kEvictCalls, (long long)kEvictM);
+                    (long long)kEvictCalls, (long long)kHotM, (long long)kEvictM,
+                    (unsigned long long)phase_c_reads, pool_distinct);
     return pass;
 }
