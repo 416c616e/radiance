@@ -5136,6 +5136,7 @@ TEST(expert_pin_top_keeps_the_hottest_resident) {
         if (mu.pinned) {
             CHECK(mu.tier == Tier::VRAM);
             CHECK(!mu.movable);
+            CHECK(!mu.copy);
             ++pinned;
             if (mu.expert >= 6) ++hot_pinned;
         }

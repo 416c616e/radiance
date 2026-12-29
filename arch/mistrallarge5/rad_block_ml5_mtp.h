@@ -41,6 +41,7 @@
 #include <arch/rad_linear.h>
 #include "rad_spechub.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>

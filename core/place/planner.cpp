@@ -1317,6 +1317,12 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
  * after the strategy, which has already put the hot set in VRAM; a hot unit the strategy had to
  * leave on the host stays there and is counted, since pinning it would need VRAM the card does
  * not have. */
+static void pin_resident(MoveUnit& mu) {
+    mu.pinned = true;
+    mu.movable = false;
+    mu.copy = false;
+}
+
 void Planner::pin_hot(const Config& cfg, Plan* p) const {
     if (cfg.expert_pin_top <= 0.0f) return;
     std::vector<float> shares;
@@ -1336,8 +1342,7 @@ void Planner::pin_hot(const Config& cfg, Plan* p) const {
         if (mu.expert < 0 || mu.tier == Tier::Mapped || mu.host_forced) continue;
         if (mu.profile_share <= threshold) continue;
         if (mu.tier != Tier::VRAM) { ++left; continue; }
-        mu.pinned = true;
-        mu.movable = false;
+        pin_resident(mu);
         ++pinned;
     }
     p->pinned_units = pinned;
@@ -1425,9 +1430,7 @@ int Planner::plan(Plan* out) {
         int64_t dp = 0;
         for (MoveUnit& mu : out->units) {
             if (mu.draft_head && mu.expert >= 0 && mu.tier == Tier::VRAM && !mu.host_forced && !mu.pinned) {
-                mu.pinned = true;
-                mu.movable = false;
-                mu.copy = false;
+                pin_resident(mu);
                 ++dp;
             }
         }
