@@ -22,6 +22,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -2104,6 +2105,7 @@ extern "C" int r2d_rad_dsa_index_store(const RadArgs* a, RadStream stream) {
         const long n   = (long)r2d_geti_or(a, "n", 0);
         const long bs  = (long)r2d_geti_or(a, "block_size", 0);
         const float eps = (float)r2d_getf(a, "eps", 1e-6);
+        if (!std::isfinite(eps) || eps <= 0.0f) return R2D_NO(RAD_E_SHAPE);
         if (M_t < 1 || M_b < 1 || M < 1 || M > (long)INT_MAX - 3 || n != 128 || bs < 1 ||
             !k_t->data || !sm_t->data || !ca_t->data || !nw_t->data ||
             (nb_t && !nb_t->data) || (gi_t && (!gi_t->data || !go_t->data)) ||
@@ -2122,7 +2124,8 @@ extern "C" int r2d_rad_dsa_index_store(const RadArgs* a, RadStream stream) {
         if (gi_t) {
             if (gi_t->rank != 2 || go_t->rank != 2 ||
                 gi_t->shape[0] < M || go_t->shape[0] < M ||
-                gi_t->shape[1] < 1 || gi_t->shape[1] != go_t->shape[1] ||
+                gi_t->shape[1] < 1 || gi_t->shape[1] > INT_MAX - 32 ||
+                gi_t->shape[1] != go_t->shape[1] ||
                 gi_t->stride[1] != 1 || go_t->stride[1] != 1 ||
                 gi_t->stride[0] < gi_t->shape[1] || go_t->stride[0] < go_t->shape[1])
                 return R2D_NO(RAD_E_SHAPE);

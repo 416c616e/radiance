@@ -434,9 +434,15 @@ struct NemoChonkMoe {
                 return false;
             }
             w.push_back(v);
-            if (*end == ',' || *end == ':') p = end + 1;
-            else if (*end == '\0') break;
-            else {
+            if (*end == ',' || *end == ':') {
+                p = end + 1;
+                if (*p == '\0') {
+                    warn_once("trailing separator");
+                    return false;
+                }
+            } else if (*end == '\0') {
+                break;
+            } else {
                 warn_once("unexpected separator");
                 return false;
             }

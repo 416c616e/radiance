@@ -82,7 +82,8 @@ struct MoveUnit {
     bool    copy = false;        /* copyless-residents: the pinned pool funded this unit's host
                                   * copy, so its demotion is a drop. Unfunded units keep full
                                   * residency but demote the classic way (D2H, donor first). */
-    bool    pinned = false;      /* kept resident: --expert-pin-top or VRAM-resident drafter expert; heat never demotes it */
+    bool    pinned = false;      /* kept resident: --expert-pin-top or a VRAM-resident drafter
+                                  * expert; heat never demotes it */
     bool    host_forced = false; /* a placement flag put it in the pinned pool: the embedding's,
                                   * the encoder tower's or the draft head's experts' */
     bool    shared_tower = false; /* replicated read-only encoder tower unit pinned once on rank 0
@@ -247,8 +248,9 @@ public:
     int64_t tower_host_bytes = 0;
     int64_t draft_host_bytes = 0;
     int64_t forced_host_used = 0;
-    /* --expert-profile and --expert-pin-top: the units the planner pinned resident, the profiled
-     * units, and the share threshold it derived from the fraction (Plan::report). */
+    /* --expert-profile and --expert-pin-top: the units pinned resident by --expert-pin-top
+     * (excluding auto-pinned VRAM-resident drafter experts), the profiled units, and the share
+     * threshold derived from the fraction (Plan::report). */
     int64_t pinned_units = 0;
     int64_t profile_units = 0;
     float   pin_threshold = 0.0f;
