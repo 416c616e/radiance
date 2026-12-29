@@ -685,7 +685,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * it, laid out from half the slot; a row padded to whole 512-element chunks
      * (ar_rmsnorm_quant_fp8) adds up to 7 groups' scales a row, so the scales get a sixteenth
      * (enough for any row of 512 or more) plus a page. ar_rmsnorm_quant checks the fit. */
-    if (in->dtype != 2) {
+    if (in->dtype != 2 && world == 2) {
         RAD_AR_TRY("ar_ipc_alloc(locpack)",
             lp = RAD_AR_FN(ar_ipc_alloc)(in->slot_bytes / 2 + in->slot_bytes / kLocpackScaleDiv + 4096, 0,
                                   nullptr, nullptr);
@@ -711,7 +711,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
                  ((host ? 0L : (long)nslots * in->slot_bytes + (flag_words + 2L * maxb) * 4L +
                                     kWakeBytes) +
                   kSeqWords(maxb) * 4L +
-                  (in->dtype != 2 ? in->slot_bytes / 2 + in->slot_bytes / 16 + 4096 : 0L) +
+                  (in->dtype != 2 && world == 2 ? in->slot_bytes / 2 + in->slot_bytes / 16 + 4096 : 0L) +
                   (stg ? (long)nslots * in->slot_bytes : 0L)) /
                      1048576.0, whole, row_window, model_window);
     in->gate_ctr   = sq + 2L * maxb * 4;   /* the word after the sequence counters (r4d_ar_seq.h) */
