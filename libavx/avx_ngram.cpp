@@ -257,8 +257,8 @@ long long direct_granule(int fd, const uint8_t* map_lo, long long map_off, const
  * A set's eight words are one 64-byte line. The arrays are anonymous mappings, so memory is
  * committed only as slots fill. */
 struct RowCache {
-    static constexpr int      kWays = 8;
-    static constexpr uint64_t kRows = 1ull << 21;
+    static constexpr int      kWays = avx::kRowCacheWays;
+    static constexpr uint64_t kRows = avx::kRowCacheRows;
     enum : uint64_t { EMPTY = 0, LOADING = 1, READY = 2 };
 
     struct alignas(64) ReaderEpoch {
@@ -395,9 +395,7 @@ struct RowCache {
     static uint64_t ready(uint64_t key) { return key << 10 | READY; }
 
     static uint64_t mix(uint64_t x) {
-        x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
-        x ^= x >> 27; x *= 0x94d049bb133111ebull;
-        return x ^ (x >> 31);
+        return avx::row_cache_mix(x);
     }
 
     const void* set_line(uint64_t key) const { return &word[(mix(key) & set_mask) * kWays]; }
@@ -501,7 +499,7 @@ struct OpenFile {
             if (c->n == n) return c;
         auto c = std::make_shared<RowCache>();
         c->n        = n;
-        c->set_mask = RowCache::kRows / RowCache::kWays - 1;
+        c->set_mask = avx::kRowCacheSetMask;
         c->word     = anon_array<std::atomic<uint64_t>>(RowCache::kRows);
         c->seq      = anon_array<std::atomic<uint64_t>>(RowCache::kRows);
         c->ref      = anon_array<std::atomic<uint8_t>>(RowCache::kRows);

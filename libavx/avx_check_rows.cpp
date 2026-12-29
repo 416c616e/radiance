@@ -21,6 +21,7 @@
  * rest of the process and is unlinked once the gather has opened it: the ISA levels share the file
  * reads and differ only in the decode. */
 #include "avx_check.h"
+#include "avx_rows.h"
 
 #include <barrier>
 #include <cerrno>
@@ -721,30 +722,25 @@ bool row_tp8_stress_case(const Lib& lib, const std::string& dir, bool verbose) {
             chunks[(size_t)(c * kPrefillM + m)] =
                 (m % 67 == 0) ? -1 : (int32_t)((0x100000 + c * kPrefillM + m) % V);
 
-    /* Phase C set-colliding hot set (ranks 0..3) and eviction pool (ranks 4..7). */
+    /* Phase C set-colliding hot set (ranks 0..3) and eviction pool (ranks 4..7).
+     * Uses avx_rows.h's shared RowCache geometry and hash. Because this dedicated mkostemp file is
+     * mapped at offset 0 with voff == 0, avx_ngram.cpp's cache key `tf.off + (tab - tf.lo) +
+     * (id - voff) * n` equals `(uint64_t)id * (uint64_t)n`. */
     constexpr int64_t kEvictCalls = 48, kHotM = 8192, kEvictM = 1024;
-    auto mix64 = [](uint64_t x) {
-        x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
-        x ^= x >> 27; x *= 0x94d049bb133111ebull;
-        return x ^ (x >> 31);
-    };
-    constexpr uint64_t kRowCacheRows = 1ull << 21;
-    constexpr uint64_t kRowCacheWays = 8;
-    constexpr uint64_t kSetMask      = kRowCacheRows / kRowCacheWays - 1;
-    constexpr int64_t  kTargetSets   = 64; /* 64 sets x 8 ways = 512 cache slots */
-    constexpr int64_t  kMinPerSet    = 16; /* >= 2x kWays keys per set */
-    constexpr int64_t  kHotPerSet    = 4;  /* 256 hot keys sharing the same 64 sets */
+    constexpr int64_t kTargetSets = 64; /* 64 sets x avx::kRowCacheWays (8) = 512 cache slots */
+    constexpr int64_t kMinPerSet  = 2 * avx::kRowCacheWays; /* >= 2x ways keys per set */
+    constexpr int64_t kHotPerSet  = 4;  /* 256 hot keys sharing the same 64 sets */
     std::vector<int32_t> hotset;
     std::vector<int32_t> evict_pool;
     {
-        std::vector<uint8_t> set_cnt((size_t)(kSetMask + 1), 0);
+        std::vector<uint8_t> set_cnt((size_t)(avx::kRowCacheSetMask + 1), 0);
         for (int64_t id = 0; id < V; ++id) {
-            const uint64_t s = mix64((uint64_t)id * (uint64_t)n) & kSetMask;
+            const uint64_t s = avx::row_cache_mix((uint64_t)id * (uint64_t)n) & avx::kRowCacheSetMask;
             if (set_cnt[(size_t)s] < 255) ++set_cnt[(size_t)s];
         }
-        std::vector<int16_t> set_slot((size_t)(kSetMask + 1), -1);
+        std::vector<int16_t> set_slot((size_t)(avx::kRowCacheSetMask + 1), -1);
         int64_t picked = 0;
-        for (uint64_t s = 0; s <= kSetMask && picked < kTargetSets; ++s) {
+        for (uint64_t s = 0; s <= avx::kRowCacheSetMask && picked < kTargetSets; ++s) {
             if (set_cnt[(size_t)s] >= kMinPerSet)
                 set_slot[(size_t)s] = (int16_t)(picked++);
         }
@@ -757,7 +753,7 @@ bool row_tp8_stress_case(const Lib& lib, const std::string& dir, bool verbose) {
         }
         std::vector<int32_t> per_set_hot((size_t)kTargetSets, 0);
         for (int64_t id = 0; id < V; ++id) {
-            const uint64_t s = mix64((uint64_t)id * (uint64_t)n) & kSetMask;
+            const uint64_t s = avx::row_cache_mix((uint64_t)id * (uint64_t)n) & avx::kRowCacheSetMask;
             const int16_t t = set_slot[(size_t)s];
             if (t < 0) continue;
             if (per_set_hot[(size_t)t] < kHotPerSet) {
@@ -895,13 +891,14 @@ bool row_tp8_stress_case(const Lib& lib, const std::string& dir, bool verbose) {
     const bool pass = tot_bad == 0 && tot_ref == 0 && tot_fail == 0 && evicted;
     if (verbose || !pass)
         std::printf("  %s in %s: 8 ranks (A:%lldx%lld B:%lldx%lld C:%lldx%lld/%lld, "
-                    "phase_c_reads=%llu pool_distinct=%zu), "
+                    "phase_c_reads=%llu pool_distinct=%zu%s), "
                     "rows wrong %lld, refused %lld, failed %lld %s\n",
                     what, dir.c_str(),
                     (long long)kPrefillCalls, (long long)kPrefillM,
                     (long long)kHitCalls, (long long)kPrefillM,
                     (long long)kEvictCalls, (long long)kHotM, (long long)kEvictM,
                     (unsigned long long)phase_c_reads, pool_distinct,
+                    evicted ? "" : ", eviction check failed: expected >2x pool_distinct",
                     (long long)tot_bad, (long long)tot_ref, (long long)tot_fail,
                     pass ? "ok" : "FAIL");
     else
