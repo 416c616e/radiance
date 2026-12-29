@@ -120,9 +120,10 @@ __device__ __forceinline__ void r2d_ar_handshake(const R2dArWidePeers<S, NPEERS>
     }
   }
   if (tid < NPEERS) {
+    const int prank = peers.rank[tid];
     const unsigned int* f = shared_mb
-        ? &my_flags[((size_t)b * WS + peers.rank[tid]) * 16]
-        : &my_flags[(size_t)b * WS + peers.rank[tid]];
+        ? &my_flags[((size_t)b * WS + prank) * 16]
+        : &my_flags[(size_t)b * WS + prank];
     unsigned long long z = 0;
     while ((int)(r2d_ar_load_sys_rlx(f) - val) < 0) {
       if (z >= 8) __builtin_amdgcn_s_sleep(1);
@@ -209,7 +210,8 @@ __device__ __forceinline__ void r2d_ar_ts4_barrier_body(const R2dArWidePeers<S, 
       r2d_ar_store_sys_rlx(&peers.flags[p][rank], val);
   }
   if (tid < 3u) {
-    const unsigned int* f = &my_flags[peers.rank[tid]];
+    const int prank = (int)tid < rank ? (int)tid : (int)tid + 1;
+    const unsigned int* f = &my_flags[prank];
     unsigned long long z = 0;
     while ((int)(r2d_ar_load_sys_rlx(f) - val) < 0) {
       __builtin_amdgcn_s_sleep(2);

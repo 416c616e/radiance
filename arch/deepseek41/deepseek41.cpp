@@ -352,14 +352,8 @@ struct Layer {
     int tap_col = -1;
     /* A DSpark stage's context pass: its window key from the projected trunk rows. */
     rad_op d_kv = 0, d_kvn = 0, d_kvrope = 0, d_kvq = 0, d_kvst = 0, d_kv_f = 0;
-    /* A GLP control vector at the fold site (core/cvec.cpp, read_glp), declared where the loaded
-     * vector steers: cv_fold projects the mean of the streams post_f leaves (direction l),
-     * cv_attn the summed attention output (direction l + 1, GLP's companion writer), and cv_cn
-     * redoes the collapse + norm the previous layer's fused post wrote from the unprojected
-     * streams. */
-    rad_op cv_fold = 0, cv_cn = 0;
-    const float* cv_dir = nullptr;
-    HcProject cv_attn{};
+    HcProject attn_proj{};
+    HcProject proj{};
 };
 
 /* The DSpark block drafter (the checkpoint's mtp.0 .. mtp.{n-1}; official inference/model.py DSparkBlock,
@@ -536,7 +530,6 @@ struct Model {
     rad_op pcn_fin = 0;  /* the last post_f + contract + fnorm fused, or 0 */
     /* The loaded control vector (RadBuildCtx::cvec) and its rows' switch, or null and 0. */
     const RadControlVector* cvec = nullptr;
-    rad_buf cv_on = 0;
     Dsp dsp{};
     /* The checkpoint is DeepSeek's release (is_release): the name map reads its tensors by
      * inference/model.py's names (ckpt_name), `n_stage` DSpark stages (mtp.*) after the trunk. */
@@ -554,6 +547,7 @@ struct Model {
      * columns left, and ekv's rows end in world * e_cols - (hc + 1) * D columns nothing reads.
      * Wider steps run the replicated projection. 0 at one rank. */
     int64_t e_cols = 0, e_n = 0;
+    rad_buf proj_on = 0, row_gates = 0;
     /* The trims declare applies (kTrim*, from step_trims, or RADIANCE_DS41_STEP_TRIM). */
     int trim = 0;
     /* kTrimOnes: the shared arm's ones plane filled once a step, not once a layer. */
@@ -2093,23 +2087,17 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     if (!m.zero) {
         L.attn_norm = w("blk.%d.attn_norm.weight", RAD_F32, { D });
         /* The previous layer's post_f writes h0 straight into this collapse unless an Engram
-         * block (above) rewrites h0 between them. */
-        if (l > 0 && !L.e_ids)
+         * block (above) rewrites h0 between them, or the previous layer's post_f is steered. */
+        const bool prev_post_steered = l > 0 && HcProject::layer_active(m.cvec, l - 1);
+        if (l > 0 && !L.e_ids && !prev_post_steered)
             L.pcn_a = post_collapse_norm(b, m, T, L.attn_norm, m.act.x, m.h1, m.h0, m.pre_f,
                                          m.xcol, m.xn);
-        if (l > 0 && !L.e_ids && ar_pcn_world(m))
+        if (l > 0 && !L.e_ids && !prev_post_steered && ar_pcn_world(m))
             L.ar_pcn_a = ar_post_collapse_norm(b, m, T, 0, L.attn_norm, m.act.x, m.h1, m.post,
                                                m.comb, m.h0, m.pre_f, m.xcol, m.xn);
         if (!L.pcn_a) L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
-        /* pcn_a collapses the streams before the previous layer's fold projects them; a steered
-         * step collapses them again after it. */
-        if (L.pcn_a && m.cv_on && HcProject::layer_active(m.cvec, l - 1) &&
-            !(L.cv_cn = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn))) {
-            fprintf(stderr, "radiance: deepseek41: no mhc_collapse_rmsnorm beside the fused "
-                            "post -- this rank cannot serve the control vector\n");
-            return RAD_E_UNSUPPORTED;
-        }
-    } else if (l > 0 && !L.e_ids && ar_pcn_world(m)) {
+    } else if (l > 0 && !L.e_ids && ar_pcn_world(m) &&
+               !HcProject::layer_active(m.cvec, l - 1)) {
         /* The fused form is a collective: every rank launches that kernel or none does. Every
          * attention-zero rank declares it too, with the attention norm's gain it otherwise
          * never loads; nothing on this rank reads the xn it writes, and its collapse stands in
@@ -2440,13 +2428,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                          RAD_STR("dtype", "bf16"), RAD_INT("exact", g.wire_exact),
                          RAD_INT("min_bytes", g.wire_min_bytes) },
                        {}, { m.attn_out }, { m.attn_out });
-    /* GLP's companion writer: the attention output, summed over the ranks, along direction l + 1,
-     * the row the reference readers arm on layer l's writer and so the one GLP files are calibrated
-     * with. Every rank projects the same sum, so no collective is added and the ranks' streams stay
-     * equal. */
-    if (m.cv_on)
-        DS_TRY(L.cv_attn.declare(b, nm.f("blk.%d.cv_attn", l), g, l + 1, m.cvec, m.cv_on,
-                                 m.attn_out, 1));
+    if (m.cvec && m.proj_on)
+        DS_TRY(L.attn_proj.declare_attn_writer(b, nm.f("blk.%d.attn_proj", l), g, l, m.cvec,
+                                               m.proj_on, m.attn_out));
     L.post_a = op(b, "mhc_post", hcp, {}, { m.attn_out, m.h0, m.post, m.comb }, { m.h1 });
 
     /* ---- the ffn connection and the MoE */
@@ -2456,8 +2440,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     L.mix_f = op(b, "mhc_mix", mixp, { L.hc_f_fn, L.hc_f_scale, L.hc_f_base }, { m.h1 },
                  { m.pre_f, m.post, m.comb });
     L.ffn_norm = w("blk.%d.ffn_norm.weight", RAD_F32, { D });
-    L.pcn_f = post_collapse_norm(b, m, T, L.ffn_norm, m.attn_out, m.h0, m.h1, m.pre_a, m.xcol,
-                                 m.act.x);
+    if (!L.attn_proj.steered())
+        L.pcn_f = post_collapse_norm(b, m, T, L.ffn_norm, m.attn_out, m.h0, m.h1, m.pre_a, m.xcol,
+                                     m.act.x);
     /* Three ranks, opted in (ar_pcn_world), the attention's all-reduce goes into it as the MoE's
      * goes into ar_pcn_a. Every rank declares pcn_f, so every rank declares this collective.
      * Not at four ranks, whose program stays the stock one. */
@@ -2498,18 +2483,14 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
     DS_TRY(declare_experts(b, m, L, l, s, m.mw, false));
     L.post_f = op(b, "mhc_post", hcp, {}, { m.act.x, m.h1, m.post, m.comb }, { m.h0 });
-    /* GLP's fold site: the streams post_f leaves, before the next layer's Engram and collapse
-     * read them. direction.l steers the fold that takes layer l's FFN write. */
-    if (m.cv_on && HcProject::layer_active(m.cvec, l)) {
-        L.cv_dir = m.cvec->dir + (size_t)l * (size_t)D;
-        L.cv_fold = op(b, "hc_project_mean",
-                       { RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_INT("hc", c.hc),
-                         RAD_F64("scale", (double)m.cvec->scales[(size_t)l]), RAD_STR("dtype", "bf16") },
-                       {}, { m.h0, m.cv_on }, { m.h0 });
-        if (!L.cv_fold) {
-            fprintf(stderr, "radiance: deepseek41: hc_project_mean resolves to no kernel -- this "
-                            "rank cannot serve the control vector\n");
-            return RAD_E_UNSUPPORTED;
+    if (m.cvec && m.proj_on) {
+        DS_TRY(L.proj.declare(b, nm.f("blk.%d.proj", l), g, l, m.cvec, m.proj_on, m.h0, c.hc, 0,
+                              m.row_gates, /*allow_hc_fold=*/true));
+        if (m.cvec->glp_hook_point == RAD_GLP_HOOK_HC_FOLD && HcProject::layer_active(m.cvec, l) &&
+            (!L.proj.steered() || !L.attn_proj.steered())) {
+            fprintf(stderr, "radiance: deepseek41: layer %d failed atomic pairing of fold and "
+                            "companion attention writer\n", l);
+            return RAD_E_INVAL;
         }
     }
     return RAD_OK;
@@ -3231,15 +3212,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     DS_TRY(ep_order_build(b, m, ctx->expert_split));
     DS_TRY(buffers(b, m));
     m.cvec = ctx->cvec;
-    m.cv_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec);
-    /* The fold and the writer sit in the trunk only. The DSpark drafter's stages would draft from
-     * unfolded streams (GLP's reference reader folds them too), so the two are not served together;
-     * `num-speculative-tokens: 0` serves the vector. */
-    if (m.cv_on && m.dsp.on) {
-        fprintf(stderr, "radiance: deepseek41: a GLP control vector is not served beside the DSpark "
-                        "drafter, whose stages it does not fold; set num-speculative-tokens: 0\n");
-        return RAD_E_UNSUPPORTED;
-    }
     if (m.index_decode_shardq) {
         m.index_decode_fill = op(b, "fill",
             { RAD_RANGE("M", 1, kIndexDecodeShardLocalRows), RAD_INT("n", c.itopk),
@@ -3370,6 +3342,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.tok_map = op(b, "token_map", { RAD_RANGE("M", 1, T), RAD_INT("n_vocab", c.n_vocab) },
                        { m.tmap }, {}, { m.ctok });
     }
+    m.cvec = ctx->cvec;
+    if (m.cvec) {
+        m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec, c.hc);
+        m.row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, m.cvec);
+        /* The fold and the writer sit in the trunk only. The DSpark drafter's stages would draft from
+         * unfolded streams (GLP's reference reader folds them too), so the two are not served together;
+         * `num-speculative-tokens: 0` serves the vector. */
+        if (m.proj_on && m.dsp.on) {
+            fprintf(stderr, "radiance: deepseek41: a GLP control vector is not served beside the DSpark "
+                            "drafter, whose stages it does not fold; set num-speculative-tokens: 0\n");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
     m.layers.resize((size_t)c.n_layer);
     if (ctx->calib_dir && ctx->calib_dir[0]) {
         m.calib_lo = ctx->calib_layer_lo;
@@ -3405,14 +3390,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.layers[i].moe.ar_out_rows = kArPcnMaxRows;
         }
     }
-    m.pcn_fin = post_collapse_norm(b, m, T, m.final_gain, m.act.x, m.h1, m.h0, m.pre_f, m.xcol,
-                                   m.final_hidden);
-    /* A steered step collapses the last fold's streams again, as cv_cn does (pcn_fin read them
-     * before it). */
-    const bool fin_redo = m.cv_on && HcProject::layer_active(m.cvec, c.n_layer - 1);
-    if (!m.pcn_fin || fin_redo)
+    if (!HcProject::layer_active(m.cvec, c.n_layer - 1))
+        m.pcn_fin = post_collapse_norm(b, m, T, m.final_gain, m.act.x, m.h1, m.h0, m.pre_f, m.xcol,
+                                       m.final_hidden);
+    if (!m.pcn_fin)
         m.cn_fin = collapse_norm(b, m, T, m.final_gain, m.h0, m.pre_f, m.xcol, m.final_hidden);
-    if ((!m.pcn_fin || fin_redo) && !m.cn_fin) {
+    if (!m.pcn_fin && !m.cn_fin) {
         m.contract = op(b, "mhc_collapse",
                         { RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_INT("hc", c.hc), RAD_STR("dtype", "bf16") },
                         {}, { m.h0, m.pre_f }, { m.xcol });
@@ -3807,8 +3790,6 @@ static void step(RadCtx* x, const RadBatch* batch) {
     const auto* wb = kv_batch(batch, m.win);
     /* Some row takes the control vector: the steered ops are issued, and the rows whose switch is
      * 0 come through them unchanged. Otherwise the step is the one without a vector. */
-    const bool steer = m.cv_on && (batch->control_vector & 1);
-    bool fin_redo = false;
     if (!wb || !wb->block_table || !wb->slot_mapping) {
         rad_step_fail(x, "deepseek41: the window group has no block table");
         return;
@@ -4229,10 +4210,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
         }
         /* A wider step keeps the separate all-reduce, on every rank alike (kArPcnMaxRows), and so
          * does a steered one: the companion writer projects the sum before the post reads it. */
-        const bool cv_w = steer && L.cv_attn.op;
+        const bool cv_w = L.attn_proj.steered() && (batch->control_vector & 1);
         const bool ar_f = L.ar_pcn_f && T <= kArPcnMaxRows && !cv_w;
         if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(m.attn_out, T), RAD_NONE);
-        if (cv_w) L.cv_attn.step(x, batch, 0, T);
+        if (L.attn_proj.steered()) L.attn_proj.step(x, batch, 0, T);
         if (ar_f)
             RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
@@ -4286,22 +4267,9 @@ static void step(RadCtx* x, const RadBatch* batch) {
         else
             RAD_ISSUE_N(x, L.post_f, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T));
-        /* GLP's fold site, then the collapse + norm again where a fused post already read the
-         * streams (the attention-zero rank's fused form stands in for its col_a). */
-        if (steer && L.cv_fold) {
-            RAD_ISSUE_N(x, L.cv_fold, T, brows(m.h0, T), praw(L.cv_dir, RAD_F32, D),
-                        praw((const int32_t*)rad_buf_ptr(x, m.cv_on), RAD_I32, T));
-            if (!nx) {
-                fin_redo = m.pcn_fin != 0;
-            } else if (nx->cv_cn) {
-                RAD_ISSUE_N(x, nx->cv_cn, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
-                            RAD_W(nx->attn_norm), brows(m.xn, T));
-            } else if (m.zero && nx->ar_pcn_a && T <= kArPcnMaxRows) {
-                RAD_ISSUE_N(x, nx->col_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
-            }
-        }
+        if (L.proj.steered()) L.proj.step(x, batch, 0, T);
     }
-    if ((m.pcn_fin && !fin_redo) || tail_cut) {
+    if (m.pcn_fin || tail_cut) {
     } else if (m.cn_fin) {
         RAD_ISSUE_N(x, m.cn_fin, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
                     RAD_W(m.final_gain), brows(m.final_hidden, T));
@@ -4343,6 +4311,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* declare() honours shape_probe (probe_model): the core sizes the activation arena again at
      * smaller steps and lends the rest to the expert slab while steps are that small. */
     out->shape_probe_ok = 1;
+    out->control_vector_ok = 1;
     /* Chained launches: the decode step's kernels have chained forms. libr4d chains the rows only
      * this plugin issues, and the ones it shares with other plugins at RADIANCE_DS41_CHAIN=1
      * (rad_kernel_chain). */

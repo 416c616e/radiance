@@ -1381,14 +1381,25 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
         const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
         const int32_t* table = kvb ? kvb->block_table  : nullptr;
         const int32_t* used  = kvb ? kvb->seqused      : nullptr;
-        RAD_ISSUE_N(c, y.op_qn, T * m.g.n_head, brows(m.b_q, T), RAD_NONE, brows(m.b_q, T));
-        RAD_ISSUE_N(c, y.op_kn, T * m.g.n_head_kv, brows(m.b_k, T), RAD_NONE, brows(m.b_k, T));
-        if (y.rope) {
-            RAD_ISSUE(c, y.op_rq, brows(m.b_q, T), rope_posmc(m.g, batch, T));
-            RAD_ISSUE(c, y.op_rk, brows(m.b_k, T), rope_posmc(m.g, batch, T));
+        /* Same branch as the plain forward: with the fused qkv_norm_rope_kv_store
+         * the separate qn/kn/rope/kv ops are never declared, so issuing them
+         * here is a RAD_NULL_HANDLE fatal on the first overlapped prefill. */
+        if (y.op_qkv_store) {
+            RAD_ISSUE(c, y.op_qkv_store,
+                      brows(m.b_q, T), brows(m.b_k, T), brows(m.b_v, T),
+                      y.rope ? rope_posmc(m.g, batch, T) : RAD_NONE,
+                      RAD_NONE, RAD_NONE,
+                      praw(slot, RAD_I32, T), kv_cache(kg, (int)li));
+        } else {
+            RAD_ISSUE_N(c, y.op_qn, T * m.g.n_head, brows(m.b_q, T), RAD_NONE, brows(m.b_q, T));
+            RAD_ISSUE_N(c, y.op_kn, T * m.g.n_head_kv, brows(m.b_k, T), RAD_NONE, brows(m.b_k, T));
+            if (y.rope) {
+                RAD_ISSUE(c, y.op_rq, brows(m.b_q, T), rope_posmc(m.g, batch, T));
+                RAD_ISSUE(c, y.op_rk, brows(m.b_k, T), rope_posmc(m.g, batch, T));
+            }
+            RAD_ISSUE(c, y.op_kv, brows(m.b_k, T), brows(m.b_v, T), praw(slot, RAD_I32, T),
+                      kv_cache(kg, (int)li));
         }
-        RAD_ISSUE(c, y.op_kv, brows(m.b_k, T), brows(m.b_v, T), praw(slot, RAD_I32, T),
-                  kv_cache(kg, (int)li));
         RAD_ISSUE_N(c, y.op_attn, batch->max_q_len,
                     brows(m.b_q, T), kv_cache(kg, (int)li),
                     praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),

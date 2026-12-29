@@ -97,12 +97,12 @@ constexpr uint32_t kScatterSmall = 1024;
 
 /* The small sort's LDS (about 16 KiB), defined once for the standalone and fused kernels. NW is the
  * workgroup's wave count, which sizes the scan's exchange. */
-template <uint32_t NW>
+template <uint32_t NW, uint32_t MAX_T = kScatterSmall>
 struct ScatterLds {
     static constexpr uint32_t kTiles = (kMaxExpert + NW * kSortWave - 1) / (NW * kSortWave);
-    int32_t e[kScatterSmall];                    /* the slot list: expert in the slice, or -1 */
-    int32_t tk[kScatterSmall];                   /* the slot's ticket inside its expert's run */
-    int32_t run[kScatterSmall];                  /* slots grouped by expert, tickets' order */
+    int32_t e[MAX_T];                            /* the slot list: expert in the slice, or -1 */
+    int32_t tk[MAX_T];                           /* the slot's ticket inside its expert's run */
+    int32_t run[MAX_T];                          /* slots grouped by expert, tickets' order */
     int32_t cnt[kMaxExpert + 1];
     int32_t off[kMaxExpert + 1];
     int32_t wt[kTiles][NW];                      /* each wave's total, a slot per tile */
@@ -126,10 +126,10 @@ __device__ __forceinline__ int32_t wave_incl_scan_i32(int32_t x, uint32_t lane) 
  *
  * INV also writes the inverse: `inv[i]` is slot i's row in `sorted`, -1 for a dropped slot, the
  * table moe_gather would otherwise build from `sorted`. */
-template <uint32_t NW, bool INV = false>
+template <uint32_t NW, bool INV = false, uint32_t MAX_T = kScatterSmall>
 __device__ __forceinline__ void scatter_small_place(
     int32_t* __restrict__ sorted, int32_t* __restrict__ off, int32_t* __restrict__ cnt,
-    uint32_t T, uint32_t n_expert, ScatterLds<NW>& sl, int32_t* __restrict__ inv = nullptr) {
+    uint32_t T, uint32_t n_expert, ScatterLds<NW, MAX_T>& sl, int32_t* __restrict__ inv = nullptr) {
     const uint32_t tid = threadIdx.x, lane = tid % kSortWave, wave = tid / kSortWave;
 
     for (uint32_t i = tid; i < T; i += blockDim.x) {

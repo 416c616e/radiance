@@ -720,6 +720,7 @@ struct ReadRing {
                    long long stride, uint8_t* bounce) {
         const long long A = tf.align();
         const int tfd = tf.fd();
+        if (fd < 0 && !ring_sync_mode()) return RAD_E_IO;
         if (ring_sync_mode()) {
             for (unsigned i = 0; i < count; ++i) {
                 const long long a   = (long long)r[i].key & ~(A - 1);
@@ -768,7 +769,94 @@ struct ReadRing {
         }
         return status;
     }
+
+    /* Advises the kernel to asynchronously read `count` 4 KiB file pages (`page_offs`, sorted &
+     * unique) into the page cache via IORING_OP_FADVISE (POSIX_FADV_WILLNEED). Purely advisory:
+     * errors are ignored so correctness never depends on it. Used to overlap per-row scale page
+     * reads with O_DIRECT code reads instead of stalling on serial major page faults at decode. */
+    void fadvise_willneed(int tfd, const long long* page_offs, size_t count) {
+        if (tfd < 0 || count == 0) return;
+        if (ring_sync_mode()) {
+            for (size_t i = 0; i < count; ++i)
+                (void)::posix_fadvise(tfd, (off_t)page_offs[i], 4096, POSIX_FADV_WILLNEED);
+            return;
+        }
+        if (fd < 0) return;
+        size_t pos = 0;
+        while (pos < count) {
+            const unsigned batch =
+                (unsigned)(count - pos < entries ? count - pos : entries);
+            unsigned tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+            for (unsigned i = 0; i < batch; ++i) {
+                const unsigned idx = tail & *sq_mask;
+                io_uring_sqe* s = &sqes[idx];
+                std::memset(s, 0, sizeof *s);
+                s->opcode         = IORING_OP_FADVISE;
+                s->fd             = tfd;
+                s->off            = (uint64_t)page_offs[pos + i];
+                s->len            = 4096;
+                s->fadvise_advice = POSIX_FADV_WILLNEED;
+                s->user_data      = ~0ULL;
+                sq_array[idx]     = idx;
+                ++tail;
+            }
+            __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
+            unsigned to_submit = batch, got = 0;
+            while (got < batch) {
+                const long rc = syscall(__NR_io_uring_enter, fd, to_submit, batch - got,
+                                        IORING_ENTER_GETEVENTS, nullptr, (size_t)0);
+                if (rc < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
+                    shut();
+                    (void)init();
+                    return;
+                }
+                if (rc > 0) to_submit -= (unsigned)rc < to_submit ? (unsigned)rc : to_submit;
+                unsigned h = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
+                const unsigned tl = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+                got += tl - h;
+                __atomic_store_n(cq_head, tl, __ATOMIC_RELEASE);
+            }
+            pos += batch;
+        }
+    }
 };
+
+/* File offset of the per-row scale plane inside `tf` (or -1 if absent or outside `tf`'s mapping),
+ * along with its per-row byte step. Using the file offset on `tf.fd()` (never a mapped VA) keeps
+ * background AheadReader threads safe even if another mapping unmaps concurrently. */
+inline bool scale_file_layout(const TableFile& tf, const avx::RowGather& q,
+                              long long* scale_off_out, size_t* scale_step_out) {
+    if (!q.row_scale || !q.row_scale->scale || q.row_scale->stride <= 0) return false;
+    const int bits = rad_dtype_bits(q.row_scale->dtype);
+    if (bits <= 0 || (bits & 7) != 0) return false;
+    const size_t step = (size_t)q.row_scale->stride * (size_t)(bits / 8);
+    const uint8_t* sp = static_cast<const uint8_t*>(q.row_scale->scale);
+    const size_t total = (size_t)q.n_vocab * step;
+    if (sp < tf.lo || sp + total > tf.hi) return false;
+    *scale_off_out  = tf.off + (long long)(sp - tf.lo);
+    *scale_step_out = step;
+    return true;
+}
+
+inline void advise_scale_pages_for_reads(const TableFile& tf, ReadRing& rr,
+                                         long long base, long long row_bytes,
+                                         long long scale_off, size_t scale_step,
+                                         const SpanRead* reads, size_t count) {
+    if (scale_off < 0 || scale_step == 0 || count == 0) return;
+    static thread_local std::vector<long long> pages;
+    pages.clear();
+    pages.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        const long long id = ((long long)reads[i].key - base) / row_bytes;
+        if (id < 0) continue;
+        const long long pg = (scale_off + id * (long long)scale_step) & ~4095LL;
+        pages.push_back(pg);
+    }
+    if (pages.empty()) return;
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    rr.fadvise_willneed(tf.fd(), pages.data(), pages.size());
+}
 
 /* This thread's ring, created on its first gather over a file and destroyed at thread exit (each
  * rank thread has its own, so they never contend). Null if it could not be made, with the errno in
@@ -1429,8 +1517,15 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
         }
     };
 
+    long long scale_off = -1;
+    size_t    scale_step = 0;
+    const bool have_scale_file = scale_file_layout(tf, q, &scale_off, &scale_step);
+
     claim_range(my_lo, my_hi);
     if (!g.reads.empty()) {
+        if (have_scale_file)
+            advise_scale_pages_for_reads(tf, rr, base, n, scale_off, scale_step,
+                                         g.reads.data(), g.reads.size());
         const int rs = read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne,
                                         decode, lut, q.out, x_ld);
         if (rs != RAD_OK) return rs;
@@ -1440,6 +1535,9 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
         claim_range(0, my_lo);
         claim_range(my_hi, M);
         if (!g.reads.empty()) {
+            if (have_scale_file)
+                advise_scale_pages_for_reads(tf, rr, base, n, scale_off, scale_step,
+                                             g.reads.data(), g.reads.size());
             const int rs = read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne,
                                             decode, lut, q.out, x_ld);
             if (rs != RAD_OK) return rs;
@@ -1702,6 +1800,9 @@ struct AheadJob {
     std::shared_ptr<OpenFile> file;
     std::shared_ptr<RowCache> rc;
     long long                 n  = 0;
+    long long                 base = 0;
+    long long                 scale_file_off = -1;
+    size_t                    scale_step = 0;
     std::vector<uint64_t>     keys;
     bool                      retry = false;            /* the keys a full set refused once already */
     const AheadStream*        stream = nullptr;
@@ -1796,6 +1897,24 @@ struct AheadReader {
                 else if (f == RowCache::NONE && !j.retry)
                     retry.push_back(j.keys[i]);
             }
+            /* Advise per-row scale pages into the OS page cache BEFORE reading codes on prefill
+             * chunks (>= 1024 keys) so NVMe fetches both in parallel; skipped on small decode jobs
+             * where IORING_OP_FADVISE io-wq dispatch overhead outweighs resident scale lookups. */
+            if (j.scale_file_off >= 0 && j.scale_step > 0 && j.keys.size() >= 1024) {
+                static thread_local std::vector<long long> spages;
+                spages.clear();
+                spages.reserve(j.keys.size());
+                for (uint64_t k : j.keys) {
+                    const long long id = ((long long)k - j.base) / j.n;
+                    if (id < 0) continue;
+                    spages.push_back((j.scale_file_off + id * (long long)j.scale_step) & ~4095LL);
+                }
+                if (!spages.empty()) {
+                    std::sort(spages.begin(), spages.end());
+                    spages.erase(std::unique(spages.begin(), spages.end()), spages.end());
+                    rr->fadvise_willneed(j.file->fd, spages.data(), spages.size());
+                }
+            }
             /* Every read has a slot, so nothing is decoded and there is no output; a failed read
              * releases every claim not yet published. */
             stream_publish(*j.file, *j.rc, *rr, g, g.reads.data(), g.reads.size(), j.n, kReaderBatch);
@@ -1803,7 +1922,9 @@ struct AheadReader {
                 std::lock_guard<std::mutex> lk(mu);
                 if (!j.file->cancelled.load(std::memory_order_acquire)) {
                     AheadJob r;
-                    r.file = j.file; r.rc = j.rc; r.n = j.n; r.keys = std::move(retry); r.retry = true;
+                    r.file = j.file; r.rc = j.rc; r.n = j.n; r.base = j.base;
+                    r.scale_file_off = j.scale_file_off; r.scale_step = j.scale_step;
+                    r.keys = std::move(retry); r.retry = true;
                     r.stream = j.stream;
                     urgent.push_front(std::move(r));
                     cv.notify_all();
@@ -1869,10 +1990,16 @@ void read_ahead(const TableFile& tf, const std::shared_ptr<RowCache>& rc, const 
         from = 0;
     }
     st->ids.assign(w, w + na);
+    long long scale_off = -1;
+    size_t    scale_step = 0;
+    (void)scale_file_layout(tf, q, &scale_off, &scale_step);
     AheadJob j;
     j.file = tf.file;
     j.rc = rc;
     j.n  = q.row_bytes;
+    j.base = base;
+    j.scale_file_off = scale_off;
+    j.scale_step = scale_step;
     j.stream = st;
     j.keys.reserve(kJobRows);
     for (long long m = from; m < na; ++m) {

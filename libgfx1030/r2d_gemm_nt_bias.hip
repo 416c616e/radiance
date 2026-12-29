@@ -11,6 +11,8 @@
 // the roundings and the activation forms (gelu erf, gelu_tanh). `res` may be the output
 // itself: each element is read by the lane that overwrites it.
 #include "r2d.h"
+#include "r2d_chain.h"
+#include "r2d_emit.h"
 #include "r2d_gemm_args.h"
 #include "r2d_common.h"
 #include "r2d_gdn_wmma.h"
@@ -48,13 +50,14 @@ __device__ __forceinline__ float nb_act(int act, float t) {
 
 // 64 x (WN*32) x 32 non-DPP full-rate v_dot2c_f32_f16 double-buffered LDS prefill kernel.
 // WN=4 -> 64x128 (256 thr, 24 KiB LDS), WN=2 -> 64x64 (128 thr, 16 KiB LDS).
-template <int WN>
+template <int WN, class CH = R2dUnchained>
 __global__ __launch_bounds__(2 * WN * 32) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void r2d_gemm_nt_bias_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
     const void* __restrict__ Bias, const unsigned short* __restrict__ Res,
     __hip_bfloat16* __restrict__ C, int M, int K, int N,
     int lda, int ldw, int ldc, int ldr, int act, int bias_f32, int has_res) {
+  if constexpr (CH::on) r2d_chain_wait();
   constexpr int BM = 64, BN = WN * 32, NTHR = 2 * WN * 32, AL = 256 / NTHR;
   __shared__ __attribute__((aligned(16))) unsigned int sA[2][16][64];
   __shared__ __attribute__((aligned(16))) unsigned int sW[2][16][BN];
@@ -189,25 +192,177 @@ void r2d_gemm_nt_bias_kernel(
       }
     }
   }
+  if constexpr (CH::on) r2d_chain_done();
+}
+
+/* Decode kernel (M <= 16, K % 8 == 0): 8 waves/block (256 threads), 1 output column per wave,
+ * non-temporal 16-byte global weight loads (preserving L0 for A), shared-memory A staging for
+ * MT >= 4 (473 GB/s on cold GDDR6 at M=8), pre-chain weight prefetch, exact BF16->FP32 FMA
+ * accumulation, DPP r2d_wave_sum, and exact 3-RNE-rounding bias + act + res epilogue. */
+template <int MT, bool LDS_A, class CH>
+__global__ __launch_bounds__(256)
+void r2d_gemm_nt_bias_decode_kernel(
+    const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
+    const void* __restrict__ Bias, const unsigned short* __restrict__ Res,
+    __hip_bfloat16* __restrict__ C, int M, int K, int N,
+    int lda, int ldw, int ldc, int ldr, int act, int bias_f32, int has_res) {
+  __shared__ __attribute__((aligned(16))) unsigned short sA[LDS_A ? MT : 1][LDS_A ? 256 : 1];
+  const int tid  = (int)threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int n    = (int)blockIdx.x * 8 + wave;
+  const bool live = (n < N);
+  const int n_safe = live ? n : (N - 1);
+
+  typedef __bf16 nb_bf162 __attribute__((ext_vector_type(2)));
+  const unsigned short* wn = W + (size_t)n_safe * ldw;
+  const unsigned short* ar[MT];
+#pragma unroll
+  for (int i = 0; i < MT; ++i)
+    ar[i] = A + (size_t)(i < M ? i : M - 1) * lda;
+
+  float acc[MT];
+#pragma unroll
+  for (int i = 0; i < MT; ++i) acc[i] = 0.0f;
+
+  const int k_off = lane * 8;
+  const int niter = K / 256;
+  const int rem   = K - niter * 256;
+
+  /* Prefetch the first weight tile before waiting on the chain: W is static, A is producer output. */
+  r2d_u32x4 wv0{};
+  if (niter > 0) wv0 = __builtin_nontemporal_load((nb_g4u)(wn + k_off));
+  else if (rem > 0 && k_off < rem) wv0 = __builtin_nontemporal_load((nb_g4u)(wn + k_off));
+
+  if constexpr (CH::on) r2d_chain_wait();
+
+  auto dot_vec8_g = [&](const r2d_u32x4& wv, int k) {
+    const nb_bf162* wp = (const nb_bf162*)&wv;
+#pragma unroll
+    for (int i = 0; i < MT; ++i) {
+      const r2d_u32x4 av = *(nb_g4u)(ar[i] + k);
+      const nb_bf162* ap = (const nb_bf162*)&av;
+#pragma unroll
+      for (int p = 0; p < 4; ++p)
+        acc[i] = r2d_fdot2_f32_bf16(ap[p], wp[p], acc[i]);
+    }
+  };
+
+  if constexpr (LDS_A) {
+    if (niter > 0) {
+      r2d_u32x4 wv = wv0;
+      for (int t = 0; t < niter; ++t) {
+        const int kb = t * 256;
+        r2d_u32x4 wv_next{};
+        if (t + 1 < niter) wv_next = __builtin_nontemporal_load((nb_g4u)(wn + kb + 256 + k_off));
+        for (int idx = tid; idx < MT * 32; idx += 256) {
+          const int r = idx >> 5, c = (idx & 31) * 8;
+          *(r2d_u32x4*)(&sA[r][c]) = *(nb_g4u)(ar[r] + kb + c);
+        }
+        __syncthreads();
+        const nb_bf162* wp = (const nb_bf162*)&wv;
+#pragma unroll
+        for (int i = 0; i < MT; ++i) {
+          const r2d_u32x4 av = *(const r2d_u32x4*)(&sA[i][k_off]);
+          const nb_bf162* ap = (const nb_bf162*)&av;
+#pragma unroll
+          for (int p = 0; p < 4; ++p)
+            acc[i] = r2d_fdot2_f32_bf16(ap[p], wp[p], acc[i]);
+        }
+        if (t + 1 < niter) __syncthreads();
+        wv = wv_next;
+      }
+    }
+    if (rem > 0 && k_off < rem) {
+      const int k = niter * 256 + k_off;
+      const r2d_u32x4 wv = (niter > 0) ? __builtin_nontemporal_load((nb_g4u)(wn + k)) : wv0;
+      dot_vec8_g(wv, k);
+    }
+  } else {
+    if (niter > 0) {
+      r2d_u32x4 wv = wv0;
+      for (int t = 0; t < niter; ++t) {
+        const int k = t * 256 + k_off;
+        r2d_u32x4 wv_next{};
+        if (t + 1 < niter) wv_next = __builtin_nontemporal_load((nb_g4u)(wn + k + 256));
+        dot_vec8_g(wv, k);
+        wv = wv_next;
+      }
+    }
+    if (rem > 0 && k_off < rem) {
+      const int k = niter * 256 + k_off;
+      const r2d_u32x4 wv = (niter > 0) ? __builtin_nontemporal_load((nb_g4u)(wn + k)) : wv0;
+      dot_vec8_g(wv, k);
+    }
+  }
+
+  if (live) {
+    const float bv = bias_f32 ? ((const float*)Bias)[n]
+                              : bf16_to_f32(((const unsigned short*)Bias)[n]);
+#pragma unroll
+    for (int i = 0; i < MT; ++i) {
+      if (i < M) {
+        const float v = r2d_wave_sum(acc[i]);
+        if (lane == 0) {
+          float t = bf16_to_f32(f32_to_bf16(v + bv));
+          if (act) t = bf16_to_f32(f32_to_bf16(nb_act(act, t)));
+          if (has_res)
+            t = bf16_to_f32(f32_to_bf16(bf16_to_f32(Res[(size_t)i * ldr + n]) + t));
+          C[(size_t)i * ldc + n] = (__hip_bfloat16)t;
+        }
+      }
+    }
+  }
+  if constexpr (CH::on) r2d_chain_done();
 }
 
 static int gemm_nt_bias_launch(long a, long w, long bias, long res, long c, int M, int K, int N,
                                int lda, int ldw, int ldc, int ldr, int act, int bias_f32,
-                               int has_res, long stream) {
+                               int has_res, RadStream st, bool chain) {
   if (M < 1 || N < 1 || K < 8 || (K % 8)) return -1;
   if ((long long)M * lda >= (1ll << 32) || (long long)N * ldw >= (1ll << 32)) return -1;
-  const long long g128 = (long long)((N + 127) / 128) * ((M + 63) / 64);
   auto Ap = (const unsigned short*)a; auto Wp = (const unsigned short*)w;
   auto Rp = (const unsigned short*)res; auto Cp = (__hip_bfloat16*)c;
-  hipStream_t st = (hipStream_t)stream;
+  if (M <= 16 && (lda % 8 == 0) && (ldw % 8 == 0) && ((a & 15L) == 0) && ((w & 15L) == 0)) {
+    dim3 grid((unsigned)((N + 7) / 8), 1u), block(256u);
+#define NB_EMIT(MT_, LA_)                                                                          \
+    (chain ? R2D_EMIT(st, (r2d_gemm_nt_bias_decode_kernel<MT_, LA_, r4dchain>), grid, block, 0,    \
+                      Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act,         \
+                      bias_f32, has_res)                                                           \
+           : R2D_EMIT(st, (r2d_gemm_nt_bias_decode_kernel<MT_, LA_, R2dUnchained>), grid, block, 0,\
+                      Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act,         \
+                      bias_f32, has_res))
+    int rc = RAD_OK;
+    if (M == 1)       rc = NB_EMIT(1,  false);
+    else if (M == 2)  rc = NB_EMIT(2,  false);
+    else if (M <= 4)  rc = NB_EMIT(4,  true);
+    else if (M <= 8)  rc = NB_EMIT(8,  true);
+    else              rc = NB_EMIT(16, true);
+#undef NB_EMIT
+    if (rc != RAD_OK) return 1;
+    return (int)hipGetLastError();
+  }
+  const long long g128 = (long long)((N + 127) / 128) * ((M + 63) / 64);
   if (g128 >= 36) {
-    dim3 grid((N + 127) / 128, (M + 63) / 64), block(256);
-    hipLaunchKernelGGL((r2d_gemm_nt_bias_kernel<4>), grid, block, 0, st,
-        Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act, bias_f32, has_res);
+    dim3 grid((unsigned)((N + 127) / 128), (unsigned)((M + 63) / 64)), block(256u);
+    int rc = chain
+        ? R2D_EMIT(st, (r2d_gemm_nt_bias_kernel<4, r4dchain>), grid, block, 0,
+                   Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act,
+                   bias_f32, has_res)
+        : R2D_EMIT(st, (r2d_gemm_nt_bias_kernel<4, R2dUnchained>), grid, block, 0,
+                   Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act,
+                   bias_f32, has_res);
+    if (rc != RAD_OK) return 1;
   } else {
-    dim3 grid((N + 63) / 64, (M + 63) / 64), block(128);
-    hipLaunchKernelGGL((r2d_gemm_nt_bias_kernel<2>), grid, block, 0, st,
-        Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act, bias_f32, has_res);
+    dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64)), block(128u);
+    int rc = chain
+        ? R2D_EMIT(st, (r2d_gemm_nt_bias_kernel<2, r4dchain>), grid, block, 0,
+                   Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act,
+                   bias_f32, has_res)
+        : R2D_EMIT(st, (r2d_gemm_nt_bias_kernel<2, R2dUnchained>), grid, block, 0,
+                   Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act,
+                   bias_f32, has_res);
+    if (rc != RAD_OK) return 1;
   }
   return (int)hipGetLastError();
 }
@@ -255,10 +410,11 @@ extern "C" int r2d_rad_gemm_nt_bias(const RadArgs* a, RadStream s) {
     if (M <= 0 || Ma < M || Mw < N || (has_res && Mr2 < M)) return R2D_NO(RAD_E_SHAPE);
     if (!r2d_aligned(A->data, 16)) return R2D_NO(RAD_E_ALIGN);
 
+    const bool chain = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
     const int e = gemm_nt_bias_launch(r2d_addr(A), r2d_addr(W), r2d_addr(B),
                                       has_res ? r2d_addr(R) : 0, r2d_addr(Y),
                                       (int)M, (int)K, (int)N, (int)lda, (int)ldw, (int)ldc,
                                       (int)ldr, act, B->dtype == RAD_F32, has_res ? 1 : 0,
-                                      (long)(uintptr_t)s);
+                                      s, chain);
     return e == 0 ? RAD_OK : R2D_NO(e < 0 ? RAD_E_SHAPE : RAD_E_DEVICE);
 }

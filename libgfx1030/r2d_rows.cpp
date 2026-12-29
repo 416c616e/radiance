@@ -78,8 +78,43 @@
  * the key renames are marked.
  */
 
+static const RadConstraint cHcGlp[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("rank", 1), C_LE("rank", 64),
+    C_GE("mode", 0), C_LE("mode", 1),
+    C_GE("stream_conv", 0), C_LE("stream_conv", 3),
+    C_GE("clamp", 0), C_LE("clamp", 1),
+    C_IN("dtype", "bf16"),
+};
+
 static const RadConstraint cHcProject[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHcCastRoute[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("n_routes", 1), C_LE("n_routes", 16), C_GE("max_slots", 1),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHcCastAdd[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("n_routes", 1), C_LE("n_routes", 16), C_GE("n_experts", 1), C_LE("n_experts", 16),
+    C_GE("max_slots", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHcTokenGate[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("n_gates", 1), C_LE("n_gates", RAD_CONTROL_VECTOR_MAX_TOKEN_GATES),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHcTokenGatePid[] = {
+    C_GE("M", 1), C_GE("n_gates", 1), C_LE("n_gates", RAD_CONTROL_VECTOR_MAX_TOKEN_GATES),
+    C_GE("max_slots", 1), C_GE("pid_hist", 1),
+};
+static const RadConstraint cHcCastTgateAdd[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("n_routes", 1), C_LE("n_routes", 16), C_GE("n_experts", 1), C_LE("n_experts", 16),
+    C_GE("max_slots", 1),
+    C_GE("n_gates", 1), C_LE("n_gates", RAD_CONTROL_VECTOR_MAX_TOKEN_GATES),
+    C_IN("dtype", "bf16"),
 };
 
 /* ---- Mistral 5 / NemoChonk (r2d_nemochonk.hip) ---------------------------------------------- */
@@ -1447,6 +1482,10 @@ static const RadConstraint cRouterSigmoidScatter[] = { C_GE("M", 1),        C_LE
                                                        C_GE("n_expert", 1), C_LE("n_expert", 512),
                                                        C_GE("top_k", 1),    C_LE("top_k", 32),
                                                        C_IN("dtype", "f32") };
+static const RadConstraint cRouterSigmoidGemmTopkScatter[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
+};
 /* The selection's bounds and the skinny GEMM's decode band: four 16-row tiles. */
 static const RadConstraint cRouterGemmTopk[] = {
     C_GE("M", 1), C_LE("M", 2048), C_DIV("K", 64), C_GE("n_expert", 1), C_LE("n_expert", 512),
@@ -1504,6 +1543,11 @@ static const RadConstraint cMoeGemmIqrGatedM1[] = {
     C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
     C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
 };
+static const RadConstraint cMoeGemmIqrGated[] = {
+    C_GE("M", 1), C_LE("M", 8), C_DIV("N", 256), C_DIV("K", 128), C_EQ("parts", 2),
+    C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
+    C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
+};
 /* The int8 experts (moe_gemm_i8a8): libr4d's band, the activation's scale per 128 or per 256 of
  * K (an IQ8R-quantised activation). */
 static const RadConstraint cMoeGemmI8[] = {
@@ -1529,11 +1573,21 @@ static const RadConstraint cMoeGather[] = {
 static const RadConstraint cMoeGatherStrip[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_GE("col_n", 1), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cMoeGatherQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMoeGatherQuantI8g256[] = {
+    C_GE("M", 1), C_DIV("n", 256), C_GE("top_k", 1), C_EQ("group", 256), C_IN("dtype", "bf16"),
+};
 
 /* R <= 32 is stage 2's PT (R2D_TOPK_PT2): a lane holds the whole answer, so no distribution of the
  * candidates over lanes can lose one. The merge and the rerank share the limit. */
+
 static const RadConstraint cRowTopK[] = {
     C_DIV("N", 8), C_GE("M", 1), C_GE("R", 1), C_LE("R", 32), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cCastRowTopK[] = {
+    C_DIV("N", 8), C_GE("M", 1), C_GE("R", 1), C_LE("R", 32), C_IN("dtype", "f32"),
 };
 static const RadConstraint cRowTopKMerge[] = {
     C_GE("M", 1), C_GE("R", 1), C_LE("R", 32), C_GE("world_size", 1), C_IN("dtype", "bf16"),
@@ -1752,6 +1806,16 @@ static const RadConstraint cRmsNormPostI8g[] = {
 static const RadConstraint cArRmsNormHadQuantI8g[] = {
     C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2),
+    C_P2P,
+};
+static const RadConstraint cArRmsNormHadQuantI8g4Rank[] = {
+    C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 4), C_EQ("wire", 0),
+    C_P2P,
+};
+static const RadConstraint cArRmsNormPostHadQuantI8g4Rank[] = {
+    C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 4), C_EQ("wire", 0),
     C_P2P,
 };
 /* IQ8R's group: one scale per 256 columns, the row whole 256s. */
@@ -5118,6 +5182,15 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_hc_write, nullptr, nullptr, nullptr,
   r2d_shape_hc_write },
 
+{ "hc_glp_bf16", "hc_glp", "norm",
+  "GLP v1-v4 rank-k steer: single/mean/per_stream/concat, relu clamp, oblique probe/bias",
+  "any M, any n, hc 1..8, rank 1..64",
+  "bf16 stream, f32 v/scales/w?/b?, i32 switch",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcGlp), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_glp, nullptr, nullptr, nullptr,
+  r2d_shape_hc_glp },
+
 { "hc_project_bf16", "hc_project", "norm",
   "control vector: project (on > 0) or add (on < 0) over hc streams",
   "any M, any n, hc 1..8",
@@ -5127,6 +5200,60 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_hc_project, nullptr, nullptr, nullptr,
   r2d_shape_hc_project, nullptr, nullptr,
   RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD },
+
+{ "hc_cast_route_bf16", "hc_cast_route", "norm",
+  "sequence-latched CAST activation router with optional OOD abstention",
+  "any M, any n, hc 1..8, n_routes 1..16",
+  "bf16 stream, f32 router table, i32 switch/seq_route",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcCastRoute), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_cast_route, nullptr, nullptr, nullptr,
+  r2d_shape_hc_cast_route },
+
+{ "hc_cast_add_bf16", "hc_cast_add", "norm",
+  "sequence-latched CAST expert steering",
+  "any M, any n, hc 1..8, n_routes 1..16, n_experts 1..16",
+  "bf16 stream, f32 expert directions, i32 metadata",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcCastAdd), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_cast_add, nullptr, nullptr, nullptr,
+  r2d_shape_hc_cast_add },
+
+{ "hc_token_gate_eval_bf16", "hc_token_gate_eval", "norm",
+  "per-token multi-gate cosine soft-ramp evaluator",
+  "any M, any n, hc 1..8, n_gates 1..8",
+  "bf16 stream, f32 gate table/cfg/out, i32 switch",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcTokenGate), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_token_gate_eval, nullptr, nullptr, nullptr,
+  r2d_shape_hc_token_gate_eval },
+
+{ "hc_token_gate_pid_f32", "hc_token_gate_pid", "norm",
+  "rollback-exact rolling-window leaky-PID controller",
+  "any M, n_gates 1..8",
+  "f32 row_gates/pid_cfg/gcfg/pid_state, i32 on/cu/num_accepted",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcTokenGatePid), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_token_gate_pid, nullptr, nullptr, nullptr,
+  r2d_shape_hc_token_gate_pid },
+
+{ "hc_token_gate_add_bf16", "hc_token_gate_add", "norm",
+  "per-token multi-gate steering",
+  "any M, any n, hc 1..8, n_gates 1..8",
+  "bf16 stream, f32 directions/gates/gsteer",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcTokenGate), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_token_gate_add, nullptr, nullptr, nullptr,
+  r2d_shape_hc_token_gate_add },
+
+{ "hc_cast_tgate_add_bf16", "hc_cast_tgate_add", "norm",
+  "fused CAST sequence-latched and per-token multi-gate steering",
+  "any M, any n, hc 1..8, n_routes 1..16, n_experts 1..16, n_gates 1..8",
+  "bf16 stream, f32 directions/gates/cfgs, i32 metadata",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcCastTgateAdd), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_cast_tgate_add, nullptr, nullptr, nullptr,
+  r2d_shape_hc_cast_tgate_add },
 
 { "mtp_enter_bf16", "mtp_enter", "norm",
   "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",
@@ -6188,6 +6315,18 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_router_gemm_topk, r2d_rad_router_gemm_topk_scratch, nullptr, nullptr,
   r2d_shape_router_gemm_topk },
 
+{ "router_sigmoid_gemm_topk_scatter_bf16", "router_sigmoid_gemm_topk_scatter", "moe",
+  "bf16 router GEMM (f32 logits), sigmoid correction-bias routing and stable counting sort in "
+  "one launch -- the last workgroup of the GEMM ranks and sorts",
+  "M <= 64 and M*top_k <= 1024; n_expert <= 512, top_k <= min(n_expert, 32); K a multiple of 16",
+  "bf16 activation and router weight, optional f32 bias; f32 logits and weights, i32 ids, "
+  "sorted slots, offsets, counts and optional inverse out",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cRouterSigmoidGemmTopkScatter), NOTUNE,
+  r2d_rad_router_sigmoid_gemm_topk_scatter_init, r2d_rad_router_sigmoid_gemm_topk_scatter_fini,
+  r2d_rad_router_sigmoid_gemm_topk_scatter, nullptr, nullptr, nullptr,
+  r2d_shape_router_sigmoid_gemm_topk_scatter },
+
 { "router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
   "the router GEMM, its top-k and the stable counting sort in one launch -- the last workgroup "
   "of the GEMM ranks -- and optionally the shared expert's one-column gate beside it",
@@ -6349,6 +6488,17 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_layout_moe_iqr_mod4, r2d_rad_relayout_moe_iqr_mod4, nullptr,
   r2d_rad_unrelayout_moe_iqr_mod4 },
 
+{ "moe_gemm_iqr_gated", "moe_gemm_q_iqr_gated", "moe",
+  "M<=8 fused routed gate_up (IQR computed trellis, 2 classes) + optional clamped SiLU*up + FWHT-128 + per-128 int8 quant",
+  "M<=8, parts=2, fc_max % 128 == 0, at most 512 experts, computed trellis kRowF32",
+  "as moe_gemm_iqr, writing rotated int8 codes and per-128 f32 scales directly",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMoeGemmIqrGated), NOTUNE,
+  r2d_rad_moe_gemm_iqr_mod4_gated_init, r2d_rad_moe_gemm_iqr_mod4_gated_fini,
+  r2d_rad_moe_gemm_iqr_gated, r2d_rad_moe_gemm_iqr_gated_scratch,
+  r2d_rad_layout_moe_iqr, r2d_rad_relayout_moe_iqr, nullptr,
+  r2d_rad_unrelayout_moe_iqr },
+
 { "moe_gemm_iqr_mod4_gated", "moe_gemm_q_mod4_gated", "moe",
   "M=1 fused routed gate_up (IQR computed trellis mod 4) + SiLU*up + FWHT-128 + per-128 int8 quant",
   "M=1, parts=2, fc_max % 128 == 0, at most 512 experts, computed trellis kRowF32",
@@ -6417,6 +6567,24 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_moe_gather_inv, nullptr, nullptr, nullptr,
   r2d_shape_moe_gather_inv },
 
+{ "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g", "moe",
+  "fused moe_gather_inv + FWHT-128 + per-128 int8 quantisation (byte-identical to unfused pair)",
+  "any M, n divisible by 128, group 128, bf16 inputs",
+  "writes rotated i8 codes + f32 scales directly (optional bf16 y)",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMoeGatherQuantI8g), NOTUNE,
+  nullptr, nullptr, r2d_rad_moe_gather_inv_had_quant_i8g, nullptr, nullptr, nullptr,
+  r2d_shape_moe_gather_inv_had_quant_i8g },
+
+{ "moe_gather_inv_had_quant_i8g_256", "moe_gather_inv_had_quant_i8g", "moe",
+  "fused moe_gather_inv + FWHT-128 + per-256 int8 quantisation (byte-identical to unfused pair)",
+  "any M, n divisible by 256, group 256, bf16 inputs",
+  "writes rotated i8 codes + f32 scales directly (optional bf16 y)",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMoeGatherQuantI8g256), NOTUNE,
+  nullptr, nullptr, r2d_rad_moe_gather_inv_had_quant_i8g, nullptr, nullptr, nullptr,
+  r2d_shape_moe_gather_inv_had_quant_i8g },
+
 { "moe_gather_inv_strip_bf16", "moe_gather_inv_strip", "moe",
   "column-stripped moe_gather_inv for backends supporting col_off/col_n on moe_gemm_q_mod4 and moe_gather_inv",
   "any M and n; col_off/col_n specify the slice of columns gathered into Y",
@@ -6433,6 +6601,15 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cRowTopK), ROW(tTopk), nullptr,
   nullptr, nullptr, r2d_rad_rowtopk, r2d_rad_rowtopk_scratch, nullptr, nullptr,
+  r2d_shape_row_topk },
+
+{ "cast_rowtopk_f32", "cast_row_topk", "select",
+  "exact per-row top-R of an f32 matrix rounded to bf16 inline, descending, ties to the lower column",
+  "any M, N a multiple of 8, R <= 32; fuses cast(f32->bf16) into stage 1 of row_topk",
+  "f32 in, f32 values (bf16-rounded) + i32 columns out",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cCastRowTopK), ROW(tTopk), nullptr,
+  nullptr, nullptr, r2d_rad_cast_rowtopk, r2d_rad_rowtopk_scratch, nullptr, nullptr,
   r2d_shape_row_topk },
 
 { "logit_rerank", "logit_rerank", "select",
@@ -6917,6 +7094,28 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cArRmsNormHadQuantI8g), ROW(tAr), nullptr,
   r2d_rad_ar_ln_init, r2d_rad_ar_fini, r2d_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
   r2d_shape_ar_rmsnorm_had_quant_i8g },
+
+{ "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_had_quant_i8g", "quant",
+  "the four-rank exact all-reduce and the residual add, RMS norm, 128-wide Hadamard and "
+  "per-(row, 128) int8 quantisation in one chained kernel (DFly2.1 TP4 junctions)",
+  "exactly 4 ranks, wire 0 (exact); n a multiple of 128 and group 128; x unpitched",
+  "bf16 in, int8 out with f32 scale per (row, 128) and optional bf16 unrotated norm out; "
+  "byte-identical to all_reduce(exact, 4rank) -> add -> rmsnorm_had_quant_i8g",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArRmsNormHadQuantI8g4Rank), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_rmsnorm_had_quant_i8g_4rank, nullptr,
+  nullptr, nullptr, r2d_shape_ar_rmsnorm_had_quant_i8g },
+
+{ "ar_rmsnorm_post_had_quant_i8g_4rank", "ar_rmsnorm_post_had_quant_i8g", "quant",
+  "the four-rank exact all-reduce and branch post-norm (post_eps), residual add, next pre-norm "
+  "(eps), 128-wide Hadamard and per-(row, 128) int8 quantisation in one chained kernel (DFly2.1 TP4)",
+  "exactly 4 ranks, wire 0 (exact); n a multiple of 128 and group 128; x unpitched; sp 0",
+  "bf16 in, int8 out with f32 scale per (row, 128) and optional bf16 unrotated norm out; "
+  "byte-identical to all_reduce(exact, 4rank) -> rmsnorm(w_post, post_eps) -> add -> rmsnorm_had_quant_i8g",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArRmsNormPostHadQuantI8g4Rank), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_rmsnorm_post_had_quant_i8g_4rank, nullptr,
+  nullptr, nullptr, r2d_shape_ar_rmsnorm_post_had_quant_i8g },
 
 { "ar_rmsnorm_had_quant_iq8r", "ar_rmsnorm_had_quant_i8g", "quant",
   "ar_rmsnorm_had_quant_i8g at IQ8R's group: each 128-wide half of a 256-column group rotated on "
@@ -7758,7 +7957,7 @@ const std::vector<HostTwin>& host_twins() {
         std::vector<HostTwin> t;
         for (const RadKernelInfo& k : kKernels) {
             const RadInitFn init = host_init_for(k.init);
-            if (!init || !std::strcmp(k.name, "ar_rmsnorm_ihc_junction_4rank")) continue;
+            if (!init) continue;
             HostTwin h;
             h.c.assign(k.constraints, k.constraints + k.n_constraints);
             int p2p = 0;
@@ -7907,7 +8106,7 @@ extern "C" int rad_kernel_chain(int i) {
          * routed trellis GEMM at decode heights (their other forms stay plain), the computed
          * trellis's GEMV and 16-token tile, plain and gated, and the 128-group gated and gate
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
-        "hc_read_e4m3", "hc_write_read_e4m3", "hc_write_read_ar_e4m3", "hc_gather_write_read_ar_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4", "moe_gemm_iqr_mod4_gated",
+        "hc_read_e4m3", "hc_write_read_e4m3", "hc_write_read_ar_e4m3", "hc_gather_write_read_ar_e4m3", "router_gemm_topk_scatter_bf16", "router_sigmoid_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4", "moe_gemm_iqr_gated", "moe_gemm_iqr_mod4_gated",
         "gemm_iqr_nt_m64", "gemm_iqr_multi_m4", "gemm_iqr_gated", "gemm_i8a8h_gated_nt_m16", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind
@@ -8000,14 +8199,14 @@ extern "C" int rad_kernel_chain(int i) {
         "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
         "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16",
         "engram_gate_bf16", "engram_gate_ihc_attn_bf16",
-        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16_cols", "dfly_sel_i32"
+        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_post_had_quant_i8g_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g_256", "gemm_bf16_nt_bias_tiled"
     };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;
     static const char* const kChainedHostTwins[] = {
         "ar_mhc_post_3rank_host", "ar_hc_write_host", "ar_gather_hc_write_host",
         "ar_hc_write_3rank_host", "ar_gather_hc_write_3rank_host",
-        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host", "ar_rmsnorm_ihc_junction_4rank_host",
+        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host", "ar_rmsnorm_ihc_junction_4rank_host", "ar_rmsnorm_had_quant_i8g_4rank_host", "ar_rmsnorm_post_had_quant_i8g_4rank_host",
     };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;
@@ -8068,6 +8267,9 @@ extern "C" int rad_kernel_collective(int i) {
         r2d_rad_ar_gather_pack_4rank, r2d_rad_ar_rs_4rank_exact,
         r2d_rad_ar_hc_write_4rank, r2d_rad_ar_gather_hc_write_4rank,
         r2d_rad_ar_rmsnorm_quant_i8_4rank,
+        r2d_rad_ar_rmsnorm_ihc_junction_4rank,
+        r2d_rad_ar_rmsnorm_had_quant_i8g_4rank,
+        r2d_rad_ar_rmsnorm_post_had_quant_i8g_4rank,
         r2d_rad_ar_mhc_post_collapse_rmsnorm, r2d_rad_ar_mhc_post_4rank,
         r2d_rad_hc_wread_ar,
         r2d_rad_hc_gwread_ar,

@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""chain_scalar_audit.py BUILD_DIR OUT_DIR [--check]
+"""chain_scalar_audit.py BUILD_DIR OUT_DIR [--check] [--target gfx1201|gfx1030] [--all] [--files F...]
 
 A chained wait ends with an acquire: the agent-scope fence for the vector caches and, unless the kernel's wait is the
-variant that leaves it out, `s_dcache_inv` for the scalar data cache (libr4d/r4d_chain.h). A kernel may use that
-variant only when nothing it reads behind the wait goes through a scalar load. This audit compiles every HIP unit that
-holds a chained kernel to gfx1201 assembly with the build's own flags (compile_commands.json) and checks each chained
-(`r4dchain`) kernel: one that has no `s_dcache_inv` must have no scalar load, from a base other than the kernel
-argument segment (s[0:1]), behind its in-kernel acquire (`global_inv` at device or system scope).
+variant that leaves it out, `s_dcache_inv` for the scalar data cache (libr4d/r4d_chain.h, libgfx1030/r2d_chain.h).
+A kernel may use that variant only when nothing it reads behind the wait goes through a scalar load. This audit
+compiles every HIP unit that holds a chained kernel to target assembly with the build's own flags
+(compile_commands.json) and checks each chained (`r4dchain`) kernel: one that has no `s_dcache_inv` must have no
+scalar load, from a base other than the kernel argument segment (parsed from `.amdhsa_kernel`: s[0:1] on gfx1201,
+s[4:5] on gfx1030), behind its in-kernel acquire (`global_inv` at device/system scope or `buffer_gl0_inv`/
+`buffer_gl1_inv` on gfx1030).
 
+--target gfx1201|gfx1030 picks the backend and offload arch (default: auto-detect from compile_commands.json).
+--all audits every unit containing `r4dchain` (default on gfx1030 is units containing `r2d_chain_wait_vec`).
+--files ... restricts auditing to units matching the given relative paths or basenames.
 --list also lists the kernels that keep it, with their scalar-load counts.
 --check exits 1 when a kernel breaks that rule. Without it the kernels that skip the instruction are listed.
 A unit's assembly is kept in OUT_DIR and compiled again only when the build's own object for that unit is newer
@@ -15,17 +20,77 @@ A unit's assembly is kept in OUT_DIR and compiled again only when the build's ow
 --reuse keeps any assembly already there; --fresh compiles every unit."""
 import json, sys, os, re, shlex, subprocess, multiprocessing, concurrent.futures as cf
 
-args = [a for a in sys.argv[1:] if not a.startswith("--")]
+
+def parse_args(argv):
+    pos = []
+    target = None
+    files = []
+    all_units = False
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--target" and i + 1 < len(argv):
+            target = argv[i + 1]
+            i += 2
+            continue
+        if a == "--files":
+            i += 1
+            while i < len(argv) and not argv[i].startswith("--"):
+                files.append(argv[i])
+                i += 1
+            continue
+        if a == "--all":
+            all_units = True
+            i += 1
+            continue
+        if a.startswith("--"):
+            i += 1
+            continue
+        pos.append(a)
+        i += 1
+    return pos, target, all_units, files
+
+
+args, target, all_units, file_filter = parse_args(sys.argv)
 bd, out = os.path.abspath(args[0]), os.path.abspath(args[1])
 check = "--check" in sys.argv
 os.makedirs(out, exist_ok=True)
 # Compile and walk J units at a time: the cores this process may use, at most 24 (CMake passes the
-# same figure as J and as the test's PROCESSORS). Each compile is a whole libr4d unit, minutes for
+# same figure as J and as the test's PROCESSORS). Each compile is a whole backend unit, minutes for
 # the largest, so a fixed 24 would overload a smaller machine.
 J = int(os.environ.get("J") or min(24, len(os.sched_getaffinity(0))))
 cc = json.load(open(bd + "/compile_commands.json"))
-units = [e for e in cc if e["file"].endswith(".hip") and
-         ("/libr4d/" in e["file"] or "/core/device/" in e["file"] or "/core/sched/" in e["file"])]
+if target is None:
+    has_r4d = any(e["file"].endswith(".hip") and "/libr4d/" in e["file"] for e in cc)
+    has_r2d = any(e["file"].endswith(".hip") and "/libgfx1030/" in e["file"] for e in cc)
+    target = "gfx1030" if (not has_r4d and has_r2d) else "gfx1201"
+if target not in ("gfx1201", "gfx1030"):
+    sys.exit(f"chain_scalar_audit: unsupported --target {target}")
+
+
+def file_has_token(path, token):
+    try:
+        with open(path, "r", errors="replace") as f:
+            return token in f.read()
+    except OSError:
+        return False
+
+
+def match_filter(path):
+    if not file_filter:
+        return True
+    norm = path.replace("\\", "/")
+    base = os.path.basename(norm)
+    return any(norm.endswith(ff.replace("\\", "/")) or base == ff for ff in file_filter)
+
+
+if target == "gfx1030":
+    tok = "r4dchain" if all_units else "r2d_chain_wait_vec"
+    units = [e for e in cc if e["file"].endswith(".hip") and "/libgfx1030/" in e["file"]
+             and match_filter(e["file"]) and file_has_token(e["file"], tok)]
+else:
+    units = [e for e in cc if e["file"].endswith(".hip") and match_filter(e["file"]) and
+             ("/libr4d/" in e["file"] or "/core/device/" in e["file"] or "/core/sched/" in e["file"])]
 
 
 def sregs(t):
@@ -58,7 +123,7 @@ def run(e):
             i += 2; continue
         if a[i] == "-c":
             i += 1; continue
-        if a[i].startswith("--offload-arch=") and a[i] != "--offload-arch=gfx1201":
+        if a[i].startswith("--offload-arch=") and a[i] != f"--offload-arch={target}":
             i += 1; continue
         if a[i] == "--no-offload-compress":
             i += 1; continue
@@ -137,7 +202,8 @@ def step(st, s, row):
     k, lanes, acq = st
     op = s.split()[0]
     ops = [o.strip() for o in s.split(None, 1)[1].split(",")] if " " in s else []
-    if op.startswith("global_inv") and ("SCOPE_DEV" in s or "SCOPE_SYS" in s):
+    if op in ("buffer_gl0_inv", "buffer_gl1_inv") or (
+            op.startswith("global_inv") and ("SCOPE_DEV" in s or "SCOPE_SYS" in s)):
         return k, lanes, True
     if op.startswith(("s_load_", "s_buffer_load_")) and len(ops) >= 2:
         base = None if op.startswith("s_buffer") else sregs(ops[1])
@@ -179,13 +245,112 @@ def step(st, s, row):
     return k, lanes, acq
 
 
-def audit(row, lines):
+def _zero_step(zeros, s):
+    """Track scalar registers definitely known to hold 0 and detect dead fallthrough after
+    `s_and_saveexec_b32 _, sR; s_cbranch_execz ...` when sR is known 0."""
+    op = s.split()[0]
+    ops = [o.strip() for o in s.split(None, 1)[1].split(",")] if " " in s else []
+    if op == "s_and_saveexec_b32" and len(ops) >= 2:
+        src = sregs(ops[1])
+        exec_zero = bool(src) and all(r in zeros for r in src)
+        return (zeros - set(sregs(ops[0]))), exec_zero
+    if op == "s_mov_b32" and len(ops) >= 2:
+        d = set(sregs(ops[0]))
+        if ops[1] == "0":
+            return zeros | d, False
+        return zeros - d, False
+    if op == "s_mov_b64" and len(ops) >= 2:
+        d = set(sregs(ops[0]))
+        if ops[1] == "0":
+            return zeros | d, False
+        return zeros - d, False
+    if op == "s_and_b32" and len(ops) >= 3:
+        d = set(sregs(ops[0]))
+        r1, r2 = sregs(ops[1]), sregs(ops[2])
+        if (ops[1] == "0" or (r1 and all(r in zeros for r in r1)) or
+                ops[2] == "0" or (r2 and all(r in zeros for r in r2))):
+            return zeros | d, False
+        return zeros - d, False
+    if ops and vregs(ops[0]) and op.startswith("v_") and len(ops) > 1:
+        if "_co_" in op or "_u64_" in op or "_i64_" in op or "_div_scale_" in op:
+            return zeros - set(sregs(ops[1])), False
+    if ops and sregs(ops[0]) and not op.startswith(("s_cmp", "s_bitcmp", "s_wait", "s_cbranch")):
+        return zeros - set(sregs(ops[0])), False
+    return zeros, False
+
+
+def _confirm_path_sensitive(bs, at, init_k, bad_sites, unreachable_bad):
+    """When meet-over-all-paths flags a post-acquire s_load whose base is not proven kernarg,
+    re-check reachability distinguishing zero-predicate guard registers (`s_mov 0` +
+    `s_and_saveexec_b32 _, sR; s_cbranch_execz`) so LLVM split-tail paths like r2d_chain_done()
+    do not produce false positives. Strictly sound: unknown edges are always followed."""
+    # Collect candidate guard regs read by `s_and_saveexec_b32 _, sR` in any block.
+    guard_regs = set()
+    for b in bs:
+        for s in b[1]:
+            if s.startswith("s_and_saveexec_b32 "):
+                ops = [o.strip() for o in s.split(None, 1)[1].split(",")]
+                if len(ops) >= 2:
+                    guard_regs.update(sregs(ops[1]))
+    if not guard_regs:
+        return bad_sites
+
+    # Bounded state search: track (bb_idx, bad_known_flag_per_base?) -> keep exact (k, acq, gzero).
+    # Only remember zeros for guard_regs to keep state space tiny.
+    start_state = (0, init_k, frozenset(), False, frozenset())
+    seen = {start_state}
+    work = [start_state]
+    # Preserve findings in blocks with no modeled CFG edge (e.g. jump-table targets behind
+    # s_setpc_b64): path-sensitive reachability may only refine reachable blocks.
+    real_bad = dict(unreachable_bad)
+    cap = 50000
+    while work and len(seen) < cap:
+        i, k_f, lanes_f, acq, gzero = work.pop()
+        st = (set(k_f), set(lanes_f), acq)
+        zeros = set(gzero)
+        exec_zero = False
+        b = bs[i]
+        for insn_i, s in enumerate(b[1]):
+            tmp_row = {"after": 0, "ex": []}
+            st = step(st, s, tmp_row if (i, insn_i) in bad_sites else None)
+            if tmp_row["after"]:
+                real_bad[(i, insn_i)] = s
+            op_s = s.split()[0]
+            zeros, ez = _zero_step(zeros, s)
+            if ez:
+                exec_zero = True
+            elif not op_s.startswith("s_cbranch_exec") and (
+                    "exec" in s or op_s.startswith(("v_cmpx", "s_call", "s_swappc")) or
+                    "_saveexec_" in op_s):
+                exec_zero = False
+        nz = frozenset(zeros & guard_regs)
+        nk = frozenset(st[0])
+        nl = frozenset(st[1])
+        na = st[2]
+        last = b[1][-1] if b[1] else ""
+        is_execz_branch = exec_zero and last.startswith("s_cbranch_execz ")
+        succs = [b[2][0]] if (is_execz_branch and b[2]) else b[2]
+        for t in succs:
+            j = at.get(t) if isinstance(t, str) else t
+            if j is None or j >= len(bs):
+                continue
+            ns = (j, nk, nl, na, nz)
+            if ns not in seen:
+                seen.add(ns)
+                work.append(ns)
+    if len(seen) >= cap:
+        # Conservative fallback: never suppress if search hit cap.
+        return bad_sites
+    return real_bad
+
+
+def audit(row, lines, init_k=frozenset({0, 1})):
     """Forward dataflow over the kernel's blocks: a register is known at a block's entry only when it is known on
     every path into it, and the block is behind the acquire when any path into it is."""
     bs = blocks(lines)
     at = {b[0]: i for i, b in enumerate(bs) if b[0]}
     entry = [None] * len(bs)
-    entry[0] = (frozenset({0, 1}), frozenset(), False)
+    entry[0] = (init_k, frozenset(), False)
     work = [0]
     while work:
         i = work.pop()
@@ -203,24 +368,61 @@ def audit(row, lines):
             if new != old:
                 entry[j] = new
                 work.append(j)
+    bad_sites = {}
     for i, b in enumerate(bs):
         # A block no edge reaches is checked as if behind the acquire with nothing known: the
         # audit may only miss a load by proving it safe.
         st = (set(entry[i][0]), set(entry[i][1]), entry[i][2]) if entry[i] is not None else (set(), set(), True)
-        for s in b[1]:
-            st = step(st, s, row)
+        for insn_i, s in enumerate(b[1]):
+            tmp_row = {"after": 0, "ex": []}
+            st = step(st, s, tmp_row)
+            if tmp_row["after"]:
+                bad_sites[(i, insn_i)] = s
+    if bad_sites and not row["dc"]:
+        unreachable_bad = {site: msg for site, msg in bad_sites.items() if entry[site[0]] is None}
+        bad_sites = _confirm_path_sensitive(bs, at, init_k, bad_sites, unreachable_bad)
+    row["after"] = len(bad_sites)
+    row["ex"] = list(bad_sites.values())[:2]
+
+
+def parse_kernarg_sgprs(lines):
+    """Return {kernel_name: frozenset({lo, hi})} for each .amdhsa_kernel block."""
+    karg = {}
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^\s*\.amdhsa_kernel\s+(\S+)", lines[i])
+        if m:
+            nm = m.group(1)
+            priv = disp = qptr = 0
+            i += 1
+            while i < len(lines) and ".end_amdhsa_kernel" not in lines[i]:
+                s = lines[i].strip()
+                if s.startswith(".amdhsa_user_sgpr_private_segment_buffer"):
+                    priv = int(s.split()[1])
+                elif s.startswith(".amdhsa_user_sgpr_dispatch_ptr"):
+                    disp = int(s.split()[1])
+                elif s.startswith(".amdhsa_user_sgpr_queue_ptr"):
+                    qptr = int(s.split()[1])
+                i += 1
+            off = priv * 4 + disp * 2 + qptr * 2
+            karg[nm] = frozenset({off, off + 1})
+        i += 1
+    return karg
 
 
 def audit_file(fn):
     """Every chained kernel of one unit's assembly, audited: a row per kernel."""
+    default_k = frozenset({4, 5}) if target == "gfx1030" else frozenset({0, 1})
+    all_lines = open(fn, errors="replace").read().splitlines()
+    karg = parse_kernarg_sgprs(all_lines)
     cur = None
     rows = []
     body = []
-    for line in open(fn, errors="replace"):
+    for line in all_lines:
         m = re.match(r"^(_Z\S+):\s*; @", line)
         if m:
             if cur is not None:
-                audit(cur, body)
+                audit(cur, body, karg.get(cur["name"], default_k))
             cur = None
             body = []
             # Only chained kernels are reported, so only their bodies are walked: the others are most
@@ -233,14 +435,14 @@ def audit_file(fn):
             continue
         s = line.strip()
         if s.startswith(".Lfunc_end"):
-            audit(cur, body)
+            audit(cur, body, karg.get(cur["name"], default_k))
             cur = None
             continue
         if s.startswith("s_dcache_inv"):
             cur["dc"] += 1
         body.append(s)
     if cur is not None:
-        audit(cur, body)
+        audit(cur, body, karg.get(cur["name"], default_k))
     return rows
 
 
