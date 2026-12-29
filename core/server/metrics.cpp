@@ -514,11 +514,13 @@ std::string Metrics::render() const {
             "Running sequences the block drafter is stopped for under --draft-min-accept right now.",
             L, g_draft_spec_off_seqs_.get());
     w.counter("radiance:lookup_proposals_total",
-              "Prompt-lookup proposals made, with prompt lookup the only drafter.",
+              "Prompt-lookup proposals made: with prompt lookup the only drafter, or the "
+              "hybrid's long matches beside a draft head.",
               L, c_lookup_proposals_.get());
     w.counter("radiance:lookup_held_total",
               "Prompt-lookup proposals held back unverified: not expected to pay for their "
-              "verify rows at the measured step cost.", L, c_lookup_held_.get());
+              "verify rows at the measured step cost, or (the hybrid) not expected to beat the "
+              "head's proposal.", L, c_lookup_held_.get());
     w.counter("radiance:lookup_held_drafts_total",
               "Drafts in the held-back proposals.", L, c_lookup_held_drafts_.get());
     w.counter("radiance:lookup_held_hits_total",
@@ -554,7 +556,8 @@ std::string Metrics::render() const {
         w.counter("radiance:draft_hybrid_head_total",
                   "Proposals the hybrid left to the head.", L, c_hybrid_head_.get());
         w.counter("radiance:draft_hybrid_unahead_total",
-                  "Steps the hybrid kept from issuing ahead: a running sequence matched long.",
+                  "Steps the hybrid kept from issuing ahead: a running sequence's lookup matched "
+                  "long, or could at this commit, and expects more than the head.",
                   L, c_hybrid_unahead_.get());
     }
 
