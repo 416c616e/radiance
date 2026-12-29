@@ -339,6 +339,8 @@ extern "C" int r2d_shape_moe_mxfp4(const RadParam* p, int n_p, int operand, RadO
     const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
     const int64_t N1 = rad_param_geti(p, n_p, "N_odd", N), K1 = rad_param_geti(p, n_p, "K_odd", K);
     const int64_t ne = pi(p, n_p, "n_expert"), top = pi(p, n_p, "top_k");
+    const int64_t ag = rad_param_geti(p, n_p, "a_group", 128);
+    if (ag != 128 && ag != 32) return RAD_E_UNSUPPORTED;
     const char* order = rad_param_gets(p, n_p, "a_order", "");
     const int64_t ar = !std::strcmp(order, "sorted") ? M * top : M;
     const int64_t nk = std::max(K, K1), nn = std::max(N, N1);
@@ -347,7 +349,7 @@ extern "C" int r2d_shape_moe_mxfp4(const RadParam* p, int n_p, int operand, RadO
     s0.fill = s1.fill = RAD_FILL_INDEX;
     s0.idx_const = s1.idx_const = 127;
     const RadOpdDesc l[] = { opd((uint32_t)RAD_F8E4M3, ar, nk),
-                             opd((uint32_t)RAD_F32, ar, nk / 128),
+                             opd((uint32_t)RAD_F32, ar, nk / ag),
                              opd((uint32_t)RAD_FP4E2M1, (ne + 1) / 2, N, K),
                              s0,
                              opd_idx(M * top, 0, M * top),
@@ -1760,13 +1762,20 @@ extern "C" int r2d_shape_quant_act_fp8(const RadParam* p, int n_p, int operand,
     const int64_t n = pi(p, n_p, "n");
     const int64_t g = pi(p, n_p, "group", R2D_FP8_BLOCK);
     const uint32_t D = dt_act(p, n_p, "dtype");   /* the input's width; the output is E4M3 */
-    if (g != R2D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
+    if (M <= 0 || n <= 0 || (g != R2D_FP8_BLOCK && g != 32)) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = {
         opd(D, M, n),
         opd((uint32_t)RAD_F8E4M3, M, n),
         opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
     };
     R2D_PICK(l);
+}
+
+/* The rotated twin only supports the fixed 128-wide rotation/scale block. */
+extern "C" int r2d_shape_had_quant_act_fp8(const RadParam* p, int n_p, int operand,
+                                           RadOpdDesc* out) {
+    if (pi(p, n_p, "group", R2D_FP8_BLOCK) != R2D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
+    return r2d_shape_quant_act_fp8(p, n_p, operand, out);
 }
 
 extern "C" int r2d_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int operand,
