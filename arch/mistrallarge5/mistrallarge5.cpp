@@ -811,16 +811,14 @@ static int buffers(RadBuilder* b, Model& m) {
         m.moe_wire.in = m.act;
         m.moe_wire.out = m.y;
         const int64_t route_layers = m.s.n_sub + (m.want_mtp ? 1 : 0);
-        NemoChonkMoe::Config wcfg = m.moe_cfg;
-        if (m.calib_out_dir) wcfg.calib = true;
-        RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, nm, g, m.moe_shape, wcfg, &m.moe_wire,
+        RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, nm, g, m.moe_shape, m.moe_cfg, &m.moe_wire,
                                                 route_layers, /*with_expert_wire=*/false));
         std::set<int64_t> uniq_eff_w;
         for (const Layer& lay : m.layers)
             if (lay.bl.ffn == 'E') uniq_eff_w.insert(lay.local_eff_w);
         if (m.want_mtp) uniq_eff_w.insert(m.mtp_local_eff_w);
         if (uniq_eff_w.empty())
-            uniq_eff_w.insert(NemoChonkMoe::local_expert_ff(g, m.moe_shape, wcfg));
+            uniq_eff_w.insert(NemoChonkMoe::local_expert_ff(g, m.moe_shape, m.moe_cfg));
         m.uniq_eff_w_count = uniq_eff_w.size();
     }
     if (m.own_mtp_moe_wire) {
@@ -982,9 +980,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     mc.own_reduce = !can_ar_head;
     NemoChonkMoe::Wire mw = m.own_mtp_moe_wire ? m.mtp_moe_wire : m.moe_wire;
     if (!m.own_mtp_moe_wire) {
-        NemoChonkMoe::Config wcfg = m.moe_cfg;
-        if (m.calib_out_dir) wcfg.calib = true;
-        RAD_ARCH_TRY(NemoChonkMoe::declare_expert_wire(b, m.mtp.nm, g, m.mtp_moe_shape, wcfg,
+        RAD_ARCH_TRY(NemoChonkMoe::declare_expert_wire(b, m.mtp.nm, g, m.mtp_moe_shape, mc,
                                                        m.mtp_local_eff_w, ".mtp", &mw.moe));
     }
     if (!w.shortcut_moe) mw.shortcut = m.act;
@@ -1285,11 +1281,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 lc.calib_tokens = m.calib_tokens;
             }
             NemoChonkMoe::Wire mw = m.moe_wire;
-            NemoChonkMoe::Config wcfg = m.moe_cfg;
-            if (m.calib_out_dir) wcfg.calib = true;
             char etag[32] = {};
             std::snprintf(etag, sizeof etag, ".L%d", j);
-            RAD_ARCH_TRY(NemoChonkMoe::declare_expert_wire(b, nm, g, lay.moe_shape, wcfg,
+            RAD_ARCH_TRY(NemoChonkMoe::declare_expert_wire(b, nm, g, lay.moe_shape, lc,
                                                            lay.local_eff_w, etag, &mw.moe));
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, j, lay.moe_shape, lc, mw,
                                          nm.ckpt("layers.%d", j),

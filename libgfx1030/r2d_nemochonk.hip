@@ -2237,7 +2237,7 @@ extern "C" int r2d_rad_dsa_token_score(const RadArgs* a, RadStream stream) {
         bt.rank != 2 || bt.shape[0] < 1 || bt.shape[1] < 1 || bt.stride[1] < 1 ||
         bt.stride[0] < bt.shape[1] * bt.stride[1] ||
         cu.rank != 1 || cu.shape[0] != bt.shape[0] + 1 || cu.stride[0] < 1 ||
-        out.shape[1] > bt.shape[1] * bs)
+        (out.rank == 2 && out.shape[1] > bt.shape[1] * bs))
         return R2D_NO(RAD_E_SHAPE);
     if (cu_part && (cu_part->rank != 1 || cu_part->shape[0] != cu.shape[0] || cu_part->stride[0] < 1))
         return R2D_NO(RAD_E_SHAPE);
