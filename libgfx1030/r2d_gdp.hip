@@ -4270,7 +4270,10 @@ unsigned* gdp_pair_ctr(RadStream s, const void* out, int64_t npairs) {
   const size_t bytes = (size_t)want * sizeof(unsigned);
   void* p = nullptr;
   if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
-  if (hipMemsetAsync(p, 0, bytes, (hipStream_t)s) != hipSuccess) {
+  /* Must NOT use hipMemsetAsync on the captured stream `s`: AQL pass-tape capture records the
+   * one-time blit on first allocation and fails the audit on the next identical pass.
+   * hipMemset bypasses tape capture (core/device/aql.cpp) and matches libr4d/libhalo. */
+  if (hipMemset(p, 0, bytes) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
     (void)hipFree(p);
     return nullptr;
   }

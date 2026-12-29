@@ -6361,7 +6361,8 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 
 { "moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
   "canonical MXFP4 experts decoded in packed words into exact FP8 WMMA tiles, scales folded per 32 values",
-  "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts",
+  "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts, "
+  "a_group 128 or 32 (enforced by shape hook and launcher so callers omitting optional a_group keep matching)",
   "E2M1 and E8M0 weights, E4M3 activations and f32 scales, bf16 output",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMoeMx), NOTUNE,
   nullptr, nullptr, r2d_rad_moe_mxfp4, nullptr, r2d_rad_layout_moe_mxfp4, nullptr,
@@ -6674,6 +6675,15 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_quant_act_fp8, nullptr, nullptr, nullptr,
   r2d_shape_quant_act_fp8 },
 
+{ "quant_act_fp8_g32", "quant_act_fp8", "quant",
+  "per-(row, 32-column) symmetric E4M3 quantisation of a bf16 activation (optional ue8m0 power-of-two scales)",
+  "n a multiple of 32 for row selection (shim accepts n a multiple of 4 with ragged tail), group 32; four lanes per 32-column group on 16-byte aligned rows, eight-lane fallback otherwise",
+  "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 32 columns)",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cQuantActFp8G32), NOTUNE,
+  nullptr, nullptr, r2d_rad_quant_act_fp8, nullptr, nullptr, nullptr,
+  r2d_shape_quant_act_fp8 },
+
 /* The rotated twin, for the four-bit expert weight only. At E4M3 a rotation is slightly worse
  * (four exponent bits already carry the outliers it removes); at four bits, sixteen levels spent
  * covering one outlier channel is the whole error. The trade pays off only with GPTQ: rotation
@@ -6688,7 +6698,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cHadQuantActFp8), NOTUNE,
   nullptr, nullptr, r2d_rad_had_quant_act_fp8, nullptr, nullptr, nullptr,
-  r2d_shape_quant_act_fp8 },
+  r2d_shape_had_quant_act_fp8 },
 
 { "givens_dense_quant", "givens_dense_quant", "quant",
   "ParoQuant's rotation as a dense 128 x 128 f16 matrix a (part, group) on the matrix cores, then "
@@ -8078,7 +8088,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* DFlash2's query and context passes: the narrow fp8 GEMMs (the gated gate_up among
          * them), the activation quantiser, the norms, the conv projection, the opening
          * convolution and the verify-height reductions */
-                "gemm_i8a8_nt_m16", "quant_act_fp8", "rmsnorm_bf16", "add_rmsnorm_bf16",
+                "gemm_i8a8_nt_m16", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16", "add_rmsnorm_bf16",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,
          * gated and gate producers. Of their 128-group twins the gated and gate producers are
          * in (below, beside the trellis GEMMs they feed); the other two stay out: a quantiser

@@ -1081,6 +1081,7 @@ int r2d_shape_scale          (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_row_topk_merge (const RadParam*, int, int operand, RadOpdDesc*);
 
 int r2d_shape_quant_act_fp8      (const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_had_quant_act_fp8  (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_rmsnorm_quant_fp8  (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gated_quant_fp8    (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
