@@ -46068,7 +46068,7 @@ static void device_phase(const Plugin& pl) {
                 }
             }
             void* d_x = dput(hx_b), *d_q = dput(hq_b), *d_s = dput(hs_b);
-            if (!d_x || !d_q || !d_s) { ok(hdr.c_str(), false, "allocation failed"); return; }
+            if (!d_x || !d_q || !d_s) { dfree_all(); ok(hdr.c_str(), false, "allocation failed"); return; }
 
             std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("group", group),
                                          PS("dtype", "bf16"), PI("ue8m0", ue8m0 ? 1 : 0) };
@@ -46080,7 +46080,7 @@ static void device_phase(const Plugin& pl) {
             ha.t = ht.data(); ha.n_t = 3; ha.p = ps.data(); ha.n_p = (int)ps.size();
             ha.world_size = 1;
             const int orc = oracle->launch(&ha, nullptr);
-            if (orc != RAD_OK) { ok(hdr.c_str(), false, fmt("oracle rc=%d", orc)); return; }
+            if (orc != RAD_OK) { dfree_all(); ok(hdr.c_str(), false, fmt("oracle rc=%d", orc)); return; }
 
             std::vector<RadParam> dps = ps;
             if (chain) dps.push_back(PI("chain", 1));
@@ -46094,6 +46094,7 @@ static void device_phase(const Plugin& pl) {
             const int drc = r->launch(&da, nullptr);
             const int hrc = st_stream_sync(nullptr);
             if (drc != RAD_OK || hrc != hipSuccess) {
+                dfree_all();
                 ok(hdr.c_str(), false,
                    fmt("launch rc=%d sync=%d (%s)", drc, hrc,
                        hipGetErrorString((hipError_t)hrc)));
@@ -46141,6 +46142,7 @@ static void device_phase(const Plugin& pl) {
                fmt("bad_sc=%lld code_diffs=%lld worst=%.4g", (long long)bad_sc,
                    (long long)code_diffs, worst_code));
             ok((hdr + " red zones & padding").c_str(), guards);
+            dfree_all();
         };
         if (sel("quant_act_fp8")) {
             const RadKernelInfo* r = find(pl, "quant_act_fp8");
