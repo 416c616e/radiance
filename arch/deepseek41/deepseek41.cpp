@@ -1075,7 +1075,8 @@ static constexpr int64_t kArPcnMaxRows = 96;
  * separate all-reduce at three ranks. */
 static bool ar_pcn3 = true;
 static bool ar_pcn_world(const Model& m) {
-    return m.ar_pcn6 || m.g.world == 4 || (m.g.world == 3 && ar_pcn3 && m.g.wire_exact);
+    return m.ar_pcn6 || m.g.world == 4 || (m.g.world == 3 && ar_pcn3 && m.g.wire_exact) ||
+           (m.g.world == 8 && m.g.wire_exact);
 }
 
 /* Four-rank all_reduce fused into mhc_post_collapse_rmsnorm (`in` is read and written): wire 0
@@ -1529,7 +1530,8 @@ static void rank_split(const Model& m, int64_t rows, int64_t live, int64_t* runs
     const int64_t k = (rows + m.aw * m.irows - 1) / (m.aw * m.irows);
     int64_t h = (rows + m.aw * k - 1) / (m.aw * k);
     if (rows > kIndexDecodeRows) h = std::max(h, std::min(m.irows, kIndexDecodeRows + 1));
-    if (m.aw * k > m.iparts || k * h > 1024 || k * h * m.g.world > avail) return;
+    const int64_t tier_cap = rows <= 256 ? std::min<int64_t>(256, avail) : avail;
+    if (m.aw * k > m.iparts || k * h > 1024 || k * h * m.g.world > tier_cap) return;
     *runs = k;
     *R = h;
 }
