@@ -7295,7 +7295,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 
 { "ar_mhc_post_collapse_rmsnorm_8rank", "ar_mhc_post_collapse_rmsnorm", "norm",
   "eight-rank P2P all-reduce of x fused with mhc_post -> mhc_collapse -> rmsnorm",
-  "exactly 8 ranks, all peer-accessible; exact wire; M 1..32, n divisible by 16 "
+  "exactly 8 ranks, all peer-accessible; exact wire; M 1..96, n divisible by 16 "
   "(up to 16384), hc 2..8; cudagraph-safe",
   "bf16 all-reduce in fp32 ascending rank order, exact mhc_post + mhc_collapse + rmsnorm",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
