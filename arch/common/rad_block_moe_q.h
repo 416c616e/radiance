@@ -2376,7 +2376,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         bool all_ok = true;
         for (const Cohort& co : cohorts) {
             const char* const dt = edtype_of(co, 0);
-            if (co.s[0].f != 11 || co.len < ncls || co.view != 0 || !dt || std::strcmp(dt, "i8a8h")) {
+            if (co.s[0].f != 11 || co.len < ncls || (co.w_local > 0 && co.w_local < c.n_ff_exp) || !dt || std::strcmp(dt, "i8a8h")) {
                 all_ok = false;
                 break;
             }
